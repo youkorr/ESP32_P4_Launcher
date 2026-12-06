@@ -19,6 +19,20 @@ static papp_surface_t *s_surface;
 static papp_audio_stream_t *s_audio;
 static papp_thread_t *s_video_thread;
 
+/* 0: unchanged default; 1: instrumented baseline; 2: render into owned queue slots. */
+#ifndef GW_NATIVE_AB
+#define GW_NATIVE_AB 0
+#endif
+#if GW_NATIVE_AB < 0 || GW_NATIVE_AB > 2
+#error Invalid GW_NATIVE_AB
+#endif
+#if GW_NATIVE_AB
+static struct {
+    uint64_t start_us, producer_us, present_us;
+    unsigned attempts, presented, errors;
+} s_ab;
+#endif
+
 #define GW_VIDEO_SLOTS 3u
 #define GW_VIDEO_PIXELS (GW_SCREEN_WIDTH * GW_SCREEN_HEIGHT)
 enum { SLOT_FREE, SLOT_WRITING, SLOT_READY, SLOT_READING };
@@ -60,7 +74,16 @@ static int video_worker(void *unused)
             unsigned expected = SLOT_READY;
             if (__atomic_compare_exchange_n(&s_video.state[selected], &expected,
                     SLOT_READING, 0, __ATOMIC_ACQUIRE, __ATOMIC_RELAXED)) {
-                if (s_surface) papp_disp_present_ext(s_surface, s_video.pixels[selected]);
+                if (s_surface) {
+#if GW_NATIVE_AB
+                    int64_t start = papp_time_us();
+                    int rc = papp_disp_present_ext(s_surface, s_video.pixels[selected]);
+                    s_ab.present_us += papp_time_us() - start;
+                    if (rc == 0) s_ab.presented++; else s_ab.errors++;
+#else
+                    papp_disp_present_ext(s_surface, s_video.pixels[selected]);
+#endif
+                }
                 __atomic_store_n(&s_video.state[selected], SLOT_FREE, __ATOMIC_RELEASE);
                 continue;
             }
@@ -87,7 +110,16 @@ static int video_start(void)
 static void video_submit(const uint16_t *frame)
 {
     if (!s_video_thread) {
-        if (s_surface) papp_disp_present_ext(s_surface, frame);
+        if (s_surface) {
+#if GW_NATIVE_AB
+            int64_t start = papp_time_us();
+            int rc = papp_disp_present_ext(s_surface, frame);
+            s_ab.present_us += papp_time_us() - start;
+            if (rc == 0) s_ab.presented++; else s_ab.errors++;
+#else
+            papp_disp_present_ext(s_surface, frame);
+#endif
+        }
         return;
     }
     for (unsigned n = 0; n < GW_VIDEO_SLOTS; ++n) {
@@ -95,11 +127,21 @@ static void video_submit(const uint16_t *frame)
         unsigned expected = SLOT_FREE;
         if (!__atomic_compare_exchange_n(&s_video.state[i], &expected, SLOT_WRITING,
                 0, __ATOMIC_ACQUIRE, __ATOMIC_RELAXED)) continue;
+#if GW_NATIVE_AB == 2
+        /* The producer exclusively owns WRITING. Both renderers initialize the
+         * full frame; the worker cannot read it until the release-store READY. */
+        gw_system_blit(s_video.pixels[i]);
+#else
         memcpy(s_video.pixels[i], frame, GW_VIDEO_PIXELS * sizeof(uint16_t));
+#endif
         s_video.sequence[i] = s_video.next_sequence++;
         __atomic_store_n(&s_video.state[i], SLOT_READY, __ATOMIC_RELEASE);
         return;
     }
+#if GW_NATIVE_AB == 2
+    /* Preserve renderer calls even when the queue is full. */
+    gw_system_blit(s_frame);
+#endif
     __atomic_fetch_add(&s_video.dropped, 1, __ATOMIC_RELAXED);
 }
 
@@ -209,6 +251,13 @@ static int play(const char *path)
     gw_system_reset();
     set_emulated_time();
     video_start();
+#if GW_NATIVE_AB
+    memset(&s_ab, 0, sizeof(s_ab));
+    s_ab.start_us = papp_time_us();
+    papp_log("GW_AB mode=%d worker=%d fast_free=%u large_free=%u", GW_NATIVE_AB,
+             s_video_thread != NULL, (unsigned)papp_mem_free_size(PAPP_MEM_FAST),
+             (unsigned)papp_mem_free_size(PAPP_MEM_LARGE));
+#endif
 
     int menu_was_down = 0, volume_was_down = 0;
     unsigned frames = 0;
@@ -231,14 +280,38 @@ static int play(const char *path)
 
         gw_system_run(GW_SYSTEM_CYCLES);
         if ((frames++ & 1u) == 0u) {
+#if GW_NATIVE_AB
+            int64_t start = papp_time_us();
+            s_ab.attempts++;
+#endif
+#if GW_NATIVE_AB == 2
+            if (!s_video_thread) gw_system_blit(s_frame);
+#else
             gw_system_blit(s_frame);
+#endif
             video_submit(s_frame);
+#if GW_NATIVE_AB
+            s_ab.producer_us += papp_time_us() - start;
+#endif
         }
         audio_submit();
     }
 
 cleanup:
     video_stop();
+#if GW_NATIVE_AB
+    if (s_ab.start_us && s_audio) {
+        papp_audio_stats_t stats = {0};
+        papp_audio_stats(s_audio, &stats);
+        papp_log("GW_AB mode=%d elapsed_us=%llu attempts=%u present_ok=%u present_errors=%u dropped=%u producer_us=%llu present_call_us=%llu underruns=%u fast_free=%u large_free=%u",
+                 GW_NATIVE_AB, (unsigned long long)(papp_time_us() - s_ab.start_us),
+                 s_ab.attempts, s_ab.presented, s_ab.errors, s_video.dropped,
+                 (unsigned long long)s_ab.producer_us, (unsigned long long)s_ab.present_us,
+                 (unsigned)stats.underruns, (unsigned)papp_mem_free_size(PAPP_MEM_FAST),
+                 (unsigned)papp_mem_free_size(PAPP_MEM_LARGE));
+        s_ab.start_us = 0;
+    }
+#endif
     if (GW_ROM) { papp_free(GW_ROM); GW_ROM = NULL; }
     if (s_audio) { papp_audio_close(s_audio); s_audio = NULL; }
     if (s_surface) { papp_disp_surface_destroy(s_surface); s_surface = NULL; }
