@@ -58,6 +58,12 @@ def main() -> int:
     if not (SDK / "tools/papp_build.py").is_file():
         raise SystemExit(f"PAPP SDK not found at {SDK}")
 
+    mode = os.environ.get("GW_NATIVE_AB", "0")
+    if mode not in {"0", "1", "2"}:
+        raise SystemExit("GW_NATIVE_AB must be 0, 1 or 2")
+    flags = APP_CFLAGS if mode == "0" else [*APP_CFLAGS, f"-DGW_NATIVE_AB={mode}"]
+    output = "gw" if mode == "0" else f"gw-ab-{mode}"
+
     papp_build.build(
         "gw",
         [str(source) for source in SOURCES],
@@ -70,8 +76,8 @@ def main() -> int:
             str(CORE / "src/gw_sys"),
         ],
         libc=True,
-        out_dir=str(ROOT / "build/apps/gw"),
-        app_cflags=APP_CFLAGS,
+        out_dir=str(ROOT / "build/apps" / output),
+        app_cflags=flags,
         icon_dir=str(HERE),
         version_dir=str(HERE / "native"),
         jobs=os.cpu_count() or 4,
