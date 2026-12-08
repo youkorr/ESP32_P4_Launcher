@@ -7,6 +7,7 @@
 #include "board_pins.h"
 
 #include <string.h>
+#include <stdio.h>
 #include "esp_log.h"
 #include "esp_check.h"
 #include "driver/gpio.h"
@@ -27,6 +28,36 @@ static i2c_master_dev_handle_t s_dev;
 static uint16_t s_raw_w = BOARD_LCD_H_RES, s_raw_h = BOARD_LCD_V_RES;
 static bsp_touch_point_t s_last[BSP_TOUCH_MAX_POINTS];   /* last report: the GT911 only */
 static int s_last_n;                                     /* flags data when it changes  */
+
+/* The vendor's native LCD-7B coordinate transform mirrors both axes.
+ * The 180-degree presentation cancels that transform. Keep the final touch
+ * orientation independent of display_rot, with a board-specific SD override.
+ * File: /sd/config/waveshare_touch.txt, three flags: swap_xy mirror_x mirror_y.
+ * Defaults are an on-device diagnostic hypothesis until verified. */
+static bool s_swap_xy, s_mirror_x, s_mirror_y;
+static bool s_touch_config_loaded;
+static unsigned s_touch_log_count;
+
+static void load_touch_transform(void)
+{
+    if (s_touch_config_loaded || !bsp_sdcard_mounted()) return;
+    s_touch_config_loaded = true;
+    FILE *f = fopen("/sd/config/waveshare_touch.txt", "r");
+    if (f) {
+        int swap, mx, my;
+        if (fscanf(f, "%d %d %d", &swap, &mx, &my) == 3 &&
+            (swap == 0 || swap == 1) && (mx == 0 || mx == 1) && (my == 0 || my == 1)) {
+            s_swap_xy = swap;
+            s_mirror_x = mx;
+            s_mirror_y = my;
+        } else {
+            ESP_LOGW(TAG, "Invalid waveshare_touch.txt; expected three 0/1 flags");
+        }
+        fclose(f);
+    }
+    ESP_LOGI(TAG, "LCD-7B touch transform: swap=%d mirror_x=%d mirror_y=%d",
+             s_swap_xy, s_mirror_x, s_mirror_y);
+}
 
 static esp_err_t gt_read(uint16_t reg, uint8_t *buf, size_t len)
 {
@@ -88,6 +119,7 @@ esp_err_t bsp_touch_init(void)
 int bsp_touch_read(bsp_touch_point_t *pts, int max)
 {
     if (!s_dev) return -1;
+    load_touch_transform();
     uint8_t status;
     if (gt_read(GT911_REG_STATUS, &status, 1) != ESP_OK) return -1;
     if (!(status & 0x80)) goto out;     /* nothing new since the last report */
@@ -102,16 +134,25 @@ int bsp_touch_read(bsp_touch_point_t *pts, int max)
     const bsp_info_t *b = bsp_info();
     for (int i = 0; i < n; i++) {
         const uint8_t *p = raw + i * GT911_POINT_SIZE;
-        /* raw -> panel native pixels */
-        int px = (p[1] | p[2] << 8) * b->display_w / s_raw_w;
-        int py = (p[3] | p[4] << 8) * b->display_h / s_raw_h;
-        if (px >= b->display_w) px = b->display_w - 1;
-        if (py >= b->display_h) py = b->display_h - 1;
-        /* panel -> landscape: inverse of the mapping documented in bsp.h */
-        int x = px, y = py;
-        if (b->display_rot == 270)     { x = py; y = b->display_w - 1 - px; }
-        else if (b->display_rot == 90) { x = b->display_h - 1 - py; y = px; }
-        else if (b->display_rot == 180) { x = b->display_w - 1 - px; y = b->display_h - 1 - py; }
+        /* Raw GT911 -> final landscape coordinates, with independent axis mapping.
+         * Swap both raw coordinates and their ranges before normalization. */
+        const unsigned raw_x = p[1] | p[2] << 8;
+        const unsigned raw_y = p[3] | p[4] << 8;
+        unsigned rx = s_swap_xy ? raw_y : raw_x;
+        unsigned ry = s_swap_xy ? raw_x : raw_y;
+        unsigned rw = s_swap_xy ? s_raw_h : s_raw_w;
+        unsigned rh = s_swap_xy ? s_raw_w : s_raw_h;
+        int x = rx * b->display_w / rw;
+        int y = ry * b->display_h / rh;
+        if (x >= b->display_w) x = b->display_w - 1;
+        if (y >= b->display_h) y = b->display_h - 1;
+        if (s_mirror_x) x = b->display_w - 1 - x;
+        if (s_mirror_y) y = b->display_h - 1 - y;
+        if (i == 0 && s_last_n == 0 && s_touch_log_count < 12) {
+            s_touch_log_count++;
+            ESP_LOGI(TAG, "LCD-7B touch #%u: raw=(%u,%u) range=%ux%u mapped=(%d,%d)",
+                     s_touch_log_count, raw_x, raw_y, s_raw_w, s_raw_h, x, y);
+        }
         s_last[i] = (bsp_touch_point_t){ .x = x, .y = y, .size = p[5] | p[6] << 8, .id = p[0] };
     }
     s_last_n = n;
