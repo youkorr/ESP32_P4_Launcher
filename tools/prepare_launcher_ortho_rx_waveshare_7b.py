@@ -261,6 +261,9 @@ def main():
     ESP_LOGI(TAG, "Ortho HP Wi-Fi power save disable: %s", esp_err_to_name(hp_ps));
     s_started = true;
 """)
+    if profile == "ortho-v6-hp-40":
+        from ortho_waveshare_tx02 import apply
+        apply(ROOT, HOSTED)
     print(f"Prepared {profile}: Hosted revision {actual}, LCD-7B reset active low")
 
 if __name__ == "__main__":
