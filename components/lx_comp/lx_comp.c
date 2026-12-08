@@ -37,6 +37,8 @@ struct lx_surface {
     float sx, sy;                 /* quantised PPA scale factors   */
     uint32_t frames;
     int64_t  t_first, t_ppa, t_wait;   /* stats */
+    int64_t  stat_start, stat_ppa, stat_wait, stat_copy, stat_submit;
+    uint32_t stat_frames, stat_errors, stat_copy_count;
 };
 
 static SemaphoreHandle_t s_lock;
@@ -79,7 +81,29 @@ static bool strip_init(void)
     return s_strip[0] && s_strip[1];
 }
 static lx_surface_t *s_surface;           /* v1: one surface at a time */
-static bool s_fb_clean[2];                /* fb holds only black outside the surface rect */
+#define PANEL_MAX_FBS 3
+static bool s_fb_clean[PANEL_MAX_FBS];    /* black outside surface rect */
+static int s_panel_fbs;
+static int s_retired_fb = -1;             /* previous DMA source until flip completes */
+static int s_ui_back = -1;                /* paired launcher begin/end, under s_lock */
+
+/* Caller owns s_lock. Until DMA completion, neither the most recently
+ * submitted buffer nor its predecessor may be written. */
+static int panel_free_fb(bool overlap)
+{
+    int front = bsp_display_visible();
+    for (int i = 0; i < s_panel_fbs; ++i)
+        if (i != front && (!overlap || i != s_retired_fb)) return i;
+    return -1;
+}
+
+static esp_err_t panel_submit(int index)
+{
+    int previous = bsp_display_visible();
+    esp_err_t err = bsp_display_show(index);
+    if (err == ESP_OK && previous != index) s_retired_fb = previous;
+    return err;
+}
 static int s_dw, s_dh;                    /* landscape display size */
 
 /* Async present: the worker waits for the flip, scales with the PPA and flips while the app
@@ -105,7 +129,7 @@ static void present_worker(void *arg)
         /* the flip first, without s_lock: a vsync wait under it held the app's blit_yuv / blit / fill
          * (their CPU work included) for up to a frame. present_job waits again under the lock: at once,
          * unless another flip came in between */
-        bsp_display_wait_flip(FLIP_WAIT_MS);
+        if (s_panel_fbs < 3) bsp_display_wait_flip(FLIP_WAIT_MS);
         xSemaphoreTake(s_lock, portMAX_DELAY);
         if (s_job.s && s_job.s == s_surface) present_job(s_job.s, s_job.src);
         s_job.s = NULL;
@@ -117,7 +141,8 @@ static void present_worker(void *arg)
 esp_err_t lx_comp_init(void)
 {
     if (s_lock) return ESP_OK;
-    if (bsp_display_fb_count() < 2) return ESP_ERR_INVALID_STATE;
+    s_panel_fbs = bsp_display_fb_count();
+    if (s_panel_fbs < 2 || s_panel_fbs > PANEL_MAX_FBS) return ESP_ERR_INVALID_STATE;
     const bsp_info_t *b = bsp_info();
     bool portrait = b->display_rot == 90 || b->display_rot == 270;
     s_dw = portrait ? b->display_h : b->display_w;
@@ -153,6 +178,7 @@ static void to_panel(const lx_rect_t *r, int *px, int *py)
     switch (bsp_info()->display_rot) {
     case 270: *px = s_dh - r->y - r->h; *py = r->x; break;
     case 90:  *px = r->y;               *py = s_dw - r->x - r->w; break;
+    case 180: *px = s_dw - r->x - r->w; *py = s_dh - r->y - r->h; break;
     default:  *px = r->x;               *py = r->y; break;
     }
 }
@@ -217,7 +243,7 @@ lx_surface_t *lx_comp_surface_create(int w, int h, lx_scale_t scale, int buffers
         }
     }
     layout(s);
-    s_fb_clean[0] = s_fb_clean[1] = false;
+    memset(s_fb_clean, 0, sizeof(s_fb_clean));
     s_surface = s;
     ESP_LOGI(TAG, "surface %dx%d x%d -> %dx%d at %d,%d (scale %.4g x %.4g)", w, h, buffers,
              s->dst.w, s->dst.h, s->dst.x, s->dst.y, s->sx, s->sy);
@@ -700,15 +726,50 @@ lx_rect_t lx_comp_surface_rect(const lx_surface_t *s)
     return s->dst;
 }
 
-/* Wait for the flip, scale src onto the back framebuffer, flip. Called with s_lock. */
+/* Report completed submissions, not calls to present(). At most one sample
+ * per two seconds while a game runs. The panel DMA consumes every submitted
+ * frame before the next submission; no fabricated/interpolated frames. */
+static void game60_stats(lx_surface_t *s, bool ok)
+{
+    int64_t now = esp_timer_get_time();
+    if (!s->stat_start) s->stat_start = now;
+    if (ok) s->stat_frames++; else s->stat_errors++;
+    int64_t dt = now - s->stat_start;
+    if (dt < 2000000) return;
+    unsigned n = s->stat_frames + s->stat_errors;
+    ESP_LOGI("ortho_game60", "fps=%.2f submitted=%lu errors=%lu panel_fbs=%d PPA_ms=%.2f wait_ms=%.2f copy_ms=%.2f submit_ms=%.2f internal=%u largest=%u psram=%u",
+        (double)s->stat_frames * 1000000.0 / dt, (unsigned long)s->stat_frames,
+        (unsigned long)s->stat_errors, s_panel_fbs,
+        n ? s->stat_ppa / 1000.0 / n : 0.0, n ? s->stat_wait / 1000.0 / n : 0.0,
+        s->stat_copy_count ? s->stat_copy / 1000.0 / s->stat_copy_count : 0.0,
+        n ? s->stat_submit / 1000.0 / n : 0.0,
+        (unsigned)heap_caps_get_free_size(MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT),
+        (unsigned)heap_caps_get_largest_free_block(MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT),
+        (unsigned)heap_caps_get_free_size(MALLOC_CAP_SPIRAM));
+    s->stat_start = now;
+    s->stat_frames = s->stat_errors = s->stat_copy_count = 0;
+    s->stat_ppa = s->stat_wait = s->stat_copy = s->stat_submit = 0;
+}
+
+/* With three panel buffers, render into the unused third while the previous
+ * flip is pending, then wait for DMA before submitting. With two, wait first.
+ * Called with s_lock; never write a possibly active DMA buffer after timeout. */
 static esp_err_t present_job(lx_surface_t *s, const void *src)
 {
     const bsp_info_t *b = bsp_info();
+    bool overlap = s_panel_fbs >= 3;
     int64_t t_w = esp_timer_get_time();
-    bsp_display_wait_flip(FLIP_WAIT_MS);       /* at once when the worker waited already (and no flip came since) */
-    s->t_wait += esp_timer_get_time() - t_w;
-    int back = bsp_display_visible() ^ 1;
+    if (!overlap && !bsp_display_wait_flip(FLIP_WAIT_MS)) {
+        s->stat_wait += esp_timer_get_time() - t_w;
+        game60_stats(s, false);
+        return ESP_ERR_TIMEOUT;
+    }
+    int64_t wait = esp_timer_get_time() - t_w;
+    s->t_wait += wait; s->stat_wait += wait;
+    int back = panel_free_fb(overlap);
+    if (back < 0) { game60_stats(s, false); return ESP_ERR_INVALID_STATE; }
     uint16_t *fb = bsp_display_fb(back);
+    if (!fb) { game60_stats(s, false); return ESP_ERR_INVALID_STATE; }
     size_t fb_bytes = (size_t)b->display_w * b->display_h * 2;
     if (!s_fb_clean[back]) {
         memset(fb, 0, fb_bytes);
@@ -744,13 +805,25 @@ static esp_err_t present_job(lx_surface_t *s, const void *src)
     int64_t t0 = esp_timer_get_time();
     esp_err_t err = ppa_do_scale_rotate_mirror(s_srm, &op);
     int64_t t1 = esp_timer_get_time();
-    if (err == ESP_OK) {
-        bsp_display_show(back);
-        if (s->frames++ == 0) s->t_first = t1;
-        s->t_ppa += t1 - t0;
-    } else {
-        ESP_LOGE(TAG, "PPA SRM failed: %s", esp_err_to_name(err));
+    s->stat_ppa += t1 - t0;
+    if (err == ESP_OK && overlap) {
+        t_w = esp_timer_get_time();
+        bool ready = bsp_display_wait_flip(FLIP_WAIT_MS);
+        wait = esp_timer_get_time() - t_w;
+        s->t_wait += wait; s->stat_wait += wait;
+        if (!ready) err = ESP_ERR_TIMEOUT;
     }
+    if (err == ESP_OK) {
+        t_w = esp_timer_get_time();
+        err = panel_submit(back);
+        s->stat_submit += esp_timer_get_time() - t_w;
+        if (err == ESP_OK) {
+            if (s->frames++ == 0) s->t_first = t1;
+            s->t_ppa += t1 - t0;
+        }
+    }
+    if (err != ESP_OK) ESP_LOGW(TAG, "game present failed: %s", esp_err_to_name(err));
+    game60_stats(s, err == ESP_OK);
     return err;
 }
 
@@ -768,13 +841,19 @@ static esp_err_t present_pixels(lx_surface_t *s, const void *pixels)
     esp_err_t err = ESP_ERR_INVALID_ARG;
     if (s != s_surface) goto fail;
     s->t_wait += waited;
+    s->stat_wait += waited;
     if (!s_idle || s->nbuf < 2) {
         err = present_job(s, pixels ? pixels : s->buf[s->cur]);
         if (err == ESP_OK && !pixels) s->cur = (s->cur + 1) % s->nbuf;
         goto fail;                                      /* not queued: release both */
     }
     const void *src = s->buf[s->cur];
-    if (pixels) memcpy(s->buf[s->cur], pixels, (size_t)s->w * s->h * 2);   /* the driver writes it back */
+    if (pixels) {
+        int64_t copy_start = esp_timer_get_time();
+        memcpy(s->buf[s->cur], pixels, (size_t)s->w * s->h * 2);
+        s->stat_copy += esp_timer_get_time() - copy_start;
+        s->stat_copy_count++;
+    }
     s->cur = (s->cur + 1) % s->nbuf;
     s_job.s = s;
     s_job.src = src;
@@ -809,8 +888,12 @@ esp_err_t lx_comp_launcher_present(const uint16_t *frame)
     const bsp_info_t *b = bsp_info();
     size_t bytes = (size_t)s_dw * s_dh * 2;
     esp_cache_msync((void *)frame, bytes, ESP_CACHE_MSYNC_FLAG_DIR_C2M);
-    bsp_display_wait_flip(FLIP_WAIT_MS);
-    int back = bsp_display_visible() ^ 1;
+    if (!bsp_display_wait_flip(FLIP_WAIT_MS)) {
+        xSemaphoreGive(s_lock);
+        return ESP_ERR_TIMEOUT;
+    }
+    int back = panel_free_fb(false);
+    if (back < 0) { xSemaphoreGive(s_lock); return ESP_ERR_INVALID_STATE; }
     uint16_t *fb = bsp_display_fb(back);
     ppa_srm_oper_config_t op = {
         .in = {
@@ -835,7 +918,7 @@ esp_err_t lx_comp_launcher_present(const uint16_t *frame)
     esp_err_t err = ppa_do_scale_rotate_mirror(s_srm, &op);
     if (err == ESP_OK) {
         s_fb_clean[back] = false;
-        bsp_display_show(back);
+        err = panel_submit(back);
     } else {
         ESP_LOGE(TAG, "launcher present: PPA SRM failed: %s", esp_err_to_name(err));
     }
@@ -868,8 +951,10 @@ static uint16_t *launcher_begin(bool over_app)
         xSemaphoreGive(s_lock);
         return NULL;
     }
-    bsp_display_wait_flip(FLIP_WAIT_MS);
-    int back = bsp_display_visible() ^ 1;
+    if (!bsp_display_wait_flip(FLIP_WAIT_MS)) { xSemaphoreGive(s_lock); return NULL; }
+    int back = panel_free_fb(false);
+    if (back < 0) { xSemaphoreGive(s_lock); return NULL; }
+    s_ui_back = back;
     s_fb_clean[back] = false;           /* the app's next present redraws the letterbox */
     return bsp_display_fb(back);
 }
@@ -943,9 +1028,11 @@ esp_err_t lx_comp_screenshot(char *path, size_t len)
 void lx_comp_launcher_end(void)
 {
     const bsp_info_t *b = bsp_info();
-    int back = bsp_display_visible() ^ 1;
+    int back = s_ui_back;
+    s_ui_back = -1;
+    if (back < 0) { xSemaphoreGive(s_lock); return; }
     esp_cache_msync(bsp_display_fb(back), (size_t)b->display_w * b->display_h * 2,
                     ESP_CACHE_MSYNC_FLAG_DIR_C2M);
-    bsp_display_show(back);
+    panel_submit(back);
     xSemaphoreGive(s_lock);
 }

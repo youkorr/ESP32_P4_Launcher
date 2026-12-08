@@ -1,6 +1,6 @@
 /* EK79007 1024x600; timings and commands match the user's ESPHome model.
  * Native orientation for initial network diagnostics: no extra rotation/copy.
- * ESP-IDF 6 public DPI API, two native RGB565 buffers, inverted PWM.
+ * ESP-IDF 5.5.6 DPI API, three native RGB565 buffers, inverted PWM.
  */
 #include "board_internal.h"
 #include "board_pins.h"
@@ -18,7 +18,7 @@
 #include "freertos/semphr.h"
 #include "freertos/task.h"
 static const char *TAG = "bsp_disp";
-#define NUM_FBS 2
+#define NUM_FBS 3
 static esp_lcd_panel_handle_t s_panel;
 static uint16_t *s_fbs[NUM_FBS];
 static int s_visible;
@@ -73,12 +73,12 @@ esp_err_t bsp_display_init(void)
     vTaskDelay(pdMS_TO_TICKS(120));
     s_vsync = xSemaphoreCreateBinary();
     ESP_RETURN_ON_FALSE(s_vsync, ESP_ERR_NO_MEM, TAG, "VSYNC");
-    esp_lcd_dpi_panel_event_callbacks_t cbs = { .on_refresh_done=on_refresh_done };
+    esp_lcd_dpi_panel_event_callbacks_t cbs = { .on_frame_buf_complete=on_refresh_done };
     ESP_RETURN_ON_ERROR(esp_lcd_dpi_panel_register_event_callbacks(s_panel, &cbs, NULL), TAG, "VSYNC callback");
     ESP_RETURN_ON_ERROR(esp_lcd_panel_init(s_panel), TAG, "DPI start");
-    void *fb0=NULL, *fb1=NULL;
-    ESP_RETURN_ON_ERROR(esp_lcd_dpi_panel_get_frame_buffer(s_panel, NUM_FBS, &fb0, &fb1), TAG, "framebuffers");
-    s_fbs[0]=fb0; s_fbs[1]=fb1;
+    void *fb0=NULL, *fb1=NULL, *fb2=NULL;
+    ESP_RETURN_ON_ERROR(esp_lcd_dpi_panel_get_frame_buffer(s_panel, NUM_FBS, &fb0, &fb1, &fb2), TAG, "framebuffers");
+    s_fbs[0]=fb0; s_fbs[1]=fb1; s_fbs[2]=fb2;
     for (int i=0;i<NUM_FBS;++i) {
         memset(s_fbs[i],0,1024*600*2);
         esp_cache_msync(s_fbs[i],1024*600*2,ESP_CACHE_MSYNC_FLAG_DIR_C2M);
@@ -87,7 +87,7 @@ esp_err_t bsp_display_init(void)
     ESP_RETURN_ON_ERROR(esp_lcd_panel_io_tx_param(io, 0x29, NULL, 0), TAG, "display on");
     bsp_display_backlight(100);
     board_set_cap(BSP_CAP_DISPLAY);
-    ESP_LOGI(TAG, "EK79007 1024x600 RGB565 native DPI diagnostic");
+    ESP_LOGI(TAG, "EK79007 1024x600 RGB565 native DPI triple buffering (Ortho Game60)");
     return ESP_OK;
 }
 
