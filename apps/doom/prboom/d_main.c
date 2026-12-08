@@ -1,3 +1,4 @@
+#include <stdint.h>
 /* Emacs style mode select   -*- C++ -*-
  *-----------------------------------------------------------------------------
  *
@@ -280,7 +281,7 @@ void D_Display (void)
       R_DrawViewBorder();
 
     // Now do the drawing
-    if (viewactive)
+    if (viewactive) {
 #ifdef ORTHO_DOOM_GAME60
       extern long long ortho_doom_time_us(void);
       extern void ortho_doom_render_sample(int64_t us);
@@ -290,6 +291,7 @@ void D_Display (void)
 #ifdef ORTHO_DOOM_GAME60
       ortho_doom_render_sample(ortho_doom_time_us() - render_start);
 #endif
+    }
     if (automapmode & am_active)
       AM_Drawer();
     ST_Drawer((viewheight != SCREENHEIGHT) || ((automapmode & am_active) && !(automapmode & am_overlay)), redrawborderstuff);
