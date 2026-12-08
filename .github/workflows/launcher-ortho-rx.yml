@@ -38,7 +38,8 @@ jobs:
         run: |
           . /opt/esp/idf/export.sh
           cd launcher
-          idf.py -B build_m5stack_tab5 -DLX_BOARD=m5stack_tab5 build
+          # Keep compiling independent targets to expose all migration errors in one run.
+          ninja -C build_m5stack_tab5 -k 0 all
           idf.py -B build_m5stack_tab5 size
           cd build_m5stack_tab5
           mkdir -p ../../dist

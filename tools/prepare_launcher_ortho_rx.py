@@ -174,6 +174,34 @@ def main():
     layout = ROOT / "components/lx_update/lx_layout.c"
     replace_once(layout, '#include "esp_flash_internal.h"',
         '#include "esp_private/esp_flash_internal.h"')
+    # Mbed TLS 4 removed the legacy SHA-256 API. Use PSA's streaming hash
+    # and fail closed on any crypto error, preserving size and digest checks.
+    updater = ROOT / "components/lx_update/lx_update_net.c"
+    replace_once(updater, '#include "mbedtls/sha256.h"', '#include "psa/crypto.h"')
+    replace_once(updater, """    mbedtls_sha256_context sha;
+    mbedtls_sha256_init(&sha);
+    mbedtls_sha256_starts(&sha, 0);
+    long got = 0;
+    bool ok = buf && f && c && lx_http_open(c, s_why, sizeof(s_why)) == 200;""",
+        """    psa_hash_operation_t sha = PSA_HASH_OPERATION_INIT;
+    long got = 0;
+    bool ok = psa_crypto_init() == PSA_SUCCESS &&
+              psa_hash_setup(&sha, PSA_ALG_SHA_256) == PSA_SUCCESS &&
+              buf && f && c && lx_http_open(c, s_why, sizeof(s_why)) == 200;""")
+    replace_once(updater, """        mbedtls_sha256_update(&sha, buf, n);
+        ok = fwrite(buf, 1, n, f) == (size_t)n;""",
+        """        ok = psa_hash_update(&sha, buf, (size_t)n) == PSA_SUCCESS &&
+             fwrite(buf, 1, n, f) == (size_t)n;""")
+    replace_once(updater, """    uint8_t hash[32];
+    mbedtls_sha256_finish(&sha, hash);
+    mbedtls_sha256_free(&sha);""",
+        """    uint8_t hash[32] = {0};
+    size_t hash_len = 0;
+    if (ok) {
+        ok = psa_hash_finish(&sha, hash, sizeof(hash), &hash_len) == PSA_SUCCESS &&
+             hash_len == sizeof(hash);
+    }
+    psa_hash_abort(&sha);""")
     enabled = profile == "ortho"
     with board.open("a") as out:
         out.write("\n# Experimental Hosted 3.1 / Tab5 comparison\n")
