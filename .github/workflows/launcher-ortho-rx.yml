@@ -1,0 +1,56 @@
+name: Launcher Tab5 Ortho RX IDF 6.1.1
+on:
+  push:
+    branches: [experimental/launcher-ortho-rx]
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  build:
+    strategy:
+      fail-fast: false
+      matrix:
+        profile: [reference, ortho]
+    runs-on: ubuntu-latest
+    container:
+      image: espressif/idf:v6.1.1
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          submodules: recursive
+      - name: Prepare pinned Hosted 3.1.0 and Tab5 reset fix
+        shell: bash
+        run: |
+          . /opt/esp/idf/export.sh
+          git config --global --add safe.directory "$GITHUB_WORKSPACE"
+          python tools/prepare_launcher_ortho_rx.py ${{ matrix.profile }}
+      - name: Configure and verify SDIO settings
+        shell: bash
+        run: |
+          . /opt/esp/idf/export.sh
+          idf.py --version
+          cd launcher
+          idf.py -B build_m5stack_tab5 -DLX_BOARD=m5stack_tab5 reconfigure
+          cd ..
+          python tools/check_launcher_ortho_rx.py ${{ matrix.profile }} launcher/sdkconfig.m5stack_tab5
+      - name: Build firmware and collect flash files
+        shell: bash
+        run: |
+          . /opt/esp/idf/export.sh
+          cd launcher
+          idf.py -B build_m5stack_tab5 -DLX_BOARD=m5stack_tab5 build
+          idf.py -B build_m5stack_tab5 size
+          cd build_m5stack_tab5
+          mkdir -p ../../dist
+          python -m esptool --chip esp32p4 merge-bin -o ../../dist/launcher_m5stack_tab5_${{ matrix.profile }}_experimental_full.bin @flash_args
+          cp launcher_m5stack_tab5.bin ../../dist/
+          cp ../sdkconfig.m5stack_tab5 ../../dist/
+          cp flasher_args.json ../../dist/
+          cp launcher_m5stack_tab5.map ../../dist/
+          cd ../..
+          cp docs/ORTHO_RX_TAB5_EXPERIMENT.md dist/
+      - uses: actions/upload-artifact@v4
+        with:
+          name: tab5-idf611-${{ matrix.profile }}-experimental
+          path: dist/
+          if-no-files-found: error
