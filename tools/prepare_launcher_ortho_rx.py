@@ -142,6 +142,33 @@ def main():
                   "not available in these experimental builds. USB hardware "
                   "behavior is unvalidated. Both profiles use the same USB stack.\n")
     print("Network-only Tab5 profiles: managed USB 1.6.1, USBH ABI v1")
+    # IDF 6.1 uses PSA-backed Mbed TLS: SSL no longer accepts a per-config
+    # RNG callback. IDF initializes PSA Crypto at boot; verify it explicitly.
+    # Preserve the existing certificate, hostname and ALPN policy.
+    tls = ROOT / "components/lx_loader/lx_svc_net.c"
+    replace_once(tls, '#if defined(MBEDTLS_PSA_CRYPTO_C)\n#include "psa/crypto.h"\n#endif',
+        '#include "psa/crypto.h"')
+    replace_once(tls, """static int rng(void *p, unsigned char *b, size_t n)
+{
+    esp_fill_random(b, n);
+    return 0;
+}
+
+""", "")
+    replace_once(tls, """#if defined(MBEDTLS_PSA_CRYPTO_C)
+        psa_crypto_init();
+#endif
+""", "")
+    replace_once(tls, """        int ret = mbedtls_ssl_config_defaults(&t->conf, MBEDTLS_SSL_IS_CLIENT, MBEDTLS_SSL_TRANSPORT_STREAM,
+                                              MBEDTLS_SSL_PRESET_DEFAULT);
+        mbedtls_ssl_conf_rng(&t->conf, rng, NULL);""",
+        """        if (psa_crypto_init() != PSA_SUCCESS) {
+            ESP_LOGE(TAG, "PSA Crypto initialization failed");
+            r = PAPP_E_IO;
+            goto fail;
+        }
+        int ret = mbedtls_ssl_config_defaults(&t->conf, MBEDTLS_SSL_IS_CLIENT, MBEDTLS_SSL_TRANSPORT_STREAM,
+                                              MBEDTLS_SSL_PRESET_DEFAULT);""")
     enabled = profile == "ortho"
     with board.open("a") as out:
         out.write("\n# Experimental Hosted 3.1 / Tab5 comparison\n")
