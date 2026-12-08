@@ -169,6 +169,11 @@ def main():
         }
         int ret = mbedtls_ssl_config_defaults(&t->conf, MBEDTLS_SSL_IS_CLIENT, MBEDTLS_SSL_TRANSPORT_STREAM,
                                               MBEDTLS_SSL_PRESET_DEFAULT);""")
+    # IDF 6 moved the flash internal header into esp_private; the existing
+    # protection API retains its signature. Keep the migration logic intact.
+    layout = ROOT / "components/lx_update/lx_layout.c"
+    replace_once(layout, '#include "esp_flash_internal.h"',
+        '#include "esp_private/esp_flash_internal.h"')
     enabled = profile == "ortho"
     with board.open("a") as out:
         out.write("\n# Experimental Hosted 3.1 / Tab5 comparison\n")
