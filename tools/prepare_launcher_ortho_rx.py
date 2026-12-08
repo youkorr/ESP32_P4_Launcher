@@ -202,6 +202,67 @@ def main():
              hash_len == sizeof(hash);
     }
     psa_hash_abort(&sha);""")
+    # App Store uses the same legacy SHA API in both local file checks
+    # and streaming downloads. Do not accept a file when hashing fails.
+    store = ROOT / "components/lx_update/lx_appstore.c"
+    replace_once(store, '#include "mbedtls/sha256.h"', '#include "psa/crypto.h"')
+    replace_once(store, """    mbedtls_sha256_context ctx;
+    mbedtls_sha256_init(&ctx);
+    mbedtls_sha256_starts(&ctx, 0);
+    size_t n;
+    while ((n = fread(buf, 1, CHUNK, f)) > 0) mbedtls_sha256_update(&ctx, buf, n);   /* aligned: no sector-at-a-time reads */
+    fclose(f);
+    free(buf);
+    mbedtls_sha256_finish(&ctx, hash);
+    mbedtls_sha256_free(&ctx);""",
+        """    psa_hash_operation_t ctx = PSA_HASH_OPERATION_INIT;
+    bool ok = psa_crypto_init() == PSA_SUCCESS &&
+              psa_hash_setup(&ctx, PSA_ALG_SHA_256) == PSA_SUCCESS;
+    size_t n, hash_len = 0;
+    while (ok && (n = fread(buf, 1, CHUNK, f)) > 0)
+        ok = psa_hash_update(&ctx, buf, n) == PSA_SUCCESS;
+    if (ferror(f)) ok = false;
+    fclose(f);
+    free(buf);
+    if (ok) ok = psa_hash_finish(&ctx, hash, sizeof(hash), &hash_len) == PSA_SUCCESS &&
+                 hash_len == sizeof(hash);
+    psa_hash_abort(&ctx);
+    if (!ok) return;""")
+    replace_once(store, """    mbedtls_sha256_context ctx;
+    mbedtls_sha256_init(&ctx);
+    mbedtls_sha256_starts(&ctx, 0);
+    long got = 0;
+    int status = buf && f && c ? lx_http_open(c, s_why, sizeof(s_why)) : -1;
+    bool ok = status == 200;""",
+        """    psa_hash_operation_t ctx = PSA_HASH_OPERATION_INIT;
+    bool hash_ok = psa_crypto_init() == PSA_SUCCESS &&
+                   psa_hash_setup(&ctx, PSA_ALG_SHA_256) == PSA_SUCCESS;
+    long got = 0;
+    int status = hash_ok && buf && f && c ? lx_http_open(c, s_why, sizeof(s_why)) : -1;
+    bool ok = status == 200;
+    if (!hash_ok) snprintf(s_why, sizeof(s_why), "SHA-256 setup failed");""")
+    replace_once(store, "        mbedtls_sha256_update(&ctx, buf, n);",
+        """        if (psa_hash_update(&ctx, buf, (size_t)n) != PSA_SUCCESS) {
+            ok = false;
+            snprintf(s_why, sizeof(s_why), "SHA-256 update failed");
+            break;
+        }""")
+    replace_once(store, """    uint8_t hash[32];
+    mbedtls_sha256_finish(&ctx, hash);
+    mbedtls_sha256_free(&ctx);""",
+        """    uint8_t hash[32] = {0};
+    size_t hash_len = 0;
+    if (ok && (psa_hash_finish(&ctx, hash, sizeof(hash), &hash_len) != PSA_SUCCESS ||
+               hash_len != sizeof(hash))) {
+        ok = false;
+        snprintf(s_why, sizeof(s_why), "SHA-256 finish failed");
+    }
+    psa_hash_abort(&ctx);""")
+    # IP101 was split out of esp_eth in IDF 6; use Espressif's managed PHY.
+    eth = ROOT / "components/eth_ip101"
+    (eth / "idf_component.yml").write_text('dependencies:\n  espressif/ip101: "1.1.0"\n')
+    replace_once(eth / "eth_ip101.c", '#include "esp_eth.h"',
+        '#include "esp_eth.h"\n#include "esp_eth_phy_ip101.h"')
     enabled = profile == "ortho"
     with board.open("a") as out:
         out.write("\n# Experimental Hosted 3.1 / Tab5 comparison\n")
