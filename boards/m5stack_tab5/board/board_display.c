@@ -150,7 +150,7 @@ static esp_err_t ili9881c_init(esp_lcd_dsi_bus_handle_t dsi, esp_lcd_panel_io_ha
     esp_lcd_dpi_panel_config_t dpi_cfg = {
         .virtual_channel = 0,
         .dpi_clk_src = MIPI_DSI_DPI_CLK_SRC_DEFAULT,
-        .dpi_clock_freq_mhz = 75,               /* 940 x 1324 total: 60 Hz (60 MHz gave 48 Hz) */
+        .dpi_clock_freq_mhz = 60,               /* Tab5 ILI9881C: restore prior 60 MHz diagnostic profile */
         .pixel_format = LCD_COLOR_PIXEL_FORMAT_RGB565,
         .num_fbs = NUM_FBS,
         .video_timing = {
@@ -223,8 +223,18 @@ esp_err_t bsp_display_init(void)
         memset(s_fbs[i], 0, bytes);
         esp_cache_msync(s_fbs[i], bytes, ESP_CACHE_MSYNC_FLAG_DIR_C2M);
     }
-    bsp_display_show(0);
+    ESP_RETURN_ON_ERROR(bsp_display_show(0), TAG, "initial scanout");
     bsp_display_backlight(100);
+    if (type == BOARD_PANEL_ILI9881C) {
+        ESP_LOGI(TAG, "ILI9881C: 60 MHz diagnostic scanout");
+        esp_err_t pattern = esp_lcd_dpi_panel_set_pattern(s_panel, MIPI_DSI_PATTERN_BAR_VERTICAL);
+        ESP_LOGI(TAG, "ILI9881C hardware color bars: %s", esp_err_to_name(pattern));
+        if (pattern == ESP_OK) {
+            vTaskDelay(pdMS_TO_TICKS(1500));
+            ESP_RETURN_ON_ERROR(esp_lcd_dpi_panel_set_pattern(s_panel, MIPI_DSI_PATTERN_NONE),
+                                TAG, "restore framebuffer scanout");
+        }
+    }
     board_set_cap(BSP_CAP_DISPLAY);
 
     ESP_LOGI(TAG, "%s %dx%d up, fb0=%p fb1=%p", board_panel_name(), BOARD_LCD_H_RES, BOARD_LCD_V_RES, s_fbs[0], s_fbs[1]);
