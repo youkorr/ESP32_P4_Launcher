@@ -1,0 +1,58 @@
+name: Launcher Waveshare LCD-7B Ortho RX IDF 6.1.1
+on:
+  push:
+    branches: [experimental/launcher-ortho-rx-waveshare-7b]
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  build:
+    strategy:
+      fail-fast: false
+      matrix:
+        profile: [reference, ortho]
+        revision: [pre-v3, v3]
+    runs-on: ubuntu-latest
+    container:
+      image: espressif/idf:v6.1.1
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          submodules: recursive
+      - name: Prepare LCD-7B with pinned Hosted 3.1.0
+        shell: bash
+        run: |
+          . /opt/esp/idf/export.sh
+          git config --global --add safe.directory "$GITHUB_WORKSPACE"
+          python tools/prepare_launcher_ortho_rx_waveshare_7b.py ${{ matrix.profile }} ${{ matrix.revision }}
+      - name: Configure and verify SDIO settings
+        shell: bash
+        run: |
+          . /opt/esp/idf/export.sh
+          idf.py --version
+          cd launcher
+          idf.py -B build_waveshare_p4_7b -DLX_BOARD=waveshare_p4_7b reconfigure
+          cd ..
+          python tools/check_launcher_ortho_rx_waveshare_7b.py ${{ matrix.profile }} ${{ matrix.revision }} launcher/sdkconfig.waveshare_p4_7b
+      - name: Build firmware and collect flash files
+        shell: bash
+        run: |
+          . /opt/esp/idf/export.sh
+          cd launcher
+          # Keep compiling independent targets to expose all migration errors in one run.
+          ninja -C build_waveshare_p4_7b -k 0 all
+          idf.py -B build_waveshare_p4_7b size
+          cd build_waveshare_p4_7b
+          mkdir -p ../../dist
+          python -m esptool --chip esp32p4 merge-bin -o ../../dist/launcher_waveshare_p4_7b_${{ matrix.profile }}_network_only_experimental_full.bin @flash_args
+          cp launcher_waveshare_p4_7b.bin ../../dist/
+          cp ../sdkconfig.waveshare_p4_7b ../../dist/
+          cp flasher_args.json ../../dist/
+          cp launcher_waveshare_p4_7b.map ../../dist/
+          cd ../..
+          cp docs/ORTHO_RX_WAVESHARE_7B_EXPERIMENT.md dist/
+      - uses: actions/upload-artifact@v4
+        with:
+          name: waveshare-7b-idf611-${{ matrix.revision }}-${{ matrix.profile }}-network-only-experimental
+          path: dist/
+          if-no-files-found: error

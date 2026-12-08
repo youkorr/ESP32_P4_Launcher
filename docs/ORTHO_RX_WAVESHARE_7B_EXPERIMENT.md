@@ -1,0 +1,7 @@
+# LCD-7B experimental network comparison
+
+Only for Waveshare ESP32-P4-WIFI6-Touch-LCD-7B (EK79007 1024x600), not the separate 10.1-inch JD9365 panel or RPi bridge. Timings, backlight, touch reset and Wi-Fi pins follow the supplied ESPHome configuration and its pinned model. Native landscape orientation, two native RGB565 buffers in both profiles (not the ESPHome benchmark's three rotated buffers). LCD, touch, SD slot 0 and output audio are experimental and untested. No camera, Ethernet or GPIO app access. SD formatting disabled. No firmware credentials included.
+
+Two silicon revisions are built because the YAML does not specify silicon ECO. Check esptool chip-id and actual flash size before flashing. This is a full-flash experimental Launcher, not an ESPHome OTA image; back up existing flash and configuration. C6 reset is active low per YAML and existing Function EV default. Keep the matching C6 firmware; compatibility with Hosted 3.1 is not validated. SDIO slot 1, 4-bit, 20 MHz (conservative initial choice), staging slots 2. Compare reference vs Ortho under identical conditions. Network test does not validate display frame rate.
+
+Sources: https://github.com/youkorr/esphome/blob/7ebc1213eeb87bd0847f7470bd5019d876a30ba2/esphome/components/mipi_dsi/models/waveshare.py and https://github.com/waveshareteam/ESP32-P4-WIFI6-Touch-LCD-7B . SD/audio implementation derived from existing Launcher BSP.
