@@ -90,6 +90,58 @@ def main():
     if raw.count(old) != 2:
         raise RuntimeError("Unexpected Tab5 DPI configuration")
     display.write_bytes(raw.replace(old, new))
+    # IDF 6 moves USB host to the component registry. The old project-local
+    # IDF 5.5.6 override shadows the already resolved managed component.
+    # Preserve the source in the checkout but move it out of EXTRA_COMPONENT_DIRS.
+    (ROOT / "components/usb").rename(ROOT / "legacy_usb_idf55")
+    input_manifest = ROOT / "components/lx_input/idf_component.yml"
+    replace_once(input_manifest, '  espressif/usb_host_hid: "1.2.1"',
+        '  espressif/usb_host_hid: "1.2.1"\n  espressif/usb: "1.6.1"')
+    for component in ("lx_input", "lx_loader", "lx_usbd"):
+        cmake = ROOT / f"components/{component}/CMakeLists.txt"
+        replace_once(cmake, " usb ", " espressif__usb ")
+    # Drop IDF 5.5 private HCD/HAL link wrappers in the diagnostic builds.
+    # Managed USB has a public fsls_only option for the previous hub workaround.
+    input_cmake = ROOT / "components/lx_input/CMakeLists.txt"
+    source = input_cmake.read_text()
+    marker = "# USB host BNA workaround"
+    if source.count(marker) != 1:
+        raise RuntimeError("Unexpected USB wrapper CMake configuration")
+    input_cmake.write_text(source[:source.index(marker)])
+    input_c = ROOT / "components/lx_input/lx_input_usb.c"
+    for header in ('hal/usb_dwc_hal.h', 'hal/usb_dwc_ll.h', 'soc/usb_utmi_struct.h'):
+        replace_once(input_c, f'#include "{header}"\n', "")
+    source = input_c.read_text()
+    start = source.index("/* ── USB host BNA workaround")
+    end = source.index("#define MAX_DEVS 8", start)
+    input_c.write_text(source[:start] +
+        "/* Legacy private HAL workaround disabled in IDF 6 diagnostic builds. */\n"
+        "static volatile uint32_t s_bna_count;\n\n" + source[end:])
+    replace_once(input_c, "const usb_host_config_t cfg = { .intr_flags = ESP_INTR_FLAG_LEVEL3 };",
+        "const usb_host_config_t cfg = { .intr_flags = ESP_INTR_FLAG_LEVEL3,\n"
+        "#if CONFIG_USB_HOST_HUBS_SUPPORTED\n"
+        "        .fsls_only = true,\n"
+        "#endif\n"
+        "    };")
+    # Upstream USB has whole-interface claims but not the Launcher's custom
+    # selective endpoint API. Advertise ABI v1 rather than silently overclaiming.
+    service = ROOT / "components/lx_loader/lx_svc_usbh.c"
+    source = service.read_text()
+    start = source.index("static int usbh_claim_endpoint(")
+    end = source.index("static int usbh_release(", start)
+    service.write_text(source[:start] + source[end:])
+    replace_once(service, "PAPP_IF_USBH, PAPP_IF_USBH_VER, sizeof(papp_if_usbh_t)",
+        "PAPP_IF_USBH, 1, offsetof(papp_if_usbh_t, claim_endpoint)")
+    replace_once(service, ".claim_endpoint = usbh_claim_endpoint,", ".claim_endpoint = NULL,")
+    replace_once(service, '#include "usb/usb_host.h"', '#include <stddef.h>\n#include "usb/usb_host.h"')
+    doc = ROOT / "docs/ORTHO_RX_TAB5_EXPERIMENT.md"
+    with doc.open("a") as out:
+        out.write("\nIDF 6 diagnostic USB: managed espressif/usb 1.6.1 replaces the "
+                  "vendored IDF 5.5 driver. Standard USB Host remains enabled; "
+                  "selective endpoint claims and the legacy BNA workaround are "
+                  "not available in these experimental builds. USB hardware "
+                  "behavior is unvalidated. Both profiles use the same USB stack.\n")
+    print("Network-only Tab5 profiles: managed USB 1.6.1, USBH ABI v1")
     enabled = profile == "ortho"
     with board.open("a") as out:
         out.write("\n# Experimental Hosted 3.1 / Tab5 comparison\n")
