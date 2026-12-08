@@ -1,0 +1,30 @@
+name: Workspace Tab5 NetBench
+on:
+  push:
+    branches: [experimental/workspace-tab5-netbench]
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    container:
+      image: espressif/idf:v5.5.6
+    steps:
+      - uses: actions/checkout@v4
+      - name: Build PAPP against original Launcher ABI
+        shell: bash
+        run: |
+          . /opt/esp/idf/export.sh
+          python -m pip install pyelftools
+          python -m py_compile tools/workspace_netbench.py
+          python apps/workspace_netbench/build.py
+          mkdir -p dist/apps/workspace_netbench
+          cp build/apps/workspace_netbench/workspace_netbench.papp dist/apps/workspace_netbench/
+          cp tools/workspace_netbench.py dist/
+          cp apps/workspace_netbench/README.md dist/
+      - uses: actions/upload-artifact@v4
+        with:
+          name: workspace-netbench-tab5
+          path: dist/
+          if-no-files-found: error
