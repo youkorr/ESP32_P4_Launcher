@@ -16,7 +16,7 @@ def replace_once(path, old, new):
 
 def main():
     parser = argparse.ArgumentParser()
-    parser.add_argument("profile", choices=["reference", "ortho", "ortho-v6"])
+    parser.add_argument("profile", choices=["reference", "ortho", "ortho-v6", "ortho-v6-hp-40"])
     profile = parser.parse_args().profile
     if HOSTED.exists():
         raise SystemExit("Use a fresh checkout for each profile")
@@ -304,6 +304,24 @@ def main():
         out.write(f"CONFIG_ORTHO_SDIO_RX_CHAIN={4 if v6 else 0}\n")
         if v6:
             out.write("CONFIG_ORTHO_SDIO_RX_LAZY_CLEAR=y\n")
+    if profile == "ortho-v6-hp-40":
+        # Select PERF explicitly in place of SIZE, then append the ESPHome-inspired
+        # network settings in the board fragment, which is loaded after common defaults.
+        replace_once(common, "CONFIG_COMPILER_OPTIMIZATION_SIZE=y", "# CONFIG_COMPILER_OPTIMIZATION_SIZE is not set")
+        with board.open("a") as out:
+            out.write("\n" + (ROOT / "tools/ortho_waveshare_hp.defaults").read_text())
+        net = ROOT / "components/lx_net/lx_net.c"
+        replace_once(net, "    s_started = true;\n", """    esp_err_t hp_ps = esp_wifi_set_ps(WIFI_PS_NONE);
+    ESP_LOGI(TAG, "Ortho HP Wi-Fi power save disable: %s", esp_err_to_name(hp_ps));
+    s_started = true;
+""")
+    if profile == "ortho-v6-hp-40":
+        from ortho_waveshare_tx02 import apply
+        apply(ROOT, HOSTED)
+        from ortho_waveshare_tx03 import apply as apply_test03
+        apply_test03(ROOT, HOSTED)
+        from ortho_waveshare_tx04 import apply as apply_test04
+        apply_test04(ROOT, HOSTED)
     print(f"Prepared {profile}: Hosted revision {actual}, Tab5 diagnostic reset parked high")
 
 if __name__ == "__main__":

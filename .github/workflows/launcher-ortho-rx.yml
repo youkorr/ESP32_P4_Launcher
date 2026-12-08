@@ -1,4 +1,4 @@
-name: Launcher Tab5 Ortho RX IDF 6.1.1
+name: Launcher Tab5 Ortho V6 High Performance IDF 6.1.1
 on:
   push:
     branches: [experimental/launcher-ortho-rx]
@@ -10,7 +10,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        profile: [reference, ortho, ortho-v6]
+        profile: [ortho-v6-hp-40]
     runs-on: ubuntu-latest
     container:
       image: espressif/idf:v6.1.1
@@ -50,6 +50,7 @@ jobs:
           cp launcher_m5stack_tab5.map ../../dist/
           cd ../..
           cp docs/ORTHO_RX_TAB5_EXPERIMENT.md dist/
+          cp tools/ortho_waveshare_hp.defaults dist/
       - uses: actions/upload-artifact@v4
         with:
           name: tab5-idf611-${{ matrix.profile }}-network-only-experimental

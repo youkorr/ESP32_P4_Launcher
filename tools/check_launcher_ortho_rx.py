@@ -11,6 +11,8 @@ slots = 3 if v6 else 2
 affinity = 2 if v6 else int(enabled)
 lines = set(Path(config).read_text().splitlines())
 expected = [
+    "CONFIG_ESPTOOLPY_FLASHSIZE_16MB=y",
+    "CONFIG_ESP32P4_SELECTS_REV_LESS_V3=y",
     "CONFIG_IDF_TARGET=\"esp32p4\"",
     "CONFIG_ESP_HOSTED_HOST_TRANSPORT_BUS_SDIO=y",
     "CONFIG_ESP_HOSTED_HOST_SDIO_SLOT=1",
@@ -37,6 +39,33 @@ if v6:
     expected.append("CONFIG_ORTHO_SDIO_RX_LAZY_CLEAR=y")
 if not v6 and "CONFIG_ORTHO_SDIO_RX_LAZY_CLEAR=y" in lines:
     raise SystemExit("Unexpected lazy-clear in control profile")
+if profile == "ortho-v6-hp-40":
+    hp = Path(__file__).with_name("ortho_waveshare_hp.defaults")
+    # These options depend on the resolved remote Wi-Fi Kconfig and capabilities.
+    # Report requested/effective values even if the SDK clamps a Wi-Fi setting
+    # or hides an inapplicable option. Never silently claim it was applied.
+    optional_keys = {
+        "CONFIG_WIFI_RMT_RX_BA_WIN",
+        "CONFIG_WIFI_RMT_TX_BA_WIN",
+        "CONFIG_WIFI_RMT_STATIC_TX_BUFFER_NUM",
+        "CONFIG_ESP_HOSTED_DFLT_TASK_FROM_SPIRAM",
+    }
+    for line in hp.read_text().splitlines():
+        if line.startswith("CONFIG_"):
+            key = line.split("=", 1)[0]
+        elif line.startswith("# CONFIG_") and line.endswith(" is not set"):
+            key = line.split()[1]
+        else:
+            continue
+        actual = next((x for x in lines if x.startswith(key + "=") or x == "# " + key + " is not set"), "<not exposed>")
+        print(f"HP requested: {line}; effective: {actual}")
+        if key in optional_keys:
+            if actual != line:
+                print(f"HP WARNING: {key}: requested value not retained")
+        else:
+            expected.append(line)
+    if "CONFIG_ESP_HOSTED_DFLT_TASK_FROM_SPIRAM=y" in lines:
+        raise SystemExit("Ortho HP requires internal transport task stacks")
 missing = [x for x in expected if x not in lines]
 if missing:
     raise SystemExit("Unexpected sdkconfig:\n" + "\n".join(missing))
