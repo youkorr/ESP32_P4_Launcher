@@ -10,7 +10,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        profile: [reference, ortho]
+        profile: [reference, ortho, ortho-v6]
     runs-on: ubuntu-latest
     container:
       image: espressif/idf:v6.1.1
