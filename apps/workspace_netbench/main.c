@@ -17,6 +17,9 @@ static char address[48]="";
 static char result[96]="";
 static size_t sram_min, psram_min;
 static double down, up;
+static size_t rx_bytes, tx_bytes, total_bytes;
+static int timeouts, last_error;
+static const char *phase="idle";
 static int64_t deadline;
 static void set_status(const char *s) {
     papp_mutex_lock(lock); snprintf(status,sizeof(status),"%s",s); papp_mutex_unlock(lock);
@@ -28,25 +31,38 @@ static void sample_mem(void) {
     size_t a=papp_mem_free_size(PAPP_MEM_FAST), b=papp_mem_free_size(PAPP_MEM_LARGE);
     papp_mutex_lock(lock); if(a<sram_min)sram_min=a; if(b<psram_min)psram_min=b; papp_mutex_unlock(lock);
 }
-static bool transfer(const papp_if_net_t *n,papp_sock_t *s,void *buf,size_t len,bool tx) {
+static bool transfer(const papp_if_net_t *n,papp_sock_t *s,void *buf,size_t len,bool tx,bool payload) {
     unsigned char *p=buf;
+    int64_t last=papp_time_us();
     while(len&&!stopped()) {
-        int r=tx?n->send(s,p,len,2000):n->recv(s,p,len,2000);
-        if(r==PAPP_E_TIMEOUT)continue;
-        if(r<=0||(size_t)r>len)return false;
+        int r=tx?n->send(s,p,len,1000):n->recv(s,p,len,1000);
+        if(r==PAPP_E_TIMEOUT){
+            papp_mutex_lock(lock);timeouts++;papp_mutex_unlock(lock);
+            if(papp_time_us()-last>=12000000LL){last_error=r;return false;}
+            papp_delay_ms(1);continue;
+        }
+        if(r<=0||(size_t)r>len){last_error=r<=0?r:PAPP_E_IO;return false;}
+        last=papp_time_us();
+        if(payload){
+            papp_mutex_lock(lock);
+            if(tx)tx_bytes+=(size_t)r;else rx_bytes+=(size_t)r;
+            papp_mutex_unlock(lock);
+        }
         p+=r;len-=(size_t)r;
     }
+    if(len)last_error=PAPP_E_TIMEOUT;
     return len==0;
 }
 static bool stream(const papp_if_net_t *n,papp_sock_t *s,unsigned char *buf,size_t size,bool tx,double *rate) {
     size_t left=size; int64_t start=papp_time_us();
     while(left&&!stopped()) {
-        size_t chunk=left>8192?8192:left;
-        if(!transfer(n,s,buf,chunk,tx))return false;
-        left-=chunk; if((left&65535u)==0)sample_mem();
+        size_t chunk=left>2048?2048:left;
+        if(!transfer(n,s,buf,chunk,tx,true))return false;
+        left-=chunk;
+        if((left&16383u)==0)papp_delay_ms(1);
     }
     int64_t elapsed=papp_time_us()-start;
-    if(left||elapsed<=0)return false;
+    if(left||elapsed<=0){last_error=PAPP_E_TIMEOUT;return false;}
     *rate=(double)size*8.0/(double)elapsed;
     return true;
 }
@@ -57,45 +73,56 @@ static int run(void *arg) {
     unsigned char *buf=NULL;
     bool ok=false; int err=0; double rx=0,tx=0;
     deadline=papp_time_us()+120000000LL;
+    phase="network";last_error=PAPP_E_UNSUPPORTED;
     set_status("Starting network...");
-    if(!n||n->up(15000)!=PAPP_E_OK||stopped())goto end;
+    if(!n)goto end;
+    last_error=n->up(15000);if(last_error!=PAPP_E_OK||stopped())goto end;
     papp_net_info_t info={0}; n->info(&info);
     papp_mutex_lock(lock);
     snprintf(address,sizeof(address),"%u.%u.%u.%u:%u",(unsigned)info.ip[0],(unsigned)info.ip[1],(unsigned)info.ip[2],(unsigned)info.ip[3],PORT);
     papp_mutex_unlock(lock);
     buf=papp_alloc(8192,psram?PAPP_MEM_LARGE:PAPP_MEM_FAST,64);
-    if(!buf){set_status("Selected I/O buffer unavailable");goto end;}
+    if(!buf){phase="buffer";last_error=PAPP_E_NOMEM;goto end;}
     sample_mem();
-    listener=n->socket(PAPP_SOCK_TCP,&err);
-    if(!listener||n->bind(listener,PORT)!=PAPP_E_OK||n->listen(listener,1)!=PAPP_E_OK)goto end;
+    phase="listen";listener=n->socket(PAPP_SOCK_TCP,&err);
+    if(!listener){last_error=err;goto end;}
+    if((last_error=n->bind(listener,PORT))!=PAPP_E_OK||(last_error=n->listen(listener,1))!=PAPP_E_OK)goto end;
     set_status("Waiting for PC test (trusted LAN only)");
     deadline=papp_time_us()+60000000LL;
     while(!stopped()&&!peer){
         peer=n->accept(listener,NULL,1000,&err);
         if(!peer&&err!=PAPP_E_TIMEOUT)goto end;
     }
-    if(!peer)goto end;
+    if(!peer){last_error=err;goto end;}
     n->close(listener);listener=NULL;
     n->set_opt(peer,PAPP_SO_NODELAY,1);
     deadline=papp_time_us()+120000000LL;
-    unsigned char header[8];
-    if(!transfer(n,peer,header,8,false)||memcmp(header,"PLB1",4))goto end;
+    phase="header";unsigned char header[8];
+    if(!transfer(n,peer,header,8,false,false))goto end;
+    if(memcmp(header,"PLB1",4)){last_error=PAPP_E_ARG;goto end;}
     size_t size=((uint32_t)header[4]<<24)|((uint32_t)header[5]<<16)|((uint32_t)header[6]<<8)|header[7];
-    if(size!=MIB&&size!=4*MIB)goto end;
-    if(!transfer(n,peer,header,8,true))goto end;
+    if(size!=16384&&size!=65536&&size!=262144&&size!=MIB&&size!=4*MIB){last_error=PAPP_E_ARG;goto end;}
+    papp_mutex_lock(lock);total_bytes=size;papp_mutex_unlock(lock);
+    if(!transfer(n,peer,header,8,true,false))goto end;
+    phase="ping";
     for(int i=0;i<10;i++){
         unsigned char ping;
-        if(!transfer(n,peer,&ping,1,false)||!transfer(n,peer,&ping,1,true))goto end;
+        if(!transfer(n,peer,&ping,1,false,false)||!transfer(n,peer,&ping,1,true,false))goto end;
     }
-    set_status("Download: PC to panel");
+    phase="RX";set_status("Download: PC to panel");
     if(!stream(n,peer,buf,size,false,&rx))goto end;
-    unsigned char mark='D';
-    if(!transfer(n,peer,&mark,1,true))goto end;
-    if(!transfer(n,peer,&mark,1,false)||mark!='U')goto end;
+    papp_mutex_lock(lock);down=rx;papp_mutex_unlock(lock);
+    phase="RX ACK";unsigned char mark='D';
+    if(!transfer(n,peer,&mark,1,true,false))goto end;
+    if(!transfer(n,peer,&mark,1,false,false))goto end;
+    if(mark!='U'){last_error=PAPP_E_ARG;goto end;}
     memset(buf,0x5a,8192);
-    set_status("Upload: panel to PC");
+    phase="TX";set_status("Upload: panel to PC");
     if(!stream(n,peer,buf,size,true,&tx))goto end;
-    if(!transfer(n,peer,&mark,1,false)||mark!='A')goto end;
+    papp_mutex_lock(lock);up=tx;papp_mutex_unlock(lock);
+    phase="TX ACK";
+    if(!transfer(n,peer,&mark,1,false,false))goto end;
+    if(mark!='A'){last_error=PAPP_E_ARG;goto end;}
     sample_mem();
     papp_mutex_lock(lock); down=rx;up=tx;
     snprintf(result,sizeof(result),"SRAM min %u KiB | PSRAM min %u KiB",(unsigned)(sram_min/1024),(unsigned)(psram_min/1024));
@@ -106,7 +133,15 @@ end:
     if(peer)n->close(peer);
     if(listener)n->close(listener);
     if(buf)papp_free(buf);
-    set_status(ok?"Complete - PC reports end-to-end rates":atomic_load(&cancel)?"Cancelled":"Failed / timeout - retry");
+    char final[96];
+    if(ok)snprintf(final,sizeof(final),"Complete - see PC result");
+    else if(atomic_load(&cancel))snprintf(final,sizeof(final),"Cancelled");
+    else snprintf(final,sizeof(final),"Failed: %s code %d",phase,last_error);
+    papp_mutex_lock(lock);
+    snprintf(result,sizeof(result),"SRAM min %u KiB | PSRAM min %u KiB",(unsigned)(sram_min/1024),(unsigned)(psram_min/1024));
+    papp_mutex_unlock(lock);
+    papp_log("netbench: %s RX=%u TX=%u target=%u timeouts=%d %s\n",final,(unsigned)rx_bytes,(unsigned)tx_bytes,(unsigned)total_bytes,timeouts,result);
+    set_status(final);
     atomic_store(&done,true);
     return ok?0:1;
 }
@@ -117,7 +152,7 @@ static void act(int id,int x) {
     if(id==1){
         if(worker){atomic_store(&cancel,true);return;}
         atomic_store(&cancel,false);atomic_store(&done,false);
-        papp_mutex_lock(lock);down=up=0;result[0]=address[0]=0;
+        papp_mutex_lock(lock);down=up=0;rx_bytes=tx_bytes=total_bytes=0;timeouts=0;result[0]=address[0]=0;
         sram_min=papp_mem_free_size(PAPP_MEM_FAST);psram_min=papp_mem_free_size(PAPP_MEM_LARGE);papp_mutex_unlock(lock);
         papp_thread_cfg_t cfg={.name="ws_netbench",.stack_size=8192,.prio=PAPP_PRIO_NORMAL,.core=-1};
         worker=papp_thread_create(run,NULL,&cfg);
@@ -133,17 +168,18 @@ int main(int argc,char **argv){
     while(!quit&&!papp_exit_requested()){
         if(worker&&atomic_load(&done)){papp_thread_join(worker,PAPP_WAIT_FOREVER,NULL);worker=NULL;}
         ui_touch(surface,act);
-        char st[96],ip[48],mem[96],rate[96];
+        char st[96],ip[48],mem[96],rate[96],progress[96];
         papp_mutex_lock(lock);
         snprintf(st,sizeof(st),"%s",status);snprintf(ip,sizeof(ip),"%s",address);snprintf(mem,sizeof(mem),"%s",result);
         snprintf(rate,sizeof(rate),"RX %.2f Mbps | TX queued %.2f Mbps",down,up);
+        snprintf(progress,sizeof(progress),"RX %u / TX %u / target %u KiB | TO %d",(unsigned)(rx_bytes/1024),(unsigned)(tx_bytes/1024),(unsigned)(total_bytes/1024),timeouts);
         papp_mutex_unlock(lock);
-        ui_begin(surface);ui_bar("Workspace NetBench",NULL,0,0,"Local TCP | v0.1",C_GREEN,false);
+        ui_begin(surface);ui_bar("Workspace NetBench",NULL,0,0,"Local TCP | v0.1.1",C_GREEN,false);
         ui_text_c(ui_med,400,145,st,C_TEXT);
         ui_text_c(ui_large,400,215,ip[0]?ip:"Ready",C_OUT);
         ui_text_c(ui_med,400,280,rate,C_TEXT);
         ui_text_c(ui_small,400,330,mem,C_DIM);
-        ui_text_c(ui_small,400,365,"Use PC script: netbench.py bench <panel IP>",C_DIM);
+        ui_text_c(ui_small,400,365,progress,C_OUT);
         ui_button(40,410,340,56,worker?"Cancel":"Start LAN test",worker?C_RED:C_BLUE,1);
         if(!worker)ui_button(420,410,340,56,psram?"I/O: PSRAM":"I/O: SRAM",C_RAISED,2);
         ui_end(surface);papp_delay_ms(50);

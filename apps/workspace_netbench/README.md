@@ -23,6 +23,16 @@ de NonaSuomy est propriétaire et ses sources ne sont pas disponibles ici.
    Les résultats du PC incluent les acquittements applicatifs; le TX affiché
    par le PAPP mesure seulement l'envoi vers la pile, pas le débit livré.
 
+## Diagnostic v0.1.1
+Mettre à jour le PAPP et le script PC ensemble. Commencer par `--kib 16`, puis
+`--kib 64`, `--kib 256` et `--mib 1` avec un nouveau Start à chaque essai.
+L'écran montre RX/TX en KiB, le total attendu et les timeouts, même en cas d'échec.
+Le transfert utilise des appels de 2 KiB et cède brièvement la main tous les 16 KiB.
+Un appel sans progression pendant 12 s est arrêté avec son code PAPP. Le timeout
+PC est de 25 s. Les petits essais sont des diagnostics, pas des benchmarks de débit.
+Les minima mémoire sont échantillonnés avant et après le transfert réussi et
+ne sont pas un minimum continu. Le code 0 en erreur de lecture indique EOF.
+
 ## Essai réel Workspace
 Installer Workspace depuis le Store du Launcher. Faire d'abord un essai
 direct sur un serveur VNC déjà accessible. Pour limiter son trafic TCP:
@@ -40,5 +50,5 @@ Le Tab5 utilise SDIO 4 bits et non le SPI de l'autre carte. Aucun CPU/FPS
 matériel n'est mesuré par ce PAPP; il faudra des mesures firmware/Workspace
 et le code source autorisé de l'application pour les optimisations.
 Le diagnostic n'ouvre un port TCP que pendant un essai explicite, accepte
-un seul client et des données de test bornées (1 ou 4 MiB), puis le ferme.
+un seul client et des données de test bornées (16/64/256 KiB ou 1/4 MiB), puis le ferme.
 Pas de changement de Portall, de Gil, ni du pilote réseau.
