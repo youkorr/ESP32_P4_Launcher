@@ -2648,6 +2648,8 @@ static void upd_dot_set(bool on)
 
 static void upd_bg_tick(void)
 {
+    /* Do not poll upstream or run a background firmware check during benchmarks. */
+    return;
     static int64_t up_since, next;
     if (s_bg_check) {
         lx_online_state_t st = lx_update_online_state();
@@ -2675,6 +2677,8 @@ static void upd_bg_tick(void)
 
 static void on_upd_check(lv_event_t *ev)
 {
+    upd_message("Ortho experimental firmware", "Firmware updates are locked for this test. Use the matching USB build; the App Store remains available.");
+    return;
     if (c6_offer()) return;
     if (lx_net_state() != LX_NET_CONNECTED) {
         upd_message("Launcher update", "Connect to Wi-Fi first.");
