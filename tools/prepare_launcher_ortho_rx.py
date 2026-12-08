@@ -80,6 +80,16 @@ def main():
                    "CONFIG_ESP_VIDEO_ENABLE_ISP_PIPELINE_CONTROLLER"):
         replace_once(board, f"{option}=y", f"# {option} omitted for network-only test")
     print("Network-only Tab5 profiles: camera capture and recording unavailable")
+    # IDF 6.1 splits DPI input (framebuffer) and output (panel) formats.
+    # Preserve RGB565 on both sides and retain both framebuffers/timings.
+    display = ROOT / "boards/m5stack_tab5/board/board_display.c"
+    raw = display.read_bytes()
+    old = b".pixel_format = LCD_COLOR_PIXEL_FORMAT_RGB565,"
+    new = (b".in_color_format = LCD_COLOR_FMT_RGB565,\n"
+           b"        .out_color_format = LCD_COLOR_FMT_RGB565,")
+    if raw.count(old) != 2:
+        raise RuntimeError("Unexpected Tab5 DPI configuration")
+    display.write_bytes(raw.replace(old, new))
     enabled = profile == "ortho"
     with board.open("a") as out:
         out.write("\n# Experimental Hosted 3.1 / Tab5 comparison\n")
