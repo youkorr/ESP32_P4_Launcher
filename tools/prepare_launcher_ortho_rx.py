@@ -27,21 +27,13 @@ def main():
     if actual != REV:
         raise RuntimeError("Driver revision mismatch")
     subprocess.run(["git", "-C", str(HOSTED), "submodule", "update", "--init", "--recursive"], check=True)
-    # Tab5 has an active-high reset inverter, unlike the default CP EN wiring.
-    # This checkout is used solely for Tab5; identical correction in both profiles.
+    # Runtime diagnosis: the previous active-high pulse parked GPIO15 low
+    # and failed at SDIO OCR, before the Hosted handshake. Test the original
+    # Hosted 3.1 active-low pulse (park high) with a longer reset interval.
+    # This is an A/B diagnostic hypothesis, not a confirmed Tab5 polarity.
     replace_once(HOSTED / "port/os/idf/src/eh_host_port_power.c",
-        """    /* CP reset is its EN pin: LOW asserts reset, HIGH runs it. */
-    gpio_set_level(pin, EH_GPIO_HIGH);
-    vTaskDelay(pdMS_TO_TICKS(EH_HOST_PORT_RESET_BASELINE_MS));
-    gpio_set_level(pin, EH_GPIO_LOW);
-    vTaskDelay(pdMS_TO_TICKS(EH_HOST_PORT_RESET_PULSE_MS));
-    gpio_set_level(pin, EH_GPIO_HIGH);""",
-        """    /* Tab5: HIGH asserts reset, LOW runs it. */
-    gpio_set_level(pin, EH_GPIO_LOW);
-    vTaskDelay(pdMS_TO_TICKS(EH_HOST_PORT_RESET_BASELINE_MS));
-    gpio_set_level(pin, EH_GPIO_HIGH);
-    vTaskDelay(pdMS_TO_TICKS(EH_HOST_PORT_RESET_PULSE_MS));
-    gpio_set_level(pin, EH_GPIO_LOW);""")
+        "#define EH_HOST_PORT_RESET_PULSE_MS        10",
+        "#define EH_HOST_PORT_RESET_PULSE_MS        50")
     manifest = ROOT / "boards/m5stack_tab5/board/idf_component.yml"
     replace_once(manifest, '  espressif/esp_hosted: "2.12.13"',
         '  espressif/esp_hosted:\n    version: "*"\n    override_path: "../../../espressif__esp_hosted"')
@@ -59,7 +51,7 @@ def main():
     ]:
         board.write_text(board.read_text().replace(old,new))
     replace_once(board, "CONFIG_ESP_HOSTED_SDIO_RESET_ACTIVE_HIGH=y",
-        "# Tab5 reset polarity patched identically in both profiles")
+        "# Tab5 diagnostic: Hosted 3.1 default reset pulse, parked high")
     replace_once(board, "CONFIG_ESP_HOSTED_ENABLE_BT_BLUEDROID=y",
         "CONFIG_ESP_HOSTED_HOST_FEAT_BT=y")
     replace_once(board, "CONFIG_ESP_HOSTED_BLUEDROID_HCI_VHCI=y",
@@ -90,6 +82,28 @@ def main():
     if raw.count(old) != 2:
         raise RuntimeError("Unexpected Tab5 DPI configuration")
     display.write_bytes(raw.replace(old, new))
+    # The user's working ESPHome ILI9881C configuration requests 60 MHz.
+    # IDF 6.1 had rounded the Launcher's 75 MHz to 80 MHz at runtime.
+    raw = display.read_bytes()
+    old_clock = b".dpi_clock_freq_mhz = 75,"
+    if raw.count(old_clock) != 1:
+        raise RuntimeError("Unexpected original ILI9881C clock")
+    raw = raw.replace(old_clock, b".dpi_clock_freq_mhz = 60,")
+    display.write_bytes(raw)
+    # Test the physical DSI link independently of PPA / PSRAM scanout,
+    # then restore normal scanout. Log the result for DevLink bootlog.
+    replace_once(display, "    bsp_display_show(0);\n    bsp_display_backlight(100);",
+        """    ESP_RETURN_ON_ERROR(bsp_display_show(0), TAG, "initial scanout");
+    bsp_display_backlight(100);
+    if (type == BOARD_PANEL_ILI9881C) {
+        esp_err_t pattern = esp_lcd_dpi_panel_set_pattern(s_panel, MIPI_DSI_PATTERN_BAR_VERTICAL);
+        ESP_LOGI(TAG, "ILI9881C diagnostic: hardware color bars: %s", esp_err_to_name(pattern));
+        if (pattern == ESP_OK) {
+            vTaskDelay(pdMS_TO_TICKS(1500));
+            ESP_RETURN_ON_ERROR(esp_lcd_dpi_panel_set_pattern(s_panel, MIPI_DSI_PATTERN_NONE),
+                                TAG, "restore framebuffer scanout");
+        }
+    }""")
     # IDF 6 moves USB host to the component registry. The old project-local
     # IDF 5.5.6 override shadows the already resolved managed component.
     # Preserve the source in the checkout but move it out of EXTRA_COMPONENT_DIRS.
@@ -101,7 +115,6 @@ def main():
         cmake = ROOT / f"components/{component}/CMakeLists.txt"
         replace_once(cmake, " usb ", " espressif__usb ")
     # Drop IDF 5.5 private HCD/HAL link wrappers in the diagnostic builds.
-    # Managed USB has a public fsls_only option for the previous hub workaround.
     input_cmake = ROOT / "components/lx_input/CMakeLists.txt"
     source = input_cmake.read_text()
     marker = "# USB host BNA workaround"
@@ -117,12 +130,8 @@ def main():
     input_c.write_text(source[:start] +
         "/* Legacy private HAL workaround disabled in IDF 6 diagnostic builds. */\n"
         "static volatile uint32_t s_bna_count;\n\n" + source[end:])
-    replace_once(input_c, "const usb_host_config_t cfg = { .intr_flags = ESP_INTR_FLAG_LEVEL3 };",
-        "const usb_host_config_t cfg = { .intr_flags = ESP_INTR_FLAG_LEVEL3,\n"
-        "#if CONFIG_USB_HOST_HUBS_SUPPORTED\n"
-        "        .fsls_only = true,\n"
-        "#endif\n"
-        "    };")
+    # IDF 6.1 runtime rejected fsls_only (ESP_ERR_NOT_SUPPORTED).
+    # Retain the original standard USB host configuration instead.
     # Upstream USB has whole-interface claims but not the Launcher's custom
     # selective endpoint API. Advertise ABI v1 rather than silently overclaiming.
     service = ROOT / "components/lx_loader/lx_svc_usbh.c"
@@ -263,6 +272,13 @@ def main():
     (eth / "idf_component.yml").write_text('dependencies:\n  espressif/ip101: "1.1.0"\n')
     replace_once(eth / "eth_ip101.c", '#include "esp_eth.h"',
         '#include "esp_eth.h"\n#include "esp_eth_phy_ip101.h"')
+    with doc.open("a") as out:
+        out.write("\\nRuntime diagnostic revision: original ILI9881C requests 60 MHz; "
+                  "hardware color bars for 1.5 s before normal scanout. "
+                  "USB host uses default speed negotiation. C6 reset tests "
+                  "default Hosted 3.1 polarity (park high), 50 ms pulse, "
+                  "rather than the previous unsuccessful park-low pulse. "
+                  "All three changes require hardware verification. No C6 firmware update.\\n".replace("\\n", "\n"))
     enabled = profile == "ortho"
     with board.open("a") as out:
         out.write("\n# Experimental Hosted 3.1 / Tab5 comparison\n")
@@ -275,7 +291,7 @@ def main():
         out.write(f"CONFIG_PORTALL_P4_SDIO_AFFINITY={int(enabled)}\n")
         out.write(f"CONFIG_PORTALL_P4_RX_SRAM={int(enabled)}\n")
         out.write("# CONFIG_ORTHO_RX_DIAGNOSTICS is not set\n")
-    print(f"Prepared {profile}: Hosted revision {actual}, Tab5 reset active high")
+    print(f"Prepared {profile}: Hosted revision {actual}, Tab5 diagnostic reset parked high")
 
 if __name__ == "__main__":
     main()
