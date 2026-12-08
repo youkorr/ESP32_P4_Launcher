@@ -10,7 +10,13 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        profile: [reference, ortho]
+        profile: [reference, ortho, ortho-v6]
+        # 40 MHz is an independent hardware experiment for the user's pre-v3 LCD-7B.
+        include:
+          - profile: reference-40
+            revision: pre-v3
+          - profile: ortho-v6-40
+            revision: pre-v3
         revision: [pre-v3, v3]
     runs-on: ubuntu-latest
     container:

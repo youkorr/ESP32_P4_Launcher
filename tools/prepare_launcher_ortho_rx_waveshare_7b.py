@@ -6,7 +6,7 @@ import subprocess
 
 ROOT = Path(__file__).resolve().parents[1]
 HOSTED = ROOT / "espressif__esp_hosted"
-REV = "696e5b9f62ef0acc851f42d7d782afbccc50943b"
+REV = "a6589d3ae5d36affa0c9eb171c0c752a031c8dbd"
 
 def replace_once(path, old, new):
     text = path.read_text()
@@ -16,7 +16,7 @@ def replace_once(path, old, new):
 
 def main():
     parser = argparse.ArgumentParser()
-    parser.add_argument("profile", choices=["reference", "ortho"])
+    parser.add_argument("profile", choices=["reference", "ortho", "ortho-v6", "reference-40", "ortho-v6-40"])
     parser.add_argument("revision", choices=["pre-v3", "v3"])
     args = parser.parse_args()
     profile = args.profile
@@ -228,20 +228,28 @@ def main():
     # Enable the driver's existing counters in both A/B profiles. A direct
     # symbol reference verifies the selected driver at link time.
     main_c = ROOT / "launcher/main/main.c"
-    replace_once(main_c, "void app_main(void)\n", "/* Transport counters exported by the pinned ESP-Hosted driver.\n * The strong reference also makes the link fail if that driver was not selected.\n * A separate low-priority sampler reports even after the transport becomes idle. */\nextern void portall_ortho_rx_snapshot(uint32_t out[8]);\n\nstatic void ortho_diag_task(void *arg)\n{\n    (void)arg;\n    uint32_t previous[8] = {0};\n    portall_ortho_rx_snapshot(previous);\n    int64_t previous_us = esp_timer_get_time();\n    const uint32_t dma_caps = MALLOC_CAP_INTERNAL | MALLOC_CAP_DMA | MALLOC_CAP_8BIT;\n    ESP_LOGI(\"ortho_diag\", \"engine=%lu sram_profile=%lu affinity=%d slots=%d clock_khz=%d\",\n             (unsigned long)previous[0], (unsigned long)previous[7],\n             CONFIG_PORTALL_P4_SDIO_AFFINITY, CONFIG_ESP_HOSTED_HOST_SDIO_RX_STAGING_SLOTS,\n             CONFIG_ESP_HOSTED_HOST_SDIO_CLK_KHZ);\n    for (;;) {\n        vTaskDelay(pdMS_TO_TICKS(2000));\n        uint32_t v[8] = {0};\n        portall_ortho_rx_snapshot(v);\n        int64_t now = esp_timer_get_time();\n        int64_t elapsed = now - previous_us;\n        uint32_t wire = v[4] - previous[4];\n        uint32_t direct = v[1] - previous[1];\n        uint32_t direct_bytes = v[3] - previous[3];\n        uint32_t fallback = v[2] - previous[2];\n        if (wire || direct || fallback || v[5] != previous[5] || v[6] != previous[6]) {\n            ESP_LOGI(\"ortho_diag\", \"engine=%lu dt_ms=%lu direct_pkts=%lu direct_B=%lu fallback=%lu wire_B=%lu SDIO_rx=%.2f Mbit/s ready_mask=0x%02lx sram_mask=0x%02lx dma_free=%u dma_largest=%u total_direct=%lu total_fallback=%lu\",\n                     (unsigned long)v[0], (unsigned long)(elapsed / 1000),\n                     (unsigned long)direct, (unsigned long)direct_bytes,\n                     (unsigned long)fallback, (unsigned long)wire,\n                     elapsed > 0 ? (double)wire * 8.0 / (double)elapsed : 0.0,\n                     (unsigned long)v[5], (unsigned long)v[6],\n                     (unsigned)heap_caps_get_free_size(dma_caps),\n                     (unsigned)heap_caps_get_largest_free_block(dma_caps),\n                     (unsigned long)v[1], (unsigned long)v[2]);\n        }\n        memcpy(previous, v, sizeof(previous));\n        previous_us = now;\n    }\n}\n\nvoid app_main(void)\n")
+    replace_once(main_c, "void app_main(void)\n", "/* Transport counters exported by the pinned ESP-Hosted driver.\n * The strong reference also makes the link fail if that driver was not selected.\n * A separate low-priority sampler reports even after the transport becomes idle. */\nextern void portall_ortho_rx_snapshot(uint32_t out[8]);\nextern void portall_ortho_rx_reads(uint32_t out[2]);\n\nstatic void ortho_diag_task(void *arg)\n{\n    (void)arg;\n    uint32_t previous[8] = {0};\n    portall_ortho_rx_snapshot(previous);\n    uint32_t previous_reads[2] = {0};\n    portall_ortho_rx_reads(previous_reads);\n    int64_t previous_us = esp_timer_get_time();\n    const uint32_t dma_caps = MALLOC_CAP_INTERNAL | MALLOC_CAP_DMA | MALLOC_CAP_8BIT;\n    ESP_LOGI(\"ortho_diag\", \"engine=%lu sram_profile=%lu affinity=%d slots=%d clock_khz=%d\",\n             (unsigned long)previous[0], (unsigned long)previous[7],\n             CONFIG_PORTALL_P4_SDIO_AFFINITY, CONFIG_ESP_HOSTED_HOST_SDIO_RX_STAGING_SLOTS,\n             CONFIG_ESP_HOSTED_HOST_SDIO_CLK_KHZ);\n    for (;;) {\n        vTaskDelay(pdMS_TO_TICKS(2000));\n        uint32_t v[8] = {0};\n        portall_ortho_rx_snapshot(v);\n        uint32_t reads[2] = {0};\n        portall_ortho_rx_reads(reads);\n        int64_t now = esp_timer_get_time();\n        int64_t elapsed = now - previous_us;\n        uint32_t wire = v[4] - previous[4];\n        uint32_t direct = v[1] - previous[1];\n        uint32_t direct_bytes = v[3] - previous[3];\n        uint32_t fallback = v[2] - previous[2];\n        if (wire || direct || fallback || v[5] != previous[5] || v[6] != previous[6]) {\n            ESP_LOGI(\"ortho_diag\", \"engine=%lu dt_ms=%lu direct_pkts=%lu direct_B=%lu fallback=%lu wire_B=%lu reads=%lu chained=%lu SDIO_rx=%.2f Mbit/s ready_mask=0x%02lx sram_mask=0x%02lx dma_free=%u dma_largest=%u total_direct=%lu total_fallback=%lu\",\n                     (unsigned long)v[0], (unsigned long)(elapsed / 1000),\n                     (unsigned long)direct, (unsigned long)direct_bytes,\n                     (unsigned long)fallback, (unsigned long)wire,\n                     (unsigned long)(reads[0] - previous_reads[0]),\n                     (unsigned long)(reads[1] - previous_reads[1]),\n                     elapsed > 0 ? (double)wire * 8.0 / (double)elapsed : 0.0,\n                     (unsigned long)v[5], (unsigned long)v[6],\n                     (unsigned)heap_caps_get_free_size(dma_caps),\n                     (unsigned)heap_caps_get_largest_free_block(dma_caps),\n                     (unsigned long)v[1], (unsigned long)v[2]);\n        }\n        memcpy(previous, v, sizeof(previous));\n        memcpy(previous_reads, reads, sizeof(previous_reads));\n        previous_us = now;\n    }\n}\n\nvoid app_main(void)\n")
     replace_once(main_c, "    ESP_LOGI(TAG, \"ready\");", "    ESP_LOGI(TAG, \"ready\");\n    if (xTaskCreate(ortho_diag_task, \"ortho_diag\", 4096, NULL, 1, NULL) != pdPASS)\n        ESP_LOGE(TAG, \"Ortho diagnostic sampler could not start\");")
-    enabled = profile == "ortho"
+    enabled = not profile.startswith("reference")
+    v6 = profile.startswith("ortho-v6")
+    clock_khz = 40000 if profile.endswith("-40") else 20000
+    slots = 3 if v6 else 2
+    affinity = 2 if v6 else int(enabled)
     with board.open("a") as out:
         out.write("\n# Experimental Hosted 3.1 / LCD-7B comparison\n")
         out.write("CONFIG_ESP_HOSTED_SDIO_SLOT_1=y\n")
         out.write("CONFIG_ESP_HOSTED_HOST_SDIO_BUS_WIDTH_4=y\n")
-        out.write("CONFIG_ESP_HOSTED_HOST_SDIO_CLK_KHZ=20000\n")
+        out.write(f"CONFIG_ESP_HOSTED_HOST_SDIO_CLK_KHZ={clock_khz}\n")
         out.write("CONFIG_ESP_HOSTED_HOST_SDIO_RX_STREAMING_MODE=y\n")
-        out.write("CONFIG_ESP_HOSTED_HOST_SDIO_RX_STAGING_SLOTS=2\n")
+        out.write(f"CONFIG_ESP_HOSTED_HOST_SDIO_RX_STAGING_SLOTS={slots}\n")
         out.write("CONFIG_PORTALL_P4_RX_ENGINE=y\n" if enabled else "# CONFIG_PORTALL_P4_RX_ENGINE is not set\n")
-        out.write(f"CONFIG_PORTALL_P4_SDIO_AFFINITY={int(enabled)}\n")
+        out.write(f"CONFIG_PORTALL_P4_SDIO_AFFINITY={affinity}\n")
         out.write(f"CONFIG_PORTALL_P4_RX_SRAM={int(enabled)}\n")
         out.write("CONFIG_ORTHO_RX_DIAGNOSTICS=y\n")
+        out.write("CONFIG_ORTHO_TX_ACK_BATCH=y\n" if v6 else "# CONFIG_ORTHO_TX_ACK_BATCH is not set\n")
+        out.write(f"CONFIG_ORTHO_SDIO_RX_CHAIN={4 if v6 else 0}\n")
+        if v6:
+            out.write("CONFIG_ORTHO_SDIO_RX_LAZY_CLEAR=y\n")
     print(f"Prepared {profile}: Hosted revision {actual}, LCD-7B reset active low")
 
 if __name__ == "__main__":
