@@ -33,6 +33,17 @@ PC est de 25 s. Les petits essais sont des diagnostics, pas des benchmarks de d�
 Les minima mémoire sont échantillonnés avant et après le transfert réussi et
 ne sont pas un minimum continu. Le code 0 en erreur de lecture indique EOF.
 
+## Comparaison graphique v0.1.2
+Le script PC v0.1.1 reste compatible. Sélectionner SRAM et UI LIVE, puis
+Start LAN test et attendre l'adresse. Faire trois essais `--kib 64`.
+Sélectionner ensuite UI FROZEN (même SRAM, même taille), Start LAN test,
+attendre `Ready - display frozen until result`, puis refaire trois essais.
+En mode FROZEN, le PAPP ne redessine plus l'écran après l'ouverture du serveur
+jusqu'au résultat; le tactile Cancel et la boucle de contrôle restent actifs.
+Les compteurs finaux sont affichés après le test. Le scanout matériel, les tâches
+firmware et le réseau restent actifs. Aucun autre paramètre TCP n'est modifié.
+Comparer aussi un ping PC vers le Tab5 au repos et pendant les essais.
+
 ## Essai réel Workspace
 Installer Workspace depuis le Store du Launcher. Faire d'abord un essai
 direct sur un serveur VNC déjà accessible. Pour limiter son trafic TCP:

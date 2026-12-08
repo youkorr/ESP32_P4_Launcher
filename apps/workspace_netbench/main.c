@@ -10,8 +10,9 @@ PAPP_MANIFEST(.id="tool.workspace_netbench",.name="Workspace NetBench",.version=
 #define MIB (1024u*1024u)
 static papp_mutex_t *lock;
 static papp_thread_t *worker;
-static atomic_bool cancel, done;
-static bool quit, psram;
+static atomic_bool cancel, done, listening;
+static bool quit, psram, quiet;
+static unsigned renders;
 static char status[96]="Connect Wi-Fi, then start";
 static char address[48]="";
 static char result[96]="";
@@ -88,6 +89,7 @@ static int run(void *arg) {
     if(!listener){last_error=err;goto end;}
     if((last_error=n->bind(listener,PORT))!=PAPP_E_OK||(last_error=n->listen(listener,1))!=PAPP_E_OK)goto end;
     set_status("Waiting for PC test (trusted LAN only)");
+    atomic_store(&listening,true);
     deadline=papp_time_us()+60000000LL;
     while(!stopped()&&!peer){
         peer=n->accept(listener,NULL,1000,&err);
@@ -149,9 +151,10 @@ static void act(int id,int x) {
     (void)x;
     if(id==UI_ID_CLOSE){quit=true;atomic_store(&cancel,true);}
     if(id==2&&!worker)psram=!psram;
+    if(id==3&&!worker)quiet=!quiet;
     if(id==1){
         if(worker){atomic_store(&cancel,true);return;}
-        atomic_store(&cancel,false);atomic_store(&done,false);
+        atomic_store(&cancel,false);atomic_store(&done,false);atomic_store(&listening,false);renders=0;
         papp_mutex_lock(lock);down=up=0;rx_bytes=tx_bytes=total_bytes=0;timeouts=0;result[0]=address[0]=0;
         sram_min=papp_mem_free_size(PAPP_MEM_FAST);psram_min=papp_mem_free_size(PAPP_MEM_LARGE);papp_mutex_unlock(lock);
         papp_thread_cfg_t cfg={.name="ws_netbench",.stack_size=8192,.prio=PAPP_PRIO_NORMAL,.core=-1};
@@ -165,24 +168,36 @@ int main(int argc,char **argv){
     papp_surface_t *surface=ui_open();
     if(!surface){papp_mutex_destroy(lock);return 1;}
     ui_touch_reset();papp_input_flush();
+    bool frozen=false;
     while(!quit&&!papp_exit_requested()){
         if(worker&&atomic_load(&done)){papp_thread_join(worker,PAPP_WAIT_FOREVER,NULL);worker=NULL;}
         ui_touch(surface,act);
+        if(!worker)frozen=false;
+        if(worker&&quiet&&frozen){papp_delay_ms(50);continue;}
+        bool freeze_after=worker&&quiet&&atomic_load(&listening);
         char st[96],ip[48],mem[96],rate[96],progress[96];
         papp_mutex_lock(lock);
         snprintf(st,sizeof(st),"%s",status);snprintf(ip,sizeof(ip),"%s",address);snprintf(mem,sizeof(mem),"%s",result);
         snprintf(rate,sizeof(rate),"RX %.2f Mbps | TX queued %.2f Mbps",down,up);
         snprintf(progress,sizeof(progress),"RX %u / TX %u / target %u KiB | TO %d",(unsigned)(rx_bytes/1024),(unsigned)(tx_bytes/1024),(unsigned)(total_bytes/1024),timeouts);
         papp_mutex_unlock(lock);
-        ui_begin(surface);ui_bar("Workspace NetBench",NULL,0,0,"Local TCP | v0.1.1",C_GREEN,false);
-        ui_text_c(ui_med,400,145,st,C_TEXT);
+        ui_begin(surface);ui_bar("Workspace NetBench",NULL,0,0,"Local TCP | v0.1.2",C_GREEN,false);
+        ui_text_c(ui_med,400,145,freeze_after?"Ready - display frozen until result":st,C_TEXT);
         ui_text_c(ui_large,400,215,ip[0]?ip:"Ready",C_OUT);
         ui_text_c(ui_med,400,280,rate,C_TEXT);
-        ui_text_c(ui_small,400,330,mem,C_DIM);
-        ui_text_c(ui_small,400,365,progress,C_OUT);
-        ui_button(40,410,340,56,worker?"Cancel":"Start LAN test",worker?C_RED:C_BLUE,1);
-        if(!worker)ui_button(420,410,340,56,psram?"I/O: PSRAM":"I/O: SRAM",C_RAISED,2);
-        ui_end(surface);papp_delay_ms(50);
+        ui_text_c(ui_small,400,310,mem,C_DIM);
+        ui_text_c(ui_small,400,345,progress,C_OUT);
+        char mode[80];snprintf(mode,sizeof(mode),"UI: %s | Active test draws: %u",quiet?"FROZEN":"LIVE",renders);
+        ui_text_c(ui_small,400,375,mode,C_DIM);
+        ui_button(20,410,260,56,worker?"Cancel":"Start LAN test",worker?C_RED:C_BLUE,1);
+        if(!worker){
+            ui_button(290,410,235,56,psram?"I/O: PSRAM":"I/O: SRAM",C_RAISED,2);
+            ui_button(535,410,245,56,quiet?"UI: FROZEN":"UI: LIVE",C_RAISED,3);
+        }
+        ui_end(surface);
+        if(worker)renders++;
+        if(freeze_after)frozen=true;
+        papp_delay_ms(50);
     }
     atomic_store(&cancel,true);
     if(worker)papp_thread_join(worker,PAPP_WAIT_FOREVER,NULL);
