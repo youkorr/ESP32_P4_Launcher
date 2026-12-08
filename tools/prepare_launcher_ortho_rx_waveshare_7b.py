@@ -266,6 +266,8 @@ def main():
         apply(ROOT, HOSTED)
         from ortho_waveshare_tx03 import apply as apply_test03
         apply_test03(ROOT, HOSTED)
+        from ortho_waveshare_tx04 import apply as apply_test04
+        apply_test04(ROOT, HOSTED)
     print(f"Prepared {profile}: Hosted revision {actual}, LCD-7B reset active low")
 
 if __name__ == "__main__":
