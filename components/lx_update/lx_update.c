@@ -68,6 +68,8 @@ static bool image_ok(esp_app_desc_t *desc)
 
 bool lx_update_available(char *version, size_t len)
 {
+    /* Experimental firmware: never offer an upstream image from SD. */
+    return false;
     esp_app_desc_t desc;
     if (!image_ok(&desc)) return false;
     if (strncmp(desc.version, esp_app_get_description()->version, sizeof(desc.version)) == 0)
@@ -78,6 +80,9 @@ bool lx_update_available(char *version, size_t len)
 
 esp_err_t lx_update_install(void (*progress)(int percent))
 {
+    /* Block the firmware install backend as well as the UI. */
+    ESP_LOGW(TAG, "Ortho experimental firmware: OTA install disabled; use USB flash");
+    return ESP_ERR_NOT_SUPPORTED;
     struct stat st;
     esp_app_desc_t desc;
     if (stat(LX_UPDATE_FILE, &st) != 0) return ESP_ERR_NOT_FOUND;

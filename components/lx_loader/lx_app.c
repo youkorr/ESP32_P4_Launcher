@@ -493,6 +493,11 @@ esp_err_t lx_app_launch(const char *path, int argc, const char *const *argv,
     if (s_state != LX_APP_IDLE)
         return fail(err, err_len, ESP_ERR_INVALID_STATE, "an app is already running");
 
+    ESP_LOGI(TAG, "Ortho launch %s: internal free=%u largest=%u exec free=%u PSRAM free=%u", path,
+             (unsigned)heap_caps_get_free_size(MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT),
+             (unsigned)heap_caps_get_largest_free_block(MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT),
+             (unsigned)heap_caps_get_free_size(MALLOC_CAP_INTERNAL | MALLOC_CAP_EXEC),
+             (unsigned)heap_caps_get_free_size(MALLOC_CAP_SPIRAM));
     lx_lpram_sweep();           /* low-power RAM IDF gave back (main task stack): never for the app's own memory */
     app_t *a = calloc(1, sizeof(*a));
     if (!a) return fail(err, err_len, ESP_ERR_NO_MEM, "out of memory");
@@ -506,6 +511,8 @@ esp_err_t lx_app_launch(const char *path, int argc, const char *const *argv,
     heap_caps_free(iobuf);
     if (e != ESP_OK) { app_free(a); return e; }
 
+    ESP_LOGI(TAG, "Ortho image loaded: exec=%p fast=%p internal largest=%u", a->exec, a->fast_exec,
+             (unsigned)heap_caps_get_largest_free_block(MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT));
     const papp_manifest_t *mf = app_manifest(a);
     uint32_t stack = (mf && mf->main_stack) ? mf->main_stack : DEFAULT_STACK;
     bool psram_stack = stack > MAX_INTERNAL_STACK || (mf && (mf->flags & PAPP_MF_STACK_PSRAM));
@@ -584,12 +591,15 @@ static void teardown(int code, bool forced)
     if (forced || code != 0) s_store_request_id[0] = 0;
     taskEXIT_CRITICAL(&s_handoff_mux);
     int threads = 0;
+    ESP_LOGI(TAG, "Ortho teardown %s: forced=%d busy=%d internal largest=%u", a->path, (int)forced,
+             (int)lx_svc_busy(), (unsigned)heap_caps_get_largest_free_block(MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT));
     lx_svc_request_exit();          /* blocking service calls (audio write) give up */
     if (!kill_app_tasks(a, &threads)) {
         ESP_LOGE(TAG, "app stuck inside a service call; rebooting");
         esp_restart();
     }
     if (threads) ESP_LOGW(TAG, "stopped %d app thread(s) still running at exit", threads);
+    ESP_LOGI(TAG, "Ortho teardown: tasks stopped");
     watch_idle(true);
 
     uint32_t na, nb, nf;
@@ -600,6 +610,7 @@ static void teardown(int code, bool forced)
 
     char path[sizeof(a->path)];
     strlcpy(path, a->path, sizeof(path));
+    ESP_LOGI(TAG, "Ortho teardown: services released; unmapping app");
     app_free(a);
     s_app = NULL;
     s_cur_path[0] = 0;

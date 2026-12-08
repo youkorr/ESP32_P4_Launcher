@@ -143,6 +143,10 @@ static void fail(const char *fmt, esp_err_t e)
 
 void lx_c6_update(const char *path)
 {
+    snprintf(s_error, sizeof(s_error), "Ortho experimental firmware: C6 update disabled");
+    s_percent = -1;
+    ESP_LOGW(TAG, "%s", s_error);
+    return;
     s_error[0] = 0;
 #ifndef OTA_BEGIN
     snprintf(s_error, sizeof(s_error), "This board can't update its Wi-Fi chip");

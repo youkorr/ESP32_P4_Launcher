@@ -114,6 +114,8 @@ static void sd_retry_task(void *arg)
 void app_main(void)
 {
     lx_devlink_early_init();
+    ESP_LOGI(TAG, "Ortho HP Test04 SAFE1: firmware OTA locked; reset_reason=%d; IDF=%s",
+             (int)esp_reset_reason(), esp_get_idf_version());
     if (s_failed.magic == 0x4641494C && esp_reset_reason() == ESP_RST_PANIC)
         ESP_LOGW(TAG, "before the panic: %u failed allocation(s), last %u bytes caps 0x%x in %s; internal free %u, largest %u",
                  (unsigned)s_failed.n, (unsigned)s_failed.size, (unsigned)s_failed.caps, s_failed.task,

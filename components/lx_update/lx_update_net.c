@@ -170,12 +170,18 @@ static void download_task(void *arg)
 
 void lx_update_online_check(void)
 {
+    s_c6_version[0] = 0;
+    fail("Ortho experimental firmware: firmware updates disabled; use USB flash.");
+    return;
     s_state = LX_ONLINE_BUSY;
     if (xTaskCreate(check_task, "lx_update", 10240, NULL, 3, NULL) != pdPASS) fail("Out of memory.");
 }
 
 void lx_update_online_download(void)
 {
+    s_c6_version[0] = 0;
+    fail("Ortho experimental firmware: firmware updates disabled; use USB flash.");
+    return;
     s_percent = 0;
     s_state = LX_ONLINE_BUSY;
     if (xTaskCreate(download_task, "lx_update", 10240, NULL, 3, NULL) != pdPASS) fail("Out of memory.");
@@ -183,6 +189,9 @@ void lx_update_online_download(void)
 
 void lx_update_online_download_c6(void)
 {
+    s_c6_version[0] = 0;
+    fail("Ortho experimental firmware: firmware updates disabled; use USB flash.");
+    return;
     s_percent = 0;
     s_state = LX_ONLINE_BUSY;
     if (xTaskCreate(download_task, "lx_update", 10240, (void *)1, 3, NULL) != pdPASS) fail("Out of memory.");
