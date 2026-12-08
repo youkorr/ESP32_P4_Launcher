@@ -5,7 +5,7 @@ from pathlib import Path
 import subprocess
 
 ROOT = Path(__file__).resolve().parents[1]
-HOSTED = ROOT / "esp_hosted"
+HOSTED = ROOT / "espressif__esp_hosted"
 REV = "696e5b9f62ef0acc851f42d7d782afbccc50943b"
 
 def replace_once(path, old, new):
@@ -44,7 +44,7 @@ def main():
     gpio_set_level(pin, EH_GPIO_LOW);""")
     manifest = ROOT / "boards/m5stack_tab5/board/idf_component.yml"
     replace_once(manifest, '  espressif/esp_hosted: "2.12.13"',
-        '  espressif/esp_hosted:\n    version: "*"\n    override_path: "../../../esp_hosted"')
+        '  espressif/esp_hosted:\n    version: "*"\n    override_path: "../../../espressif__esp_hosted"')
     common = ROOT / "launcher/sdkconfig.defaults"
     replace_once(common, "CONFIG_ESP_HOSTED_SDIO_HOST_INTERFACE=y",
         "CONFIG_ESP_HOSTED_HOST_TRANSPORT_BUS_SDIO=y")
