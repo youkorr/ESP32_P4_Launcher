@@ -5,7 +5,7 @@
 #include "sdkconfig.h"
 #include "lx_bt.h"
 
-#if CONFIG_BT_BLUEDROID_ENABLED && CONFIG_ESP_HOSTED_ENABLE_BT_BLUEDROID
+#if CONFIG_BT_BLUEDROID_ENABLED && (CONFIG_ESP_HOSTED_ENABLE_BT_BLUEDROID || CONFIG_ESP_HOSTED_HOST_FEAT_BT)
 
 #include <stdio.h>
 #include <stdlib.h>
@@ -19,7 +19,11 @@
 #include "lx_c6.h"
 #include "esp_log.h"
 #include "esp_hosted_misc.h"
+#if CONFIG_ESP_HOSTED_HOST_FEAT_BT
+#include "eh_host_feat_bt_mcu.h"
+#else
 #include "esp_hosted_bluedroid.h"
+#endif
 #include "esp_bt_main.h"
 #include "freertos/FreeRTOS.h"
 #include "freertos/queue.h"
@@ -154,14 +158,25 @@ static bool c6_switches_bt(void)
 static const esp_bluedroid_hci_driver_callbacks_t *s_host_cb;
 static volatile uint8_t s_feat_page;                /* the page of the last Read Local Extended Features */
 
+#if CONFIG_ESP_HOSTED_HOST_FEAT_BT
+static eh_host_bt_mcu_hci_tx_fn_t s_c6_tx;
+#endif
+
 static void c6_send(uint8_t *d, uint16_t len)
 {
     if (len >= 5 && d[0] == 0x01 && d[1] == (OP_READ_EXT_FEAT & 0xFF) && d[2] == (OP_READ_EXT_FEAT >> 8))
         s_feat_page = d[4];
+#if CONFIG_ESP_HOSTED_HOST_FEAT_BT
+    if (!s_c6_tx || s_c6_tx(d, len) != 0)
+        ESP_LOGE(TAG, "C6 HCI send failed");
+#else
     hosted_hci_bluedroid_send(d, len);
+#endif
 }
 
+#if !CONFIG_ESP_HOSTED_HOST_FEAT_BT
 static void c6_send_available(void) { if (s_host_cb && s_host_cb->notify_host_send_available) s_host_cb->notify_host_send_available(); }
+#endif
 
 static int c6_recv(uint8_t *d, uint16_t len)
 {
@@ -189,6 +204,37 @@ static int c6_recv(uint8_t *d, uint16_t len)
     return s_host_cb->notify_host_recv(d, len);
 }
 
+#if CONFIG_ESP_HOSTED_HOST_FEAT_BT
+/* Keep Launcher's LE-only feature response adaptation and USB HCI selection.
+ * Hosted 3.x exposes a single H4 byte-pipe subscription. */
+static void c6_rx_v3(const uint8_t *frame, uint16_t len, void *user)
+{
+    (void)user;
+    c6_recv((uint8_t *)(uintptr_t)frame, len);
+}
+
+static esp_err_t c6_register_cb(const esp_bluedroid_hci_driver_callbacks_t *cb)
+{
+    if (!cb) {
+        eh_host_bt_mcu_hci_unregister();
+        s_c6_tx = NULL;
+        s_host_cb = NULL;
+        return ESP_OK;
+    }
+    s_host_cb = cb;
+    s_c6_tx = eh_host_bt_mcu_hci_register(c6_rx_v3, NULL);
+    if (!s_c6_tx) { s_host_cb = NULL; return ESP_FAIL; }
+    return ESP_OK;
+}
+
+static bool c6_check_send_available(void) { return s_c6_tx != NULL; }
+
+static const esp_bluedroid_hci_driver_operations_t k_c6_ops = {
+    .send = c6_send,
+    .check_send_available = c6_check_send_available,
+    .register_host_callback = c6_register_cb,
+};
+#else
 static const esp_bluedroid_hci_driver_callbacks_t k_c6_cb = {
     .notify_host_send_available = c6_send_available,
     .notify_host_recv = c6_recv,
@@ -205,6 +251,8 @@ static const esp_bluedroid_hci_driver_operations_t k_c6_ops = {
     .check_send_available = hosted_hci_bluedroid_check_send_available,
     .register_host_callback = c6_register_cb,
 };
+
+#endif
 
 /* The C6's controller on, its HCI open; false: no BLE on this C6 */
 static bool c6_up(volatile bool *abort)
@@ -224,13 +272,21 @@ static bool c6_up(volatile bool *abort)
         esp_err_t e = esp_hosted_bt_controller_enable();
         if (e != ESP_OK) ESP_LOGW(TAG, "C6 BT controller enable: %s", esp_err_to_name(e));   /* may be on already */
     }
+#if !CONFIG_ESP_HOSTED_HOST_FEAT_BT
     hosted_hci_bluedroid_open();
+#endif
     return true;
 }
 
 static void c6_down(void)
 {
+#if CONFIG_ESP_HOSTED_HOST_FEAT_BT
+    eh_host_bt_mcu_hci_unregister();
+    s_c6_tx = NULL;
+    s_host_cb = NULL;
+#else
     hosted_hci_bluedroid_close();
+#endif
     if (c6_switches_bt()) esp_hosted_bt_controller_disable();
 }
 

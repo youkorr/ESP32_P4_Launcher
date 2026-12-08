@@ -60,6 +60,10 @@ def main():
         board.write_text(board.read_text().replace(old,new))
     replace_once(board, "CONFIG_ESP_HOSTED_SDIO_RESET_ACTIVE_HIGH=y",
         "# Tab5 reset polarity patched identically in both profiles")
+    replace_once(board, "CONFIG_ESP_HOSTED_ENABLE_BT_BLUEDROID=y",
+        "CONFIG_ESP_HOSTED_HOST_FEAT_BT=y")
+    replace_once(board, "CONFIG_ESP_HOSTED_BLUEDROID_HCI_VHCI=y",
+        "# Hosted 3.x uses its HCI byte pipe instead of legacy VHCI")
     enabled = profile == "ortho"
     with board.open("a") as out:
         out.write("\n# Experimental Hosted 3.1 / Tab5 comparison\n")
