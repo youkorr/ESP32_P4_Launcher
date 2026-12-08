@@ -25,6 +25,7 @@ expected = [
     "CONFIG_PORTALL_P4_RX_ENGINE=y" if enabled else "# CONFIG_PORTALL_P4_RX_ENGINE is not set",
     f"CONFIG_PORTALL_P4_SDIO_AFFINITY={int(enabled)}",
     f"CONFIG_PORTALL_P4_RX_SRAM={int(enabled)}",
+    "CONFIG_ORTHO_RX_DIAGNOSTICS=y",
 ]
 missing = [x for x in expected if x not in lines]
 if missing:

@@ -30,3 +30,7 @@ RX/TX, memory, timeout counts and any boot/network errors. The full
 image can change the partition/boot state; validate the flash layout
 and device revision first. Never update the C6 as part of this test.
 No inference about performance is warranted until hardware measurements.
+
+## Runtime RX verification
+
+Both comparison profiles now compile the pinned transport telemetry and link directly to `portall_ortho_rx_snapshot`. The launcher starts a low-priority 2 s sampler after `home_start`, reporting the compiled engine, affinity, SDIO clock, staging masks, interval logical wire bytes, direct packet/byte counts, fallback counts, and DMA heap. Read `ortho_diag` with `python papp_dev.py log --seconds 60` over USB while running LAN NetBench in another terminal. Engine=1 with increasing direct_pkts proves the eligible single-copy path is running; engine=0 should have zero direct counters. A zero SRAM mask is not proof of disabled single-copy. SDIO_rx includes transport overhead and averages over the sample interval, including idle time. Driver read/drain/wifi timing reports are independent and are not CPU load. Diagnostics add timing/atomic/log overhead; compare only equally instrumented builds. Keep bus speed, TCP settings and all current profile flags unchanged. No C6 update.

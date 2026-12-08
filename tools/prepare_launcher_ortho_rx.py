@@ -279,6 +279,11 @@ def main():
                   "default Hosted 3.1 polarity (park high), 50 ms pulse, "
                   "rather than the previous unsuccessful park-low pulse. "
                   "All three changes require hardware verification. No C6 firmware update.\\n".replace("\\n", "\n"))
+    # Enable the driver's existing counters in both A/B profiles. A direct
+    # symbol reference verifies the selected driver at link time.
+    main_c = ROOT / "launcher/main/main.c"
+    replace_once(main_c, "void app_main(void)\n", "/* Transport counters exported by the pinned ESP-Hosted driver.\n * The strong reference also makes the link fail if that driver was not selected.\n * A separate low-priority sampler reports even after the transport becomes idle. */\nextern void portall_ortho_rx_snapshot(uint32_t out[8]);\n\nstatic void ortho_diag_task(void *arg)\n{\n    (void)arg;\n    uint32_t previous[8] = {0};\n    portall_ortho_rx_snapshot(previous);\n    int64_t previous_us = esp_timer_get_time();\n    const uint32_t dma_caps = MALLOC_CAP_INTERNAL | MALLOC_CAP_DMA | MALLOC_CAP_8BIT;\n    ESP_LOGI(\"ortho_diag\", \"engine=%lu sram_profile=%lu affinity=%d slots=%d clock_khz=%d\",\n             (unsigned long)previous[0], (unsigned long)previous[7],\n             CONFIG_PORTALL_P4_SDIO_AFFINITY, CONFIG_ESP_HOSTED_HOST_SDIO_RX_STAGING_SLOTS,\n             CONFIG_ESP_HOSTED_HOST_SDIO_CLK_KHZ);\n    for (;;) {\n        vTaskDelay(pdMS_TO_TICKS(2000));\n        uint32_t v[8] = {0};\n        portall_ortho_rx_snapshot(v);\n        int64_t now = esp_timer_get_time();\n        int64_t elapsed = now - previous_us;\n        uint32_t wire = v[4] - previous[4];\n        uint32_t direct = v[1] - previous[1];\n        uint32_t direct_bytes = v[3] - previous[3];\n        uint32_t fallback = v[2] - previous[2];\n        if (wire || direct || fallback || v[5] != previous[5] || v[6] != previous[6]) {\n            ESP_LOGI(\"ortho_diag\", \"engine=%lu dt_ms=%lu direct_pkts=%lu direct_B=%lu fallback=%lu wire_B=%lu SDIO_rx=%.2f Mbit/s ready_mask=0x%02lx sram_mask=0x%02lx dma_free=%u dma_largest=%u total_direct=%lu total_fallback=%lu\",\n                     (unsigned long)v[0], (unsigned long)(elapsed / 1000),\n                     (unsigned long)direct, (unsigned long)direct_bytes,\n                     (unsigned long)fallback, (unsigned long)wire,\n                     elapsed > 0 ? (double)wire * 8.0 / (double)elapsed : 0.0,\n                     (unsigned long)v[5], (unsigned long)v[6],\n                     (unsigned)heap_caps_get_free_size(dma_caps),\n                     (unsigned)heap_caps_get_largest_free_block(dma_caps),\n                     (unsigned long)v[1], (unsigned long)v[2]);\n        }\n        memcpy(previous, v, sizeof(previous));\n        previous_us = now;\n    }\n}\n\nvoid app_main(void)\n")
+    replace_once(main_c, "    ESP_LOGI(TAG, \"ready\");", "    ESP_LOGI(TAG, \"ready\");\n    if (xTaskCreate(ortho_diag_task, \"ortho_diag\", 4096, NULL, 1, NULL) != pdPASS)\n        ESP_LOGE(TAG, \"Ortho diagnostic sampler could not start\");")
     enabled = profile == "ortho"
     with board.open("a") as out:
         out.write("\n# Experimental Hosted 3.1 / Tab5 comparison\n")
@@ -290,7 +295,7 @@ def main():
         out.write("CONFIG_PORTALL_P4_RX_ENGINE=y\n" if enabled else "# CONFIG_PORTALL_P4_RX_ENGINE is not set\n")
         out.write(f"CONFIG_PORTALL_P4_SDIO_AFFINITY={int(enabled)}\n")
         out.write(f"CONFIG_PORTALL_P4_RX_SRAM={int(enabled)}\n")
-        out.write("# CONFIG_ORTHO_RX_DIAGNOSTICS is not set\n")
+        out.write("CONFIG_ORTHO_RX_DIAGNOSTICS=y\n")
     print(f"Prepared {profile}: Hosted revision {actual}, Tab5 diagnostic reset parked high")
 
 if __name__ == "__main__":
