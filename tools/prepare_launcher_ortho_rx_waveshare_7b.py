@@ -264,6 +264,8 @@ def main():
     if profile == "ortho-v6-hp-40":
         from ortho_waveshare_tx02 import apply
         apply(ROOT, HOSTED)
+        from ortho_waveshare_tx03 import apply as apply_test03
+        apply_test03(ROOT, HOSTED)
     print(f"Prepared {profile}: Hosted revision {actual}, LCD-7B reset active low")
 
 if __name__ == "__main__":
