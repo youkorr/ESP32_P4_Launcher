@@ -82,6 +82,10 @@ void I_StartTic(void)
 
 /* ── Timing ──────────────────────────────────────────────────────────── */
 
+#ifdef ORTHO_DOOM_GAME60
+long long ortho_doom_time_us(void) { return (long long)_papp_svc->get_time_us(); }
+#endif
+
 int I_GetTimeMS(void)
 {
     return (int)(_papp_svc->get_time_us() / 1000);
@@ -89,7 +93,7 @@ int I_GetTimeMS(void)
 
 int I_GetTime(void)
 {
-    return I_GetTimeMS() * TICRATE * realtic_clock_rate / 100000;
+    return (int)((_papp_svc->get_time_us() / 1000) * (int64_t)TICRATE * realtic_clock_rate / 100000);
 }
 
 void I_uSleep(unsigned long usecs)

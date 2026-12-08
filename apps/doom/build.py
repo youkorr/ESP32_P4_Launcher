@@ -23,6 +23,10 @@ GAME = ["am_map.c", "d_client.c", "d_deh.c", "d_items.c", "d_main.c", "d_server.
 GLUE = ["papp_main.c", "papp_i_video.c", "papp_i_sound.c", "papp_i_system.c", "papp_rg_stubs.c", "papp_syscalls.c"]
 
 srcs = [os.path.join(ENGINE, f) for f in GAME] + [os.path.join(HERE, f) for f in GLUE]
-v1build.build("doom", srcs, includes=[os.path.join(HERE, "compat"), ENGINE],
-              defines=["-DRETRO_GO=1", "-DHAVE_CONFIG_H=1", "-DIRAM_ATTR=", "-fno-common", "-O2"],
-              menu_button="PAPP_BTN_X", volume_button="0", rename_main=True, icon_dir=HERE, title='Doom')
+experimental = os.environ.get("ORTHO_DOOM_GAME60") == "1"
+v1build.build("doom_ortho" if experimental else "doom", srcs,
+              includes=[os.path.join(HERE, "compat"), ENGINE],
+              defines=["-DRETRO_GO=1", "-DHAVE_CONFIG_H=1", "-DIRAM_ATTR=", "-fno-common", "-O2"]
+                      + (["-DORTHO_DOOM_GAME60=1"] if experimental else []),
+              menu_button="PAPP_BTN_X", volume_button="0", rename_main=True, icon_dir=HERE,
+              title="Doom Ortho" if experimental else "Doom")

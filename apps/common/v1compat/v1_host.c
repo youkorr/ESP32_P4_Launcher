@@ -60,13 +60,37 @@ static papp_surface_t *surface_for(int w, int h)
     }
     if (!s_surf) {
         papp_surface_cfg_t cfg = { .width = w, .height = h, .format = PAPP_PIXFMT_RGB565,
-                                   .scale = PAPP_SCALE_FIT_ASPECT, .buffers = 1 };
+                                   .scale = PAPP_SCALE_FIT_ASPECT,
+#ifdef ORTHO_DOOM_GAME60
+                                   .buffers = 2
+#else
+                                   .buffers = 1
+#endif
+        };
         s_surf = papp_disp_surface_create(&cfg);
         s_sw = w;
         s_sh = h;
     }
     return s_surf;
 }
+
+#ifdef ORTHO_DOOM_GAME60
+/* Write the palette conversion directly into the compositor's writable
+ * surface. present() transfers its ownership, rotating to the other buffer;
+ * the old source is kept alive until the worker finishes. Single producer. */
+uint16_t *ortho_doom_acquire(int w, int h, int *stride)
+{
+    papp_surface_t *s = surface_for(w, h);
+    if (!s) return NULL;
+    s_draw_thread = papp_thread_self();
+    s_drawn = true;
+    return papp_disp_lock(s, stride);
+}
+int ortho_doom_submit(void)
+{
+    return s_surf ? papp_disp_present(s_surf) : -1;
+}
+#endif
 
 static void d_write_frame_custom(const uint16_t *buf, uint16_t w, uint16_t h, float scale, bool swap)
 {

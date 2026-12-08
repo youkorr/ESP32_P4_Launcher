@@ -29,7 +29,33 @@ static uint16_t palette_lut[256];
 int current_palette = 0;
 
 /* Frame conversion buffer (allocated in PSRAM) */
+#ifndef ORTHO_DOOM_GAME60
 static uint16_t *s_conv_buf = NULL;
+#else
+extern uint16_t *ortho_doom_acquire(int w, int h, int *stride);
+extern int ortho_doom_submit(void);
+static uint32_t s_frames, s_failed, s_render_count;
+static int64_t s_start, s_convert_us, s_submit_us, s_render_us, s_acquire_us;
+void ortho_doom_render_sample(int64_t us)
+{
+    s_render_us += us;
+    s_render_count++;
+}
+/* A small hot routine, not the entire engine, fits the PAPP FAST budget.
+ * Four independent palette lookups per iteration; native RGB565 byte order. */
+static __attribute__((section(".fast.text"), noinline)) void convert_row(
+    uint16_t *dst, const uint8_t *src, int w, const uint16_t *lut)
+{
+    int x = 0;
+    for (; x + 3 < w; x += 4) {
+        dst[x] = lut[src[x]];
+        dst[x+1] = lut[src[x+1]];
+        dst[x+2] = lut[src[x+2]];
+        dst[x+3] = lut[src[x+3]];
+    }
+    for (; x < w; ++x) dst[x] = lut[src[x]];
+}
+#endif
 
 /* Surface structure for retro-go compatibility in stubs */
 static uint16_t surface_palette[256];
@@ -58,6 +84,39 @@ void I_UpdateNoBlit(void)
 
 void I_FinishUpdate(void)
 {
+#ifdef ORTHO_DOOM_GAME60
+    if (!surface_data || papp_exit_requested) return;
+    const int w = SCREENWIDTH, h = SCREENHEIGHT;
+    if (w <= 0 || h <= 0 || w > 320 || h > 200) return;
+    int64_t t0 = _papp_svc->get_time_us();
+    if (!s_start) s_start = t0;
+    int stride = 0;
+    uint16_t *dst = ortho_doom_acquire(w, h, &stride);
+    int64_t t1 = _papp_svc->get_time_us();
+    s_acquire_us += t1 - t0;
+    if (!dst || stride < w) {
+        s_failed++;
+    } else {
+        for (int y = 0; y < h; ++y)
+            convert_row(dst + y * stride, surface_data + y * w, w, palette_lut);
+        int64_t t2 = _papp_svc->get_time_us();
+        s_convert_us += t2 - t1;
+        if (ortho_doom_submit() == 0) s_frames++;
+        else s_failed++;
+        s_submit_us += _papp_svc->get_time_us() - t2;
+    }
+    int64_t now = _papp_svc->get_time_us();
+    if (now - s_start >= 2000000) {
+        unsigned n = s_frames + s_failed;
+        _papp_svc->log_printf("doom_ortho: queued=%lu fps_x100=%lu failures=%lu render_us=%lu palette_us=%lu acquire_us=%lu submit_us=%lu samples=%lu\n",
+            (unsigned long)s_frames, (unsigned long)((uint64_t)s_frames * 100000000ULL / (now - s_start)),
+            (unsigned long)s_failed, (unsigned long)(s_render_count ? s_render_us / s_render_count : 0),
+            (unsigned long)(n ? s_convert_us / n : 0), (unsigned long)(n ? s_acquire_us / n : 0),
+            (unsigned long)(n ? s_submit_us / n : 0), (unsigned long)s_render_count);
+        s_start = now; s_frames = s_failed = s_render_count = 0;
+        s_render_us = s_convert_us = s_acquire_us = s_submit_us = 0;
+    }
+#else
     if (!surface_data || !s_conv_buf)
         return;
 
@@ -79,6 +138,7 @@ void I_FinishUpdate(void)
 
     /* Submit: 320×200 input, scale 2.4, rotate 270° via PPA */
     _papp_svc->display_write_frame_custom(s_conv_buf, 320, h, 2.4f, false);
+#endif
 }
 
 bool I_StartDisplay(void)
@@ -114,6 +174,7 @@ void I_InitGraphics(void)
     }
     __builtin_memset(surface_data, 0, SCREENWIDTH * SCREENHEIGHT);
 
+    #ifndef ORTHO_DOOM_GAME60
     /* Allocate RGB565 conversion buffer */
     s_conv_buf = (uint16_t *)_papp_svc->mem_caps_alloc(
         320 * 240 * sizeof(uint16_t), PAPP_MEM_CAP_SPIRAM);
@@ -122,6 +183,7 @@ void I_InitGraphics(void)
         return;
     }
 
+    #endif
     /* Set up rg_surface (used by stubs) */
     s_surface.width = SCREENWIDTH;
     s_surface.height = SCREENHEIGHT;

@@ -281,7 +281,15 @@ void D_Display (void)
 
     // Now do the drawing
     if (viewactive)
+#ifdef ORTHO_DOOM_GAME60
+      extern long long ortho_doom_time_us(void);
+      extern void ortho_doom_render_sample(int64_t us);
+      int64_t render_start = ortho_doom_time_us();
+#endif
       R_RenderPlayerView (&players[displayplayer]);
+#ifdef ORTHO_DOOM_GAME60
+      ortho_doom_render_sample(ortho_doom_time_us() - render_start);
+#endif
     if (automapmode & am_active)
       AM_Drawer();
     ST_Drawer((viewheight != SCREENHEIGHT) || ((automapmode & am_active) && !(automapmode & am_overlay)), redrawborderstuff);
@@ -710,14 +718,23 @@ static void D_DoomMainSetup(void)
 
   lprintf(LO_INFO, "M_LoadDefaults: Load system defaults.\n");
   M_LoadDefaults(); // load before initing other systems
+#ifdef ORTHO_DOOM_GAME60
+  movement_smooth = 1;   /* redraw between original 35 Hz logic ticks */
+#endif
 
   // Try loading iwad specified as parameter
   if ((p = M_CheckParm("-iwad")) && (++p < myargc))
     D_AddFile(myargv[p]);
 
   // If that fails then try known standard iwad names
-  for (int i = 0; !numwadfiles && standard_iwads[i]; i++)
+  for (int i = 0; !numwadfiles && standard_iwads[i]; i++) {
+#ifdef ORTHO_DOOM_GAME60
+    char path[128];
+    snprintf(path, sizeof(path), "/sd/roms/doom/%s", standard_iwads[i]);
+    if (D_AddFile(path)) break;
+#endif
     D_AddFile(standard_iwads[i]);
+  }
 
   if (!numwadfiles)
     I_Error("IWAD not found\n");

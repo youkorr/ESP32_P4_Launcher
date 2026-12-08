@@ -108,10 +108,13 @@ int app_entry(const app_services_t *svc)
         "doom",
         "-save", "/sd/saves/doom",
         "-iwad", "/sd/roms/doom/doom.wad",
+#ifdef ORTHO_DOOM_GAME60
+        "-config", "/sd/saves/doom/prboom-ortho.cfg",
+#endif
         NULL
     };
     myargv = doom_argv;
-    myargc = 5;
+    myargc = (int)(sizeof(doom_argv) / sizeof(doom_argv[0])) - 1;
 
     /* Run game on this thread (setjmp for emergency exit) */
     if (setjmp(s_exit_jmp) == 0) {
