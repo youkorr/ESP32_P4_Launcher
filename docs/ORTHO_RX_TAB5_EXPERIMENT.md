@@ -14,6 +14,13 @@ These are experimental builds, not validated firmware. Existing LVGL and
 other component versions are initially retained; IDF 6 compatibility
 may need additional changes. No C6 firmware is built or flashed here.
 
+Both experimental profiles temporarily exclude the vendored IDF 5.5 camera
+stack and board_camera.c (camera capture and camera recording unavailable).
+The Launcher already supplies weak unsupported-camera BSP functions.
+Camera sources remain intact in Git; only the disposable build is changed.
+This isolates networking from the unrelated camera HAL/GDMA migration.
+It is not a full-feature replacement for the official Launcher.
+
 Do not flash until compilation succeeds and the build is reviewed.
 Back up the current firmware/configuration and SD card, and keep the
 official v0.41.1 full image for rollback. Use the same PAPP NetBench

@@ -64,6 +64,22 @@ def main():
         "CONFIG_ESP_HOSTED_HOST_FEAT_BT=y")
     replace_once(board, "CONFIG_ESP_HOSTED_BLUEDROID_HCI_VHCI=y",
         "# Hosted 3.x uses its HCI byte pipe instead of legacy VHCI")
+    # Network-only diagnostic: the vendored 5.5 camera stack overrides native
+    # IDF 6 drivers and uses removed private HAL/DMA APIs. Exclude it from both
+    # disposable profiles until the camera pipeline is ported separately.
+    # lx_svc_cam.c already supplies unsupported-camera weak BSP functions.
+    extra = ROOT / "boards/m5stack_tab5/extra_components.txt"
+    for component in ("lx_camdrv", "espressif__esp_cam_sensor",
+                      "espressif__esp_video", "esp_driver_cam", "espressif__esp_h264"):
+        replace_once(extra, f"drivers/{component}\n", "")
+    board_cmake = ROOT / "boards/m5stack_tab5/board/CMakeLists.txt"
+    replace_once(board_cmake, ' "board_camera.c"', "")
+    replace_once(board_cmake, " esp_timer lx_camdrv", " esp_timer")
+    for option in ("CONFIG_CAMERA_SC202CS", "CONFIG_CAMERA_SC202CS_MIPI_RAW8_1280X720_30FPS",
+                   "CONFIG_CAMERA_SC202CS_DEFAULT_IPA_JSON_CONFIGURATION_FILE",
+                   "CONFIG_ESP_VIDEO_ENABLE_ISP_PIPELINE_CONTROLLER"):
+        replace_once(board, f"{option}=y", f"# {option} omitted for network-only test")
+    print("Network-only Tab5 profiles: camera capture and recording unavailable")
     enabled = profile == "ortho"
     with board.open("a") as out:
         out.write("\n# Experimental Hosted 3.1 / Tab5 comparison\n")

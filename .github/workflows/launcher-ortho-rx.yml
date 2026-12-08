@@ -42,7 +42,7 @@ jobs:
           idf.py -B build_m5stack_tab5 size
           cd build_m5stack_tab5
           mkdir -p ../../dist
-          python -m esptool --chip esp32p4 merge-bin -o ../../dist/launcher_m5stack_tab5_${{ matrix.profile }}_experimental_full.bin @flash_args
+          python -m esptool --chip esp32p4 merge-bin -o ../../dist/launcher_m5stack_tab5_${{ matrix.profile }}_network_only_experimental_full.bin @flash_args
           cp launcher_m5stack_tab5.bin ../../dist/
           cp ../sdkconfig.m5stack_tab5 ../../dist/
           cp flasher_args.json ../../dist/
@@ -51,6 +51,6 @@ jobs:
           cp docs/ORTHO_RX_TAB5_EXPERIMENT.md dist/
       - uses: actions/upload-artifact@v4
         with:
-          name: tab5-idf611-${{ matrix.profile }}-experimental
+          name: tab5-idf611-${{ matrix.profile }}-network-only-experimental
           path: dist/
           if-no-files-found: error
