@@ -153,6 +153,7 @@ static void to_panel(const lx_rect_t *r, int *px, int *py)
     switch (bsp_info()->display_rot) {
     case 270: *px = s_dh - r->y - r->h; *py = r->x; break;
     case 90:  *px = r->y;               *py = s_dw - r->x - r->w; break;
+    case 180: *px = s_dw - r->x - r->w; *py = s_dh - r->y - r->h; break;
     default:  *px = r->x;               *py = r->y; break;
     }
 }
@@ -929,7 +930,8 @@ esp_err_t lx_comp_screenshot(char *path, size_t len)
     const uint16_t *px = bsp_display_fb(bsp_display_visible());
     for (int y = h - 1; y >= 0; y--) {
         for (int x = 0; x < w; x++) {
-            row[x] = rot == 270 ? px[x * pw + (h - 1 - y)] : rot == 90 ? px[(w - 1 - x) * pw + y] : px[y * pw + x];
+            row[x] = rot == 270 ? px[x * pw + (h - 1 - y)] : rot == 90 ? px[(w - 1 - x) * pw + y] :
+                     rot == 180 ? px[(h - 1 - y) * pw + (w - 1 - x)] : px[y * pw + x];
         }
         fwrite(row, 1, stride, f);
     }

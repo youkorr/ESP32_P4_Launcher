@@ -22,7 +22,7 @@ static bsp_info_t s_info = {
     .caps      = 0,      /* USB OTG HS port; the rest is set at init */
     .display_w = BOARD_LCD_H_RES,
     .display_h = BOARD_LCD_V_RES,
-    .display_rot = 0,                   /* landscape panel */
+    .display_rot = 180,                 /* LCD-7B mounted upside down */
 };
 
 static bool s_sd_mounted;
