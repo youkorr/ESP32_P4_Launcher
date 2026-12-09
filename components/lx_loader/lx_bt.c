@@ -39,6 +39,7 @@ static volatile int  s_users;
 static volatile bool s_running, s_classic;
 static volatile uint32_t s_gen;
 static bool s_c6_failed, s_ctrl_init;
+static int64_t s_usb_retry_after;
 static int  s_afh_chan = -1;                    /* Wi-Fi channel the hop sets avoid now (0: none) */
 
 /* ── BLE event fan-out ──────────────────────────────────────────────────── */
@@ -309,7 +310,9 @@ static int acquire_job(void *a)
     }
     bool dongle = lx_bt_usb_present();
     if (q->need_classic && !dongle) return 0;
+    if(dongle && esp_timer_get_time()<s_usb_retry_after) return 0;
     if (dongle && !lx_bt_usb_open()) {
+        s_usb_retry_after=esp_timer_get_time()+15000000LL;
         lx_bt_usb_close();
         if (q->need_classic) return 0;
         dongle = false;                 /* an unusable dongle: BLE runs on the C6 */
@@ -323,8 +326,10 @@ static int acquire_job(void *a)
     }
     if (e != ESP_OK) {
         ESP_LOGE(TAG, "Bluedroid start on %s: %s", dongle ? lx_bt_usb_name() : "the C6", esp_err_to_name(e));
-        if (dongle) lx_bt_usb_close();
-        else {
+        if (dongle) {
+            s_usb_retry_after=esp_timer_get_time()+15000000LL;
+            lx_bt_usb_close();
+        } else {
             c6_down();
             s_c6_failed = true;         /* not again until the next app */
         }

@@ -7,6 +7,7 @@
  * lx_hid (opens devices — needs delays, so not in the callback).
  */
 #include "lx_input.h"
+#include "bsp.h"
 #include "lx_input_priv.h"
 #include "lx_hid_parse.h"
 
@@ -902,6 +903,10 @@ static void usb_lib_task(void *arg)
 esp_err_t lx_input_usb_start(void)
 {
 #if CONFIG_USB_HOST_HUBS_SUPPORTED
+    if(!strcmp(bsp_info()->id,"waveshare_p4_7b")){
+        s_fs_forced=true;
+        ESP_LOGI(TAG,"ortho_bt: Waveshare USB full speed by default");
+    }
     FILE *f = fopen("/sd/config/usb_full_speed.txt", "r");
     if (f) { fclose(f); s_fs_forced = true; ESP_LOGI(TAG, "USB port held at full speed (usb_full_speed.txt)"); }
 #endif

@@ -68,6 +68,6 @@ jobs:
           cp build/apps/quake_ortho/quake_ortho.elf build/apps/quake_ortho/quake_ortho.map dist/
       - uses: actions/upload-artifact@v4
         with:
-          name: waveshare-game60-portall-bt-fps
+          name: waveshare-game60-bt3-safe-fps
           path: dist/
           if-no-files-found: error

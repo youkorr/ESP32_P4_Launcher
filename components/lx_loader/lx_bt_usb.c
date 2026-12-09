@@ -71,6 +71,10 @@ static usb_host_client_handle_t s_client;
 static SemaphoreHandle_t s_mx, s_cmd_free, s_acl_free;
 static dongle_t s_d;
 static volatile bool s_present, s_streaming;
+static bool s_close_started;
+static volatile bool s_faulted;
+static unsigned s_recoveries;
+static TickType_t s_recovery_window;
 static uint8_t s_new[8];
 static volatile int s_nnew;
 static const esp_bluedroid_hci_driver_callbacks_t *s_host_cb;
@@ -358,13 +362,13 @@ static void in_done(usb_transfer_t *t)
 
 static void out_done(usb_transfer_t *t)
 {
-    INF_DEC();
     if (t->status != USB_TRANSFER_STATUS_COMPLETED && t->status != USB_TRANSFER_STATUS_CANCELED &&
         t->status != USB_TRANSFER_STATUS_NO_DEVICE)
         ESP_LOGW(TAG, "%s transfer failed: %d", t->bEndpointAddress ? "ACL" : "command", t->status);
     xSemaphoreTake(s_mx, portMAX_DELAY);
     for (int i = 0; i < N_CMD; i++) if (s_d.cmd[i] == t) { s_d.cmd_busy[i] = false; xSemaphoreGive(s_cmd_free); }
     for (int i = 0; i < N_ACL; i++) if (s_d.acl[i] == t) { s_d.acl_busy[i] = false; xSemaphoreGive(s_acl_free); }
+    INF_DEC();
     xSemaphoreGive(s_mx);
     if (s_host_cb && s_host_cb->notify_host_send_available) s_host_cb->notify_host_send_available();
 }
@@ -442,13 +446,16 @@ static void usb_send(uint8_t *data, uint16_t len)
         }
         xSemaphoreTake(s_mx, portMAX_DELAY);
         usb_transfer_t *t = NULL;
-        for (int i = 0; i < N_CMD && !t; i++) if (!s_d.cmd_busy[i]) { s_d.cmd_busy[i] = true; t = s_d.cmd[i]; }
+        if(s_present && s_streaming && !s_d.gone && !s_d.restarted)
+            for(int i=0;i<N_CMD && !t;i++) if(!s_d.cmd_busy[i]){s_d.cmd_busy[i]=true;t=s_d.cmd[i];}
+        /* Reserve before releasing the mutex so teardown cannot free t
+         * between selection and submission. out_done releases reservation. */
+        if(t) INF_INC();
         xSemaphoreGive(s_mx);
-        if (!t) return;
+        if(!t){xSemaphoreGive(s_cmd_free);return;}
         if (s_d.serial) {                   /* H4 on the bulk OUT endpoint, type byte and all */
             memcpy(t->data_buffer, data, len);
             t->num_bytes = len;
-            INF_INC();
             if (usb_host_transfer_submit(t) != ESP_OK) out_done(t);
             return;
         }
@@ -460,7 +467,6 @@ static void usb_send(uint8_t *data, uint16_t len)
         s->wLength = len - 1;
         memcpy(t->data_buffer + sizeof(usb_setup_packet_t), data + 1, len - 1);
         t->num_bytes = sizeof(usb_setup_packet_t) + len - 1;
-        INF_INC();
         if (usb_host_transfer_submit_control(s_client, t) != ESP_OK) out_done(t);
     } else if (type == H4_ACL) {
         if (len >= 3) out_count((uint16_t)((data[1] | data[2] << 8) & 0x0FFF), 1);
@@ -471,13 +477,16 @@ static void usb_send(uint8_t *data, uint16_t len)
         }
         xSemaphoreTake(s_mx, portMAX_DELAY);
         usb_transfer_t *t = NULL;
-        for (int i = 0; i < N_ACL && !t; i++) if (!s_d.acl_busy[i]) { s_d.acl_busy[i] = true; t = s_d.acl[i]; }
+        if(s_present && s_streaming && !s_d.gone && !s_d.restarted)
+            for(int i=0;i<N_ACL && !t;i++) if(!s_d.acl_busy[i]){s_d.acl_busy[i]=true;t=s_d.acl[i];}
+        /* Reserve before releasing the mutex so teardown cannot free t
+         * between selection and submission. out_done releases reservation. */
+        if(t) INF_INC();
         xSemaphoreGive(s_mx);
-        if (!t) return;
+        if(!t){xSemaphoreGive(s_acl_free);return;}
         int skip = s_d.serial ? 0 : 1;      /* USB: the endpoint says it's ACL; serial: the type byte does */
         memcpy(t->data_buffer, data + skip, len - skip);
         t->num_bytes = len - skip;
-        INF_INC();
         if (usb_host_transfer_submit(t) != ESP_OK) out_done(t);
     }
     /* SCO (0x03) and anything else: not on this transport */
@@ -598,9 +607,20 @@ static bool open_stream(void);
 
 bool lx_bt_usb_open(void)
 {
+    if(s_faulted){s_why="USB HCI transport fault; unplug and reconnect dongle";return false;}
+    /* A previous close cancels asynchronously. Do not submit a transfer
+     * that still belongs to the USB client, even after a stack stop. */
+    for(int i=0;i<50 && s_d.inflight>0 && lx_bt_usb_present();i++) vTaskDelay(pdMS_TO_TICKS(10));
+    if(!lx_bt_usb_present() || s_d.inflight>0){
+        s_why="USB HCI transfers not drained";return false;
+    }
     s_opening = true;
     bool ok = open_stream();
     s_opening = false;
+    if(!ok){
+        s_faulted=true;
+        ESP_LOGE(TAG,"ortho_bt: open failed: %s",s_why);
+    }
     return ok;
 }
 
@@ -959,22 +979,29 @@ static void open_dongle(uint8_t addr)
         xSemaphoreGive(s_mx);
         return;
     }
+    s_close_started=false;
+    s_faulted=false;
+    s_recoveries=0;
+    s_recovery_window=xTaskGetTickCount();
     s_present = true;
     d = s_d;
     ESP_LOGI(TAG, "%04X:%04X %s: Bluetooth controller (events 0x%02X, ACL 0x%02X/0x%02X)",
              dd->idVendor, dd->idProduct, d.name, d.ep_evt, d.ep_in, d.ep_out);
     if (dd->idVendor == 0x0BDA || dd->idVendor == 0x2357 || dd->idVendor == 0x0B05)
-        ESP_LOGW(TAG, "a Realtek chip, it may need a firmware download (not done yet): Classic may not work");
+        ESP_LOGI(TAG, "Realtek-family USB ID: ROM version will be checked before Bluedroid");
     lx_bt_speaker_dongle(true);
     lx_bt_pads_dongle(true);
 }
 
-static void close_dongle(void)
+static bool close_dongle(void)
 {
     dongle_t *d = &s_d;
     d->gone = true;
     s_streaming = false;
-    lx_bt_transport_lost();                 /* Bluedroid stops; its commands are refused meanwhile */
+    if(!s_close_started){
+        s_close_started=true;
+        lx_bt_transport_lost();
+    }
     uint8_t eps[] = { d->ep_evt, d->ep_in, d->ep_out };
     for (int i = 0; i < 3; i++) {
         if (!eps[i]) continue;
@@ -983,8 +1010,13 @@ static void close_dongle(void)
     }
     /* The flushed transfers come back through their callbacks; only then may they be freed */
     for (int i = 0; i < 40 && d->inflight > 0; i++) usb_host_client_handle_events(s_client, pdMS_TO_TICKS(25));
-    if (d->inflight > 0) ESP_LOGW(TAG, "%d transfers did not come back", d->inflight);
+    if(d->inflight>0){
+        ESP_LOGW(TAG,"ortho_bt: %d transfers still owned by USB; deferring cleanup",d->inflight);
+        vTaskDelay(pdMS_TO_TICKS(50));
+        return false;
+    }
     xSemaphoreTake(s_mx, portMAX_DELAY);
+    if(d->inflight>0){xSemaphoreGive(s_mx);return false;}
     s_present = false;
     free_all(d);
     usb_host_interface_release(s_client, d->dev, d->iface);
@@ -994,6 +1026,8 @@ static void close_dongle(void)
     xSemaphoreGive(s_mx);
     lx_bt_speaker_dongle(false);
     lx_bt_pads_dongle(false);
+    s_close_started=false;
+    return true;
 }
 
 static void client_cb(const usb_host_client_event_msg_t *msg, void *arg)
@@ -1020,13 +1054,23 @@ static void client_task(void *arg)
              * identified again, the stack restarts on it and the speaker and pads reconnect */
             uint8_t addr = s_d.addr;
             ESP_LOGW(TAG, "%s restarted by itself: starting it again", s_d.name);
-            close_dongle();
+            if(!close_dongle()) continue;
             for (int i = 0; i < 100 && lx_bt_running(); i++) vTaskDelay(pdMS_TO_TICKS(30));
             open_dongle(addr);
         }
         else if (s_present && s_d.failed) {
             /* A failed IN transfer halts its endpoint: clear it and go on */
             s_d.failed = false;
+            /* Stop resubmission before flushing. Never resubmit the same
+             * transfer while its completion is still pending. */
+            bool was_streaming=s_streaming;
+            s_streaming=false;
+            TickType_t now=xTaskGetTickCount();
+            if(now-s_recovery_window>pdMS_TO_TICKS(10000)){
+                s_recovery_window=now;s_recoveries=0;
+            }
+            s_recoveries++;
+            vTaskDelay(1);
             uint8_t eps[] = { s_d.ep_evt, s_d.ep_in };
             for (int i = 0; i < 2; i++) {
                 if (!eps[i]) continue;
@@ -1035,8 +1079,16 @@ static void client_task(void *arg)
             }
             for (int i = 0; i < 10 && s_d.inflight > 0; i++) usb_host_client_handle_events(s_client, pdMS_TO_TICKS(10));
             for (int i = 0; i < 2; i++) if (eps[i]) usb_host_endpoint_clear(s_d.dev, eps[i]);
-            ESP_LOGW(TAG, "restarted after a transfer error");
-            if (s_streaming) {
+            if(s_d.inflight>0 || s_recoveries>3){
+                s_faulted=true;
+                s_why="USB HCI recovery stopped; unplug and reconnect dongle";
+                ESP_LOGE(TAG,"ortho_bt: recovery stopped inflight=%d attempts=%u",s_d.inflight,s_recoveries);
+                lx_bt_transport_lost();
+                continue;
+            }
+            ESP_LOGW(TAG,"ortho_bt: recovered USB HCI attempt %u",s_recoveries);
+            if(was_streaming && !s_d.gone && !s_faulted){
+                s_streaming=true;
                 s_ev_len = s_acl_len = 0;
                 s_h4 = 0;
                 if (s_d.evt) {
