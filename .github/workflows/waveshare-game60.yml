@@ -40,6 +40,8 @@ jobs:
           idf.py -B build_ortho -DLX_BOARD=${{ matrix.board }} reconfigure
           cd ..
           python tools/check_launcher_042_ortho.py ${{ matrix.board }} launcher/sdkconfig.${{ matrix.board }}
+          grep -qx 'CONFIG_CHERRYUSB_HOST=y' launcher/sdkconfig.${{ matrix.board }}
+          grep -qx 'CONFIG_CHERRYUSB_HOST_DWC2_ESP=y' launcher/sdkconfig.${{ matrix.board }}
       - name: Build and collect firmware
         shell: bash
         run: |
@@ -80,6 +82,6 @@ jobs:
           printf 'Enable native LAN NetBench on port 7262; remove this file and reboot to disable.\n' > dist/SDcard/config/ortho_netbench.txt
       - uses: actions/upload-artifact@v4
         with:
-          name: waveshare-game60-bt5-portall-ledger-native-netbench
+          name: waveshare-game60-bt6-cherryusb-exclusive
           path: dist/
           if-no-files-found: error

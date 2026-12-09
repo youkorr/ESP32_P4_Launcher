@@ -1,5 +1,5 @@
 idf_component_register(
-    SRCS "lx_app.c" "lx_services.c" "lx_svc_disp.c" "lx_svc_audio.c" "lx_svc_input.c" "lx_svc_thrd.c" "lx_svc_ui.c" "lx_svc_net.c" "lx_svc_ble.c" "lx_svc_ble_bd.c" "lx_bt.c" "lx_bt_usb.c" "ortho_hci_ledger.cpp" "hci_ledger.cpp" "lx_bt_speaker.c" "lx_bt_pads.c" "lx_bt_testpad.c" "lx_lpram.c" "lx_svc_usbh.c" "lx_svc_pwr.c" "lx_svc_irq.c" "lx_svc_codec.c" "lx_svc_cam.c" "lx_mp4.c" "lx_demux.c" "lx_svc_espn.c"
+    SRCS "lx_app.c" "lx_services.c" "lx_svc_disp.c" "lx_svc_audio.c" "lx_svc_input.c" "lx_svc_thrd.c" "lx_svc_ui.c" "lx_svc_net.c" "lx_svc_ble.c" "lx_svc_ble_bd.c" "lx_bt.c" "lx_bt_usb.c" "lx_bt_cherry.c" "ortho_hci_ledger.cpp" "hci_ledger.cpp" "lx_bt_speaker.c" "lx_bt_pads.c" "lx_bt_testpad.c" "lx_lpram.c" "lx_svc_usbh.c" "lx_svc_pwr.c" "lx_svc_irq.c" "lx_svc_codec.c" "lx_svc_cam.c" "lx_mp4.c" "lx_demux.c" "lx_svc_espn.c"
     INCLUDE_DIRS "include"
     PRIV_INCLUDE_DIRS "."
     REQUIRES papp_abi esp_mm
@@ -15,4 +15,16 @@ target_compile_definitions(${COMPONENT_LIB} PRIVATE LX_HOSTED_MAJOR=${hosted_maj
 # Test aid: idf.py -DLX_BT_TESTPAD=1 builds a launcher that poses as a BLE gamepad (lx_bt_testpad.c)
 if(LX_BT_TESTPAD)
     target_compile_definitions(${COMPONENT_LIB} PRIVATE LX_BT_TESTPAD=1)
+endif()
+
+# Portall's descriptor fix, after the component manager downloads CherryUSB.
+if(CONFIG_CHERRYUSB_HOST)
+    idf_component_get_property(cherry_dir cherry-embedded__cherryusb COMPONENT_DIR)
+    set(cherry_cfg "${cherry_dir}/osal/idf/usb_config.h")
+    file(READ "${cherry_cfg}" cherry_text)
+    string(REPLACE "#define CONFIG_USBHOST_MAX_INTF_ALTSETTINGS 2" "#define CONFIG_USBHOST_MAX_INTF_ALTSETTINGS 8" cherry_text "${cherry_text}")
+    if(NOT cherry_text MATCHES "#define CONFIG_USBHOST_MAX_INTF_ALTSETTINGS 8")
+        message(FATAL_ERROR "CherryUSB Bluetooth descriptor patch missing")
+    endif()
+    file(WRITE "${cherry_cfg}" "${cherry_text}")
 endif()

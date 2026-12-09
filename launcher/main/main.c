@@ -189,11 +189,16 @@ void app_main(void)
         vTaskDelay(pdMS_TO_TICKS(1000));
         for(int i=0;i<30 && lx_net_state()==LX_NET_CONNECTING;i++)vTaskDelay(pdMS_TO_TICKS(100));
         ortho_boot_memory("before_usb");
+#if CONFIG_CHERRYUSB_HOST
+        ESP_LOGI(TAG,"BT6: CherryUSB exclusive; IDF USB HID/storage disabled");
+        lx_bt_start_usb();
+#else
         esp_err_t usb_err=lx_input_usb_start();
         if(usb_err==ESP_OK){
             lx_bt_start_usb();
             if(lx_usbdisk_start()!=ESP_OK) ESP_LOGW(TAG,"USB storage unavailable");
         }else ESP_LOGE(TAG,"ortho_bt4: deferred USB startup: %s",esp_err_to_name(usb_err));
+#endif
         ortho_boot_memory("after_usb");
     }
     extern void ortho_native_netbench_start(void);
