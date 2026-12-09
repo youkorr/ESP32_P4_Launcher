@@ -27,6 +27,11 @@ jobs:
           test "$(idf.py --version)" = "ESP-IDF v5.5.6" || idf.py --version | grep -E 'v5[.]5[.]6([[:space:]]|$)'
           python tools/prepare_launcher_042_ortho.py ${{ matrix.board }}
           python tools/prepare_portall_rtl.py
+      - name: Test Portall HCI Ledger on host
+        shell: bash
+        run: |
+          g++ -std=c++17 -O2 -Icomponents/lx_loader tools/ortho_hci_ledger_test.cpp components/lx_loader/hci_ledger.cpp -o /tmp/ortho-ledger-test
+          /tmp/ortho-ledger-test
       - name: Verify effective network settings
         shell: bash
         run: |
@@ -71,8 +76,10 @@ jobs:
           cp build/apps/workspace_netbench/workspace_netbench.papp dist/SDcard/apps/workspace_netbench/
           if test -f build/apps/workspace_netbench/icon.png; then cp build/apps/workspace_netbench/icon.png dist/SDcard/apps/workspace_netbench/; fi
           cp tools/workspace_netbench.py dist/
+          mkdir -p dist/SDcard/config
+          printf 'Enable native LAN NetBench on port 7262; remove this file and reboot to disable.\n' > dist/SDcard/config/ortho_netbench.txt
       - uses: actions/upload-artifact@v4
         with:
-          name: waveshare-game60-bt4-rx-fullscreen-netbench
+          name: waveshare-game60-bt5-portall-ledger-native-netbench
           path: dist/
           if-no-files-found: error

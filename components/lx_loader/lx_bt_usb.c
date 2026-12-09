@@ -26,6 +26,7 @@
 #include "esp_timer.h"
 #include <string.h>
 #include "lx_bt_priv.h"
+#include "ortho_hci_ledger.h"
 #include "bsp.h"
 #include "esp_log.h"
 #include "usb/usb_host.h"
@@ -106,7 +107,11 @@ static uint32_t s_rx;                   /* serial: bytes received while streamin
 
 static void deliver(uint8_t *p, int len)
 {
-    if (s_host_cb && s_streaming && !s_d.restarted) s_host_cb->notify_host_recv(p, (uint16_t)len);
+    const esp_bluedroid_hci_driver_callbacks_t *cb=s_host_cb;
+    if(cb && s_streaming && !s_d.restarted && !s_d.gone){
+        if(p[0]==H4_EVT && len>=3)ortho_ledger_received(p+1,(uint16_t)(len-1));
+        cb->notify_host_recv(p,(uint16_t)len);
+    }
 }
 
 /* Counterfeit CSR8510 dongles (0A12:0001, HCI revision = LMP subversion 0x1d86) answer Read Local
@@ -340,7 +345,7 @@ static void in_done(usb_transfer_t *t)
 {
     INF_DEC();
     bool evt = t == s_d.evt;
-    if (t->status == USB_TRANSFER_STATUS_COMPLETED) {
+    if (t->status == USB_TRANSFER_STATUS_COMPLETED && s_streaming && !s_d.gone) {
         if (s_d.serial) h4_feed(t->data_buffer, t->actual_num_bytes);
         else if (evt) evt_feed(t->data_buffer, t->actual_num_bytes);
         else acl_feed(t->data_buffer, t->actual_num_bytes);
@@ -443,6 +448,7 @@ static void usb_send(uint8_t *data, uint16_t len)
     if (type == H4_CMD) {
         if (len < 4 || len - 1 > CMD_MAX || !xSemaphoreTake(s_cmd_free, pdMS_TO_TICKS(500))) {
             ESP_LOGW(TAG, "command dropped");
+            if(s_host_cb && len>=4)refuse(data,len);
             return;
         }
         xSemaphoreTake(s_mx, portMAX_DELAY);
@@ -451,9 +457,12 @@ static void usb_send(uint8_t *data, uint16_t len)
             for(int i=0;i<N_CMD && !t;i++) if(!s_d.cmd_busy[i]){s_d.cmd_busy[i]=true;t=s_d.cmd[i];}
         /* Reserve before releasing the mutex so teardown cannot free t
          * between selection and submission. out_done releases reservation. */
-        if(t) INF_INC();
+        if(t){
+            INF_INC();
+            if(s_host_cb)ortho_ledger_sent(data+1,len-1,(uint32_t)(esp_timer_get_time()/1000));
+        }
         xSemaphoreGive(s_mx);
-        if(!t){xSemaphoreGive(s_cmd_free);return;}
+        if(!t){xSemaphoreGive(s_cmd_free);if(s_host_cb)refuse(data,len);return;}
         if (s_d.serial) {                   /* H4 on the bulk OUT endpoint, type byte and all */
             memcpy(t->data_buffer, data, len);
             t->num_bytes = len;
@@ -464,7 +473,7 @@ static void usb_send(uint8_t *data, uint16_t len)
         s->bmRequestType = 0x20;            /* host to device, class, device */
         s->bRequest = 0;
         s->wValue = 0;
-        s->wIndex = 0;
+        s->wIndex = s_d.iface;
         s->wLength = len - 1;
         memcpy(t->data_buffer + sizeof(usb_setup_packet_t), data + 1, len - 1);
         t->num_bytes = sizeof(usb_setup_packet_t) + len - 1;
@@ -501,6 +510,7 @@ static bool usb_send_available(void)
 
 static esp_err_t usb_register_cb(const esp_bluedroid_hci_driver_callbacks_t *cb)
 {
+    ortho_ledger_reset();
     s_host_cb = cb;
     return ESP_OK;
 }
@@ -735,6 +745,8 @@ static void free_all(dongle_t *d)
 static bool alloc_all(dongle_t *d, uint16_t mps_in)
 {
     int bulk = mps_in && BULK_IN % mps_in == 0 ? BULK_IN : (BULK_IN / (mps_in ? mps_in : 64) + 1) * (mps_in ? mps_in : 64);
+    if(!d->serial && mps_in && !strcmp(bsp_info()->id,"waveshare_p4_7b"))
+        bulk=mps_in; /* Portall: parse each USB packet, even when ACL ends on full MPS */
     bool ok = !d->mps_evt || usb_host_transfer_alloc(d->mps_evt, 0, &d->evt) == ESP_OK;  /* serial: no event endpoint */
     for (int i = 0; i < N_BULKIN && ok; i++) ok = usb_host_transfer_alloc(bulk, 0, &d->in[i]) == ESP_OK;
     for (int i = 0; i < N_CMD && ok; i++) ok = usb_host_transfer_alloc(sizeof(usb_setup_packet_t) + CMD_MAX, 0, &d->cmd[i]) == ESP_OK;
@@ -994,6 +1006,22 @@ static void open_dongle(uint8_t addr)
     lx_bt_pads_dongle(true);
 }
 
+static void ledger_emit(const uint8_t *p,uint16_t n)
+{
+    uint8_t h4[259];
+    if(n>sizeof(h4)-1)return;
+    h4[0]=H4_EVT;memcpy(h4+1,p,n);
+    const esp_bluedroid_hci_driver_callbacks_t *cb=s_host_cb;
+    if(cb)cb->notify_host_recv(h4,n+1);
+}
+static void ledger_transport_lost(void)
+{
+    if(s_host_cb){
+        unsigned n=ortho_ledger_lost(ledger_emit);
+        ESP_LOGW(TAG,"ortho_bt5: ledger completed %u pending HCI events",n);
+    }
+    lx_bt_transport_lost();
+}
 static bool close_dongle(void)
 {
     dongle_t *d = &s_d;
@@ -1001,7 +1029,7 @@ static bool close_dongle(void)
     s_streaming = false;
     if(!s_close_started){
         s_close_started=true;
-        lx_bt_transport_lost();
+        ledger_transport_lost();
     }
     uint8_t eps[] = { d->ep_evt, d->ep_in, d->ep_out };
     for (int i = 0; i < 3; i++) {
@@ -1084,7 +1112,7 @@ static void client_task(void *arg)
                 s_faulted=true;
                 s_why="USB HCI recovery stopped; unplug and reconnect dongle";
                 ESP_LOGE(TAG,"ortho_bt: recovery stopped inflight=%d attempts=%u",s_d.inflight,s_recoveries);
-                lx_bt_transport_lost();
+                ledger_transport_lost();
                 continue;
             }
             ESP_LOGW(TAG,"ortho_bt: recovered USB HCI attempt %u",s_recoveries);

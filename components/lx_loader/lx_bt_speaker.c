@@ -27,6 +27,7 @@
 #include <stdio.h>
 #include <string.h>
 #include "lx_bt_priv.h"
+#include "bsp.h"
 #include "esp_timer.h"
 #include "lx_audio.h"
 #include "esp_heap_caps.h"
@@ -65,6 +66,11 @@ static volatile int  s_paused;        /* scans and pad pairing: no reconnect att
 static volatile int64_t s_connect_t;    /* when the current connect attempt started */
 static char     s_err[128];
 static TimerHandle_t s_retry;
+static TimerHandle_t s_scan_timer;
+static volatile bool s_scan_classic_only;
+static void scan_done_job(void *a);
+static void scan_timeout_job(void *a);
+static void scan_timeout_tick(TimerHandle_t t){(void)t;lx_bt_post(scan_timeout_job,NULL);}
 
 static EXT_RAM_BSS_ATTR lx_bt_found_t s_found[LX_BT_MAX_FOUND];
 static volatile int  s_nfound;
@@ -467,6 +473,8 @@ static void scan_done_job(void *a)
         esp_ble_gap_stop_scanning();
         s_ble_scan = false;
     }
+    if(s_scan_timer)xTimerStop(s_scan_timer,0);
+    if(s_scan_classic_only)esp_bt_gap_set_scan_mode(ESP_BT_CONNECTABLE,ESP_BT_NON_DISCOVERABLE);
     ESP_LOGI(TAG,"ortho_bt: scan completed, %d devices",s_nfound);
     s_scanning = false;
     if (s_scan_hold) {
@@ -475,6 +483,15 @@ static void scan_done_job(void *a)
     }
 }
 
+static void scan_timeout_job(void *a)
+{
+    (void)a;
+    if(!s_scanning)return;
+    ESP_LOGW(TAG,"ortho_bt5: scan deadline; cancelling");
+    esp_bt_gap_cancel_discovery();
+    set_err("Scan timed out; retry pairing");
+    scan_done_job(NULL);
+}
 static void gap_cb(esp_bt_gap_cb_event_t ev, esp_bt_gap_cb_param_t *p)
 {
     switch (ev) {
@@ -537,7 +554,8 @@ void lx_bt_speaker_stack_down(void)
     esp_a2d_source_deinit();
     s_linked = false;
     s_held = false;
-    s_scanning = s_scan_hold = s_ble_scan = false;
+    s_scanning = s_scan_hold = s_ble_scan = s_inquiry = false;
+    if(s_scan_timer)xTimerStop(s_scan_timer,0);
     s_state = s_on && s_saved ? (lx_bt_usb_present() ? LX_BT_SPK_RETRY : LX_BT_SPK_NO_DONGLE) : LX_BT_SPK_OFF;
 }
 
@@ -556,6 +574,7 @@ void lx_bt_speaker_init(void)
     s_state = s_on && s_saved ? LX_BT_SPK_NO_DONGLE : LX_BT_SPK_OFF;
     s_retry = xTimerCreate("bt_spk", pdMS_TO_TICKS(RETRY_MS), pdTRUE, NULL, retry_tick);
     if (s_retry) xTimerStart(s_retry, 0);
+    s_scan_timer=xTimerCreate("bt_scan_limit",pdMS_TO_TICKS(35000),pdFALSE,NULL,scan_timeout_tick);
     if (s_saved) ESP_LOGI(TAG, "saved speaker %s (%s)", s_name, s_on ? "on" : "off");
 }
 
@@ -592,7 +611,12 @@ static void scan_job(void *a)
     }
     lx_bt_speaker_wait_page();
     lx_bt_pads_cancel_open();
-    ble_scan_start();
+    s_scan_classic_only=!strcmp(bsp_info()->id,"waveshare_p4_7b");
+    if(s_scan_classic_only){
+        esp_bt_gap_set_scan_mode(ESP_BT_CONNECTABLE,ESP_BT_GENERAL_DISCOVERABLE);
+        ESP_LOGI(TAG,"ortho_bt5: Classic-only pairing (Portall policy)");
+    }else ble_scan_start();
+    if(s_scan_timer)xTimerReset(s_scan_timer,0);
     esp_err_t scan_err=esp_bt_gap_start_discovery(ESP_BT_INQ_MODE_GENERAL_INQUIRY, SCAN_S, 0);
     ESP_LOGI(TAG,"ortho_bt: classic inquiry %s",esp_err_to_name(scan_err));
     if (scan_err != ESP_OK) {

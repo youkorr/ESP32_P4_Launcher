@@ -196,5 +196,7 @@ void app_main(void)
         }else ESP_LOGE(TAG,"ortho_bt4: deferred USB startup: %s",esp_err_to_name(usb_err));
         ortho_boot_memory("after_usb");
     }
+    extern void ortho_native_netbench_start(void);
+    ortho_native_netbench_start();
     ESP_LOGI(TAG, "ready");
 }

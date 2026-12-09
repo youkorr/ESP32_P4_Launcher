@@ -26,8 +26,8 @@ def pace(start, count, mbps):
     if mbps > 0:
         time.sleep(max(0, start + count * 8 / (mbps * 1e6) - time.monotonic()))
 
-def bench(host, size, cap):
-    with socket.create_connection((host, PORT), timeout=10) as sock:
+def bench(host, size, cap, port=PORT):
+    with socket.create_connection((host, port), timeout=10) as sock:
         sock.settimeout(25)
         sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
         header = struct.pack(">4sI", b"PLB1", size)
@@ -119,6 +119,7 @@ def main():
     sub = parser.add_subparsers(dest="command", required=True)
     b = sub.add_parser("bench")
     b.add_argument("panel")
+    b.add_argument("--native",action="store_true",help="native firmware TCP 7262 (SD marker required)")
     sizes=b.add_mutually_exclusive_group()
     sizes.add_argument("--mib",type=int,choices=(1,4))
     sizes.add_argument("--kib",type=int,choices=(16,64,256))
@@ -135,7 +136,7 @@ def main():
             parser.error("cap must be 0 or 0.6..1000")
         size=args.kib*1024 if args.kib else (args.mib or 4)*1024*1024
         try:
-            print(json.dumps(bench(args.panel,size,args.cap),indent=2))
+            print(json.dumps(bench(args.panel,size,args.cap,7262 if args.native else PORT),indent=2))
         except (OSError,ValueError) as exc:
             print(f"Test failed: {exc}. Photograph panel counters / error before retry.",file=sys.stderr)
             raise SystemExit(1)
