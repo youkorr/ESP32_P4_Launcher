@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Overlay Ortho V6 onto official 0.42.0 in a fresh IDF 6.1.1 checkout."""
+"""Overlay Ortho V6 onto official 0.42.0 in a fresh IDF 5.5.6 checkout."""
 import argparse
 from pathlib import Path
 import subprocess
@@ -79,32 +79,9 @@ CONFIG_ORTHO_SDIO_RX_LAZY_CLEAR=y
         with board.open("a") as out:
             out.write("\nCONFIG_CHERRYUSB=y\nCONFIG_CHERRYUSB_HOST=y\nCONFIG_CHERRYUSB_HOST_DWC2_ESP=y\n# CONFIG_CHERRYUSB_HOST_BLUETOOTH is not set\n")
     if not tab:
-        from migrate_game60_idf611 import apply as migrate_idf611
-        migrate_idf611()
-        # IDF 6 removed the built-in json component. Preserve the cJSON API.
-        update = ROOT / "components/lx_update"
-        replace_once(update / "CMakeLists.txt", "esp-tls mbedtls json)", "esp-tls mbedtls espressif__cjson)")
-        (update / "idf_component.yml").write_text('dependencies:\n  espressif/cjson: "1.7.19"\n')
-        launcher_main = ROOT / "launcher/main"
-        replace_once(launcher_main / "CMakeLists.txt", "fatfs vfs json lwip", "fatfs vfs espressif__cjson lwip")
-        replace_once(launcher_main / "idf_component.yml", '  lvgl/lvgl: "9.2.2"\n',
-            '  lvgl/lvgl: "9.2.2"\n  espressif/cjson: "1.7.19"\n')
-        # Check all project component definitions, not only the first one
-        # reported by CMake. Comments and the legacy USB tree are excluded.
-        import re
-        roots = (ROOT / "components", ROOT / "launcher/main", board_dir)
-        stale_json = []
-        for root in roots:
-            for cmake in root.rglob("CMakeLists.txt"):
-                code = "\n".join(line.split("#", 1)[0] for line in cmake.read_text().splitlines())
-                for match in re.finditer(r"\b(?:PRIV_REQUIRES|REQUIRES)\s+([^)]*)", code):
-                    if re.search(r'(?<![\w/.-])json(?![\w/.-])', match.group(1)):
-                        stale_json.append(str(cmake.relative_to(ROOT)))
-                        break
-        if stale_json:
-            raise RuntimeError("Legacy json dependency still present: " + ", ".join(sorted(set(stale_json))))
-        print("IDF 6.1 cJSON dependency verified in lx_update and launcher/main")
-
+        # BT13: use the original IDF 5.5.6 dependencies and APIs.
+        # No IDF 6 USB, JSON, crypto or MSC migration is applied.
+        # Keep CherryUSB exclusive: the IDF USB host remains dormant.
         # BT9: one HCI policy variable at a time. Keep the original BT7
         # continuous audio behavior for a meaningful active-audio comparison.
         speaker = ROOT / "components/lx_loader/lx_bt_speaker.c"
@@ -122,7 +99,7 @@ CONFIG_ORTHO_SDIO_RX_LAZY_CLEAR=y
         else if (data[1] == 0x0D && len >= 8) data[6] &= ~0x04; /* Write Link Policy Settings (handle, policy) */
     }""", """    /* BT9: leave Bluedroid's link policy unchanged, as Portall does. */""")
         replace_once(cherry, '    ESP_LOGI(TAG,"CherryUSB 1.6.1 HS host exclusive, init=%d",e);',
-            '    ESP_LOGI(TAG,"BT12: independent stereo mixer clock; legacy role/credits; selectable AFH; CherryUSB 1.6.1 HS init=%d",e);')
+            '    ESP_LOGI(TAG,"BT13 IDF5.5.6: independent stereo mixer clock; legacy role/credits; selectable AFH; CherryUSB 1.6.1 HS init=%d",e);')
         # BT10: isolate the manually forced AFH map. Default to the controller's
         # native policy as in Portall. Restore BT9 policy via an SD marker + reboot.
         bt = ROOT / "components/lx_loader/lx_bt.c"
@@ -137,6 +114,8 @@ CONFIG_ORTHO_SDIO_RX_LAZY_CLEAR=y
         from ortho_bt12_audio import apply as audio_bt12
         from ortho_bt12_diagnostics import apply as diagnostics_bt12
         audio_bt12(ROOT, replace_once)
+        # IDF 5.5.6 legacy PCM source uses fixed 44.1 kHz stereo S16.
+        replace_once(speaker, "            uint8_t f = p->audio_cfg.mcc.cie.sbc_info.samp_freq;\n            s_rate = f & ESP_A2D_SBC_CIE_SF_48K ? 48000 : f & ESP_A2D_SBC_CIE_SF_44K ? 44100 :\n                     f & ESP_A2D_SBC_CIE_SF_32K ? 32000 : 16000;", "            s_rate = 44100; /* IDF 5.5.6 legacy PCM feeding contract */")
         diagnostics_bt12(ROOT, replace_once)
     # Preserve network and graphics, except for necessary IDF API migration.
     net = ROOT / "components/lx_net/lx_net.c"
@@ -157,7 +136,7 @@ CONFIG_ORTHO_SDIO_RX_LAZY_CLEAR=y
     # Isolate test firmware from official P4/C6 updates (including USB/SD).
     version = ROOT / "components/lx_common/include/lx_common.h"
     replace_once(version, '#define LX_LAUNCHER_VERSION  "0.42.0"',
-        '#define LX_LAUNCHER_VERSION  "0.42.0-ortho-game60-bt12-idf611"')
+        '#define LX_LAUNCHER_VERSION  "0.42.0-ortho-game60-bt13-idf556"')
     upd = ROOT / "components/lx_update/lx_update.c"
     replace_once(upd, "bool lx_update_available(char *version, size_t len)\n{",
         "bool lx_update_available(char *version, size_t len)\n{\n    return false;")
