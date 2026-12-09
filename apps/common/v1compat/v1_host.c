@@ -76,42 +76,14 @@ static papp_surface_t *surface_for(int w, int h)
 }
 
 #if defined(ORTHO_DOOM_GAME60) || defined(ORTHO_QUAKE_GAME60)
-/* Controller-only game HUD. Keep Q (submission FPS), no visible controls.
+/* Controller-only game HUD. Keep explicit FPS (accepted submissions), no visible controls.
  * Emergency exit: hold the upper-left corner for two seconds if no pad. */
 static bool s_pad_connected;
 static int64_t s_exit_since;
 static unsigned s_hud_fps, s_hud_frames;
 static int64_t s_hud_start;
-/* 3x5 glyphs, one bit per pixel. */
-static const uint8_t *hud_glyph(char c)
-{
-    static const char keys[]="UDLRFBMOSWVXQ0123456789";
-    static const uint8_t bits[][5] = {
-        {2,7,2,2,2},{2,2,2,7,2},{2,4,7,4,2},{2,1,7,1,2},
-        {7,4,6,4,4},{6,5,6,5,6},{5,7,7,5,5},{7,5,5,5,7},
-        {7,4,7,1,7},{5,5,7,7,5},{5,5,5,5,2},{5,5,2,5,5},
-        {7,5,5,7,1},{7,5,5,5,7},{2,6,2,2,7},{7,1,7,4,7},
-        {7,1,7,1,7},{5,5,7,1,1},{7,4,7,1,7},{7,4,7,5,7},
-        {7,1,1,1,1},{7,5,7,5,7},{7,5,7,1,7}};
-    const char *p=strchr(keys,c);
-    return p ? bits[p-keys] : NULL;
-}
-static void hud_text(uint16_t *dst,int stride,int w,int h,int x,int y,char c,int scale)
-{
-    const uint8_t *g=hud_glyph(c);
-    if(!g) return;
-    for(int r=0;r<5;r++) for(int col=0;col<3;col++) if(g[r]&(4>>col))
-        for(int dy=0;dy<scale;dy++) for(int dx=0;dx<scale;dx++) {
-            int px=x+col*scale+dx, py=y+r*scale+dy;
-            if(px>=0 && px<w && py>=0 && py<h) dst[py*stride+px]=0xffff;
-        }
-}
-static void ortho_fps_hud(uint16_t *dst,int stride,int w,int h)
-{
-    hud_text(dst,stride,w,h,w/2-12,3,'Q',2);
-    hud_text(dst,stride,w,h,w/2-3,3,'0'+(s_hud_fps/10)%10,2);
-    hud_text(dst,stride,w,h,w/2+6,3,'0'+s_hud_fps%10,2);
-}
+#include "ortho_fps_hud.h"
+static bool s_hud_valid;
 static void ortho_emergency_exit(void)
 {
     papp_touch_point_t p[5];
@@ -142,14 +114,15 @@ int ortho_doom_submit(void)
     int stride=0;
     uint16_t *dst=papp_disp_lock(s_surf,&stride);
     if (!dst || stride<s_sw) return -1;
-    ortho_fps_hud(dst,stride,s_sw,s_sh);
+    ortho_draw_fps(dst,stride,s_sw,s_sh,s_hud_fps,s_hud_valid);
     int rc=papp_disp_present(s_surf);
     int64_t now=papp_time_us();
     if(!s_hud_start) s_hud_start=now;
-    if(rc==0) s_hud_frames++;
+    else if(rc==0) s_hud_frames++;
     if(now-s_hud_start>=1000000){
         s_hud_fps=(unsigned)((uint64_t)s_hud_frames*1000000/(now-s_hud_start));
         if(s_hud_fps>99)s_hud_fps=99;
+        s_hud_valid=true;
         s_hud_start=now;s_hud_frames=0;
     }
     return rc;
