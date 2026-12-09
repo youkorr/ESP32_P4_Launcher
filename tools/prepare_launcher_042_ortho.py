@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Overlay Ortho V6 onto official 0.42.0 in a fresh IDF 5.5.6 checkout."""
+"""Overlay Ortho V6 onto official 0.42.0 in a fresh IDF 6.1.1 checkout."""
 import argparse
 from pathlib import Path
 import subprocess
@@ -78,7 +78,10 @@ CONFIG_ORTHO_SDIO_RX_LAZY_CLEAR=y
             out.write('  cherry-embedded/cherryusb: "1.6.1"\n')
         with board.open("a") as out:
             out.write("\nCONFIG_CHERRYUSB=y\nCONFIG_CHERRYUSB_HOST=y\nCONFIG_CHERRYUSB_HOST_DWC2_ESP=y\n# CONFIG_CHERRYUSB_HOST_BLUETOOTH is not set\n")
-    # Preserve network, graphics and application ABI.
+    if not tab:
+        from migrate_game60_idf611 import apply as migrate_idf611
+        migrate_idf611()
+    # Preserve network and graphics, except for necessary IDF API migration.
     net = ROOT / "components/lx_net/lx_net.c"
     replace_once(net, "    s_started = true;\n", """    esp_err_t hp_ps = esp_wifi_set_ps(WIFI_PS_NONE);
     ESP_LOGI(TAG, "Ortho HP Wi-Fi power save disable: %s", esp_err_to_name(hp_ps));
@@ -97,7 +100,7 @@ CONFIG_ORTHO_SDIO_RX_LAZY_CLEAR=y
     # Isolate test firmware from official P4/C6 updates (including USB/SD).
     version = ROOT / "components/lx_common/include/lx_common.h"
     replace_once(version, '#define LX_LAUNCHER_VERSION  "0.42.0"',
-        '#define LX_LAUNCHER_VERSION  "0.42.0-ortho-game60-bt6"')
+        '#define LX_LAUNCHER_VERSION  "0.42.0-ortho-game60-bt7-idf611"')
     upd = ROOT / "components/lx_update/lx_update.c"
     replace_once(upd, "bool lx_update_available(char *version, size_t len)\n{",
         "bool lx_update_available(char *version, size_t len)\n{\n    return false;")

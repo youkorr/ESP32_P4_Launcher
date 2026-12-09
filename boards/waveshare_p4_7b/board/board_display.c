@@ -1,6 +1,6 @@
 /* EK79007 1024x600; timings and commands match the user's ESPHome model.
  * Native orientation for initial network diagnostics: no extra rotation/copy.
- * ESP-IDF 5.5.6 DPI API, three native RGB565 buffers, inverted PWM.
+ * ESP-IDF 6.1.1 DPI API, three native RGB565 buffers, inverted PWM.
  */
 #include "board_internal.h"
 #include "board_pins.h"
@@ -52,7 +52,8 @@ esp_err_t bsp_display_init(void)
     ESP_RETURN_ON_ERROR(esp_lcd_new_panel_io_dbi(bus, &dbi, &io), TAG, "DBI");
     esp_lcd_dpi_panel_config_t dpi = { .dpi_clk_src=MIPI_DSI_DPI_CLK_SRC_DEFAULT,
         .dpi_clock_freq_mhz=52, .virtual_channel=0,
-        .pixel_format=LCD_COLOR_PIXEL_FORMAT_RGB565,
+        .in_color_format=LCD_COLOR_FMT_RGB565,
+        .out_color_format=LCD_COLOR_FMT_RGB565,
         .num_fbs=NUM_FBS,
         .video_timing={ .h_size=1024, .v_size=600, .hsync_pulse_width=10, .hsync_back_porch=160,
             .hsync_front_porch=160, .vsync_pulse_width=1, .vsync_back_porch=23, .vsync_front_porch=12 } };
