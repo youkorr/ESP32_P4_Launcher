@@ -1,7 +1,7 @@
-name: Game60 Render R1 - Tab5 V1 and Waveshare - IDF 5.5.6
+name: Game60 R3 - Waveshare L2 cache A-B
 on:
   push:
-    branches: [experimental/game60-render-r1-idf556]
+    branches: [experimental/game60-r3-cache-ab-idf556]
   workflow_dispatch:
 permissions:
   contents: read
@@ -11,15 +11,14 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - board: m5stack_tab5
-            fbs: 2
-            bt_core: 1
-          - board: m5stack_tab5
-            fbs: 3
-            bt_core: 1
           - board: waveshare_p4_7b
             fbs: 3
             bt_core: 1
+            cache: 128
+          - board: waveshare_p4_7b
+            fbs: 3
+            bt_core: 1
+            cache: 256
     runs-on: ubuntu-latest
     container:
       image: espressif/idf:v5.5.6
@@ -36,6 +35,7 @@ jobs:
           test "$(idf.py --version)" = "ESP-IDF v5.5.6" || idf.py --version | grep -E 'v5[.]5[.]6([[:space:]]|$)'
           python tools/prepare_launcher_042_ortho.py ${{ matrix.board }} --bt-core ${{ matrix.bt_core }} --tab-fbs ${{ matrix.fbs }}
           python tools/prepare_portall_rtl.py
+          python tools/prepare_game60_cache_r3.py ${{ matrix.cache }}
       - name: Test packed RGB565 palette conversion on host
         shell: bash
         run: |
@@ -61,6 +61,8 @@ jobs:
           else
             grep -qx 'CONFIG_ESPTOOLPY_FLASHSIZE_32MB=y' launcher/sdkconfig.${{ matrix.board }}
           fi
+          grep -qx 'CONFIG_CACHE_L2_CACHE_${{ matrix.cache }}KB=y' launcher/sdkconfig.${{ matrix.board }}
+          grep -qx 'CONFIG_CACHE_L2_CACHE_LINE_64B=y' launcher/sdkconfig.${{ matrix.board }}
           grep -qx 'CONFIG_CHERRYUSB_HOST=y' launcher/sdkconfig.${{ matrix.board }}
           grep -qx 'CONFIG_CHERRYUSB_HOST_DWC2_ESP=y' launcher/sdkconfig.${{ matrix.board }}
           grep -qx 'CONFIG_BT_BLUEDROID_PINNED_TO_CORE=${{ matrix.bt_core }}' launcher/sdkconfig.${{ matrix.board }}
@@ -75,44 +77,16 @@ jobs:
           idf.py -B build_ortho size
           cd build_ortho
           mkdir -p ../../dist
-          python -m esptool --chip esp32p4 merge_bin -o ../../dist/launcher_${{ matrix.board }}_042_render_r1_${{ matrix.fbs }}fb_idf556_core${{ matrix.bt_core }}_full.bin @flash_args
+          python -m esptool --chip esp32p4 merge_bin -o ../../dist/launcher_${{ matrix.board }}_042_render_r3_l2_${{ matrix.cache }}k_64b_full.bin @flash_args
           cp launcher_${{ matrix.board }}.bin launcher_${{ matrix.board }}.elf launcher_${{ matrix.board }}.map flasher_args.json ../../dist/
           cp ../sdkconfig.${{ matrix.board }} ../../dist/
           cd ../..
-          cp docs/ORTHO_LAUNCHER_042_IDF55.md tools/ortho_launcher_042.defaults tools/papp_dev.py dist/
+          cp docs/ORTHO_LAUNCHER_042_IDF55.md tools/ortho_launcher_042.defaults tools/papp_dev.py docs/GAME60_CACHE_R3.md tools/prepare_game60_cache_r3.py dist/
           mkdir -p dist/realtek-firmware
           cp build/ortho_rtl/*.bin build/ortho_rtl/LICENCE.rtlwifi_firmware.txt build/ortho_rtl/README.md dist/realtek-firmware/
-      - name: Publish Render R1 firmware before building games
+      - name: Publish R3 cache comparison firmware
         uses: actions/upload-artifact@v4
         with:
-          name: render-r1-${{ matrix.board }}-${{ matrix.fbs }}fb-firmware
-          path: dist/
-          if-no-files-found: error
-      - name: Build Doom Ortho and prepare SD card overlay
-        shell: bash
-        run: |
-          . /opt/esp/idf/export.sh
-          ORTHO_DOOM_GAME60=1 python apps/doom/build.py
-          ORTHO_QUAKE_GAME60=1 python apps/quake/build.py
-          python apps/workspace_netbench/build.py
-          mkdir -p dist/SDcard/apps/doom_ortho dist/SDcard/roms/doom dist/SDcard/saves/doom
-          cp build/apps/doom_ortho/doom_ortho.papp build/apps/doom_ortho/icon.png dist/SDcard/apps/doom_ortho/
-          cp SDcard/roms/doom/doom1.wad dist/SDcard/roms/doom/
-          printf 'uncapped_framerate 1\n' > dist/SDcard/saves/doom/prboom-ortho.cfg
-          cp build/apps/doom_ortho/doom_ortho.elf build/apps/doom_ortho/doom_ortho.map dist/
-          mkdir -p dist/SDcard/apps/quake_ortho dist/SDcard/roms/quake/id1 dist/SDcard/saves/quake dist/SDcard/config/quake
-          cp build/apps/quake_ortho/quake_ortho.papp build/apps/quake_ortho/icon.png dist/SDcard/apps/quake_ortho/
-          cp SDcard/roms/quake/id1/pak0.pak dist/SDcard/roms/quake/id1/
-          cp build/apps/quake_ortho/quake_ortho.elf build/apps/quake_ortho/quake_ortho.map dist/
-          mkdir -p dist/SDcard/apps/workspace_netbench
-          cp build/apps/workspace_netbench/workspace_netbench.papp dist/SDcard/apps/workspace_netbench/
-          if test -f build/apps/workspace_netbench/icon.png; then cp build/apps/workspace_netbench/icon.png dist/SDcard/apps/workspace_netbench/; fi
-          cp tools/workspace_netbench.py dist/
-          printf 'Render R1: %s, %s native framebuffers, BT14 Core1. Tab5 V1/pre-v3 uses 16 MB flash and unchanged ILI9881C 60 MHz timing. CherryUSB exclusive: USB wired HID/storage disabled. Use only matching board firmware. Games use SD card. Hardware tests required.\n' '${{ matrix.board }}' '${{ matrix.fbs }}' > dist/RENDER_R1_README.txt
-          mkdir -p dist/SDcard/config
-          printf 'Enable native LAN NetBench on port 7262; remove this file and reboot to disable.\n' > dist/SDcard/config/ortho_netbench.txt
-      - uses: actions/upload-artifact@v4
-        with:
-          name: render-r1-${{ matrix.board }}-${{ matrix.fbs }}fb-complete
+          name: render-r3-${{ matrix.board }}-l2-${{ matrix.cache }}k-64b
           path: dist/
           if-no-files-found: error
