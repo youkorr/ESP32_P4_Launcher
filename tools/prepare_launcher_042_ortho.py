@@ -81,6 +81,29 @@ CONFIG_ORTHO_SDIO_RX_LAZY_CLEAR=y
     if not tab:
         from migrate_game60_idf611 import apply as migrate_idf611
         migrate_idf611()
+        # IDF 6 removed the built-in json component. Preserve the cJSON API.
+        update = ROOT / "components/lx_update"
+        replace_once(update / "CMakeLists.txt", "esp-tls mbedtls json)", "esp-tls mbedtls espressif__cjson)")
+        (update / "idf_component.yml").write_text('dependencies:\n  espressif/cjson: "1.7.19"\n')
+
+        # BT9: one HCI policy variable at a time. Keep the original BT7
+        # continuous audio behavior for a meaningful active-audio comparison.
+        speaker = ROOT / "components/lx_loader/lx_bt_speaker.c"
+        source = speaker.read_text()
+        if source.count("#if CONFIG_CHERRYUSB_HOST\n") != 9:
+            raise RuntimeError("Unexpected BT8 idle guards")
+        speaker.write_text(source.replace("#if CONFIG_CHERRYUSB_HOST\n", "#if 0 /* BT9: BT8 idle experiment disabled */\n"))
+
+        # Match Portall's default link policy: do not clear the sniff bit.
+        # Keep the existing role and credit workarounds: upstream documents
+        # controller resets when they are removed, particularly on CSR.
+        cherry = ROOT / "components/lx_loader/lx_bt_cherry.c"
+        replace_once(cherry, """    if (type == H4_CMD && len >= 6 && data[2] == 0x08) {
+        if (data[1] == 0x0F) data[4] &= ~0x04;                  /* Write Default Link Policy Settings */
+        else if (data[1] == 0x0D && len >= 8) data[6] &= ~0x04; /* Write Link Policy Settings (handle, policy) */
+    }""", """    /* BT9: leave Bluedroid's link policy unchanged, as Portall does. */""")
+        replace_once(cherry, '    ESP_LOGI(TAG,"CherryUSB 1.6.1 HS host exclusive, init=%d",e);',
+            '    ESP_LOGI(TAG,"BT9: native sniff policy; continuous A2DP; legacy AFH/role/credits; CherryUSB 1.6.1 HS init=%d",e);')
     # Preserve network and graphics, except for necessary IDF API migration.
     net = ROOT / "components/lx_net/lx_net.c"
     replace_once(net, "    s_started = true;\n", """    esp_err_t hp_ps = esp_wifi_set_ps(WIFI_PS_NONE);
@@ -100,7 +123,7 @@ CONFIG_ORTHO_SDIO_RX_LAZY_CLEAR=y
     # Isolate test firmware from official P4/C6 updates (including USB/SD).
     version = ROOT / "components/lx_common/include/lx_common.h"
     replace_once(version, '#define LX_LAUNCHER_VERSION  "0.42.0"',
-        '#define LX_LAUNCHER_VERSION  "0.42.0-ortho-game60-bt7-idf611"')
+        '#define LX_LAUNCHER_VERSION  "0.42.0-ortho-game60-bt9-idf611"')
     upd = ROOT / "components/lx_update/lx_update.c"
     replace_once(upd, "bool lx_update_available(char *version, size_t len)\n{",
         "bool lx_update_available(char *version, size_t len)\n{\n    return false;")
