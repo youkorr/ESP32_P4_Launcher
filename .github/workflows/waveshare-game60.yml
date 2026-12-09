@@ -1,7 +1,7 @@
-name: Waveshare Ortho Game60 BT12 - IDF 6.1.1
+name: Waveshare Ortho Game60 BT13 - IDF 5.5.6
 on:
   push:
-    branches: [experimental/waveshare-game60-bt12]
+    branches: [experimental/waveshare-game60-bt13-idf556]
   workflow_dispatch:
 permissions:
   contents: read
@@ -13,7 +13,7 @@ jobs:
         board: [waveshare_p4_7b]
     runs-on: ubuntu-latest
     container:
-      image: espressif/idf:v6.1.1
+      image: espressif/idf:v5.5.6
     steps:
       - uses: actions/checkout@v4
         with:
@@ -24,7 +24,7 @@ jobs:
           . /opt/esp/idf/export.sh
           git config --global --add safe.directory "$GITHUB_WORKSPACE"
           idf.py --version
-          test "$(idf.py --version)" = "ESP-IDF v6.1.1" || idf.py --version | grep -E 'v6[.]1[.]1([[:space:]]|$)'
+          test "$(idf.py --version)" = "ESP-IDF v5.5.6" || idf.py --version | grep -E 'v5[.]5[.]6([[:space:]]|$)'
           python tools/prepare_launcher_042_ortho.py ${{ matrix.board }}
           python tools/prepare_portall_rtl.py
       - name: Test Portall HCI Ledger on host
@@ -51,17 +51,17 @@ jobs:
           idf.py -B build_ortho size
           cd build_ortho
           mkdir -p ../../dist
-          python -m esptool --chip esp32p4 merge-bin -o ../../dist/launcher_${{ matrix.board }}_042_ortho_game60_bt12_idf611_full.bin @flash_args
+          python -m esptool --chip esp32p4 merge_bin -o ../../dist/launcher_${{ matrix.board }}_042_ortho_game60_bt13_idf556_full.bin @flash_args
           cp launcher_${{ matrix.board }}.bin launcher_${{ matrix.board }}.elf launcher_${{ matrix.board }}.map flasher_args.json ../../dist/
           cp ../sdkconfig.${{ matrix.board }} ../../dist/
           cd ../..
           cp docs/ORTHO_LAUNCHER_042_IDF55.md tools/ortho_launcher_042.defaults tools/papp_dev.py dist/
           mkdir -p dist/realtek-firmware
           cp build/ortho_rtl/*.bin build/ortho_rtl/LICENCE.rtlwifi_firmware.txt build/ortho_rtl/README.md dist/realtek-firmware/
-      - name: Publish compiled BT12 firmware before building games
+      - name: Publish compiled BT13 firmware before building games
         uses: actions/upload-artifact@v4
         with:
-          name: waveshare-game60-bt12-idf611-firmware
+          name: waveshare-game60-bt13-idf556-firmware
           path: dist/
           if-no-files-found: error
       - name: Build Doom Ortho and prepare SD card overlay
@@ -88,6 +88,6 @@ jobs:
           printf 'Enable native LAN NetBench on port 7262; remove this file and reboot to disable.\n' > dist/SDcard/config/ortho_netbench.txt
       - uses: actions/upload-artifact@v4
         with:
-          name: waveshare-game60-bt12-idf611-cherryusb
+          name: waveshare-game60-bt13-idf556-cherryusb
           path: dist/
           if-no-files-found: error
