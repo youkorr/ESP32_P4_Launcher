@@ -135,6 +135,13 @@ void VID_Shutdown(void)
 void VID_Update(vrect_t *rects)
 {
     uint8_t *surf_data = s_surface_data[current_surface];
+#ifdef ORTHO_QUAKE_GAME60
+    static int64_t last_return, start, total_engine, total_convert, total_submit;
+    static unsigned samples, queued;
+    int64_t now=_papp_svc->get_time_us();
+    if(!start)start=now;
+    if(last_return){total_engine+=now-last_return;samples++;}
+#endif
 
     /* Update palette if dirty */
     if (palette_dirty) {
@@ -168,7 +175,10 @@ void VID_Update(vrect_t *rects)
                 dst[x+2]=palette_lut[src[x+2]];dst[x+3]=palette_lut[src[x+3]];
             }
         }
-        ortho_doom_submit();
+        int64_t converted=_papp_svc->get_time_us();
+        total_convert+=converted-now;
+        if(ortho_doom_submit()==0)queued++;
+        total_submit+=_papp_svc->get_time_us()-converted;
     }
 #else
     /* Convert 8bpp indexed → RGB565 using palette LUT */
@@ -189,6 +199,14 @@ void VID_Update(vrect_t *rects)
     /* Swap to the other surface for next frame */
     current_surface = 1 - current_surface;
     vid.buffer = vid.conbuffer = s_surface_data[current_surface];
+#ifdef ORTHO_QUAKE_GAME60
+    int64_t end=_papp_svc->get_time_us();
+    if(end-start>=2000000){
+        _papp_svc->log_printf("quake_ortho: queued=%u fps_x100=%lu engine_gap_us=%lu acquire_palette_us=%lu submit_us=%lu\n",queued,(unsigned long)((uint64_t)queued*100000000ULL/(end-start)),(unsigned long)(samples?total_engine/samples:0),(unsigned long)(queued?total_convert/queued:0),(unsigned long)(queued?total_submit/queued:0));
+        start=end;total_engine=total_convert=total_submit=0;samples=queued=0;
+    }
+    last_return=_papp_svc->get_time_us();
+#endif
 }
 
 void D_BeginDirectRect(int x, int y, byte *pbitmap, int width, int height)

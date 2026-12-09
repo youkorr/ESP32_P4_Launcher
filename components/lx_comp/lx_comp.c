@@ -28,6 +28,14 @@ static const char *TAG = "lx_comp";
 #define FLIP_WAIT_MS  100
 #define PPA_SCALE_Q   16          /* PPA scale has 4 fractional bits */
 
+/* Game60 report: collect samples in PSRAM, not SD I/O during rendering.
+ * Last 300 two-second windows are retained; whole-session totals separate. */
+#define GAME60_SAMPLES 300
+typedef struct {
+    uint32_t elapsed_ms, interval_us, frames, errors;
+    uint32_t ppa_us, wait_us, copy_us, submit_us, internal, largest, psram;
+} game60_sample_t;
+
 struct lx_surface {
     int w, h;
     lx_scale_t scale;
@@ -39,6 +47,10 @@ struct lx_surface {
     int64_t  t_first, t_ppa, t_wait;   /* stats */
     int64_t  stat_start, stat_ppa, stat_wait, stat_copy, stat_submit;
     uint32_t stat_frames, stat_errors, stat_copy_count;
+    game60_sample_t *report;
+    uint32_t report_count, report_errors;
+    int64_t report_start, report_last;
+
 };
 
 static SemaphoreHandle_t s_lock;
@@ -242,6 +254,7 @@ lx_surface_t *lx_comp_surface_create(int w, int h, lx_scale_t scale, int buffers
             goto out;
         }
     }
+    s->report = heap_caps_calloc(GAME60_SAMPLES, sizeof(*s->report), MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
     layout(s);
     memset(s_fb_clean, 0, sizeof(s_fb_clean));
     s_surface = s;
@@ -250,6 +263,32 @@ lx_surface_t *lx_comp_surface_create(int w, int h, lx_scale_t scale, int buffers
 out:
     xSemaphoreGive(s_lock);
     return s;
+}
+
+/* Write once when the app leaves. No SD writes or flushes in present_job. */
+static void game60_save(lx_surface_t *s)
+{
+    if (!s->report || !s->report_count || !bsp_sdcard_mounted()) return;
+    char path[80];
+    snprintf(path,sizeof(path),"/sd/game60_%dx%d.csv",s->w,s->h);
+    FILE *f=fopen(path,"w");
+    if(!f){ ESP_LOGW(TAG,"Game60 cannot write %s",path); return; }
+    fprintf(f,"elapsed_ms,interval_us,submitted,errors,fps,ppa_us,wait_us,copy_us,submit_us,internal_bytes,largest_bytes,psram_bytes\n");
+    uint32_t first=s->report_count>GAME60_SAMPLES?s->report_count-GAME60_SAMPLES:0;
+    for(uint32_t i=first;i<s->report_count;i++){
+        const game60_sample_t *r=&s->report[i%GAME60_SAMPLES];
+        fprintf(f,"%lu,%lu,%lu,%lu,%.2f,%lu,%lu,%lu,%lu,%lu,%lu,%lu\n",
+            (unsigned long)r->elapsed_ms,(unsigned long)r->interval_us,
+            (unsigned long)r->frames,(unsigned long)r->errors,
+            r->interval_us ? (double)r->frames*1000000.0/r->interval_us:0.0,
+            (unsigned long)r->ppa_us,(unsigned long)r->wait_us,(unsigned long)r->copy_us,
+            (unsigned long)r->submit_us,(unsigned long)r->internal,(unsigned long)r->largest,(unsigned long)r->psram);
+    }
+    int rc=fclose(f);
+    int64_t duration=s->report_last-s->report_start;
+    ESP_LOGI("ortho_game60","report=%s close=%d samples=%lu total_submitted=%lu total_errors=%lu duration_ms=%lld",
+             path,rc,(unsigned long)s->report_count,(unsigned long)s->frames,
+             (unsigned long)s->report_errors,(long long)(duration/1000));
 }
 
 static void destroy_locked(lx_surface_t *s)
@@ -270,6 +309,8 @@ static void destroy_locked(lx_surface_t *s)
                  (unsigned long)s->frames, (s->frames - 1) * 1e6 / (dt ? dt : 1),
                  s->t_ppa / 1000.0 / s->frames, s->t_wait / 1000.0 / s->frames);
     }
+    game60_save(s);
+    heap_caps_free(s->report);
     for (int i = 0; i < s->nbuf; i++) heap_caps_free(s->buf[i]);
     heap_caps_free(s);
     if (s == s_surface) s_surface = NULL;
@@ -732,8 +773,9 @@ lx_rect_t lx_comp_surface_rect(const lx_surface_t *s)
 static void game60_stats(lx_surface_t *s, bool ok)
 {
     int64_t now = esp_timer_get_time();
-    if (!s->stat_start) s->stat_start = now;
-    if (ok) s->stat_frames++; else s->stat_errors++;
+    if (!s->stat_start) { s->stat_start = now; s->report_start=now; }
+    s->report_last=now;
+    if (ok) s->stat_frames++; else { s->stat_errors++; s->report_errors++; }
     int64_t dt = now - s->stat_start;
     if (dt < 2000000) return;
     unsigned n = s->stat_frames + s->stat_errors;
@@ -746,6 +788,20 @@ static void game60_stats(lx_surface_t *s, bool ok)
         (unsigned)heap_caps_get_free_size(MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT),
         (unsigned)heap_caps_get_largest_free_block(MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT),
         (unsigned)heap_caps_get_free_size(MALLOC_CAP_SPIRAM));
+    if(s->report){
+        game60_sample_t *r=&s->report[s->report_count++%GAME60_SAMPLES];
+        *r=(game60_sample_t){
+            .elapsed_ms=(uint32_t)((now-s->report_start)/1000), .interval_us=(uint32_t)dt,
+            .frames=s->stat_frames,.errors=s->stat_errors,
+            .ppa_us=n?(uint32_t)(s->stat_ppa/n):0,
+            .wait_us=n?(uint32_t)(s->stat_wait/n):0,
+            .copy_us=s->stat_copy_count?(uint32_t)(s->stat_copy/s->stat_copy_count):0,
+            .submit_us=n?(uint32_t)(s->stat_submit/n):0,
+            .internal=(uint32_t)heap_caps_get_free_size(MALLOC_CAP_INTERNAL|MALLOC_CAP_8BIT),
+            .largest=(uint32_t)heap_caps_get_largest_free_block(MALLOC_CAP_INTERNAL|MALLOC_CAP_8BIT),
+            .psram=(uint32_t)heap_caps_get_free_size(MALLOC_CAP_SPIRAM)
+        };
+    }
     s->stat_start = now;
     s->stat_frames = s->stat_errors = s->stat_copy_count = 0;
     s->stat_ppa = s->stat_wait = s->stat_copy = s->stat_submit = 0;

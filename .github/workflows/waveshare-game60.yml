@@ -47,7 +47,7 @@ jobs:
           cp launcher_${{ matrix.board }}.bin launcher_${{ matrix.board }}.elf launcher_${{ matrix.board }}.map flasher_args.json ../../dist/
           cp ../sdkconfig.${{ matrix.board }} ../../dist/
           cd ../..
-          cp docs/ORTHO_LAUNCHER_042_IDF55.md tools/ortho_launcher_042.defaults dist/
+          cp docs/ORTHO_LAUNCHER_042_IDF55.md tools/ortho_launcher_042.defaults tools/papp_dev.py dist/
       - name: Build Doom Ortho and prepare SD card overlay
         shell: bash
         run: |
@@ -65,6 +65,6 @@ jobs:
           cp build/apps/quake_ortho/quake_ortho.elf build/apps/quake_ortho/quake_ortho.map dist/
       - uses: actions/upload-artifact@v4
         with:
-          name: waveshare-game60-touch-doom-quake
+          name: waveshare-game60-bt-fps-doom-quake
           path: dist/
           if-no-files-found: error

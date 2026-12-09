@@ -94,6 +94,7 @@ static const ortho_button_t s_buttons[] = {
     {82,1,17,12,0,'V'}, {18,1,13,12,0,'X'},
 };
 static uint32_t s_touch_buttons;
+static bool s_pad_connected;
 static bool s_volume_down, s_exit_down;
 static int64_t s_exit_since;
 static unsigned s_hud_fps, s_hud_frames;
@@ -126,7 +127,7 @@ static void hud_text(uint16_t *dst,int stride,int w,int h,int x,int y,char c,int
 }
 static void ortho_touch_hud(uint16_t *dst,int stride,int w,int h)
 {
-    for(unsigned i=0;i<sizeof(s_buttons)/sizeof(s_buttons[0]);i++){
+    if(!s_pad_connected) for(unsigned i=0;i<sizeof(s_buttons)/sizeof(s_buttons[0]);i++){
         const ortho_button_t *b=&s_buttons[i];
         int x0=b->x*w/100,y0=b->y*h/100,x1=(b->x+b->w)*w/100,y1=(b->y+b->h)*h/100;
         uint16_t border=(b->button && (s_touch_buttons&b->button))?0x07e0:0xffff;
@@ -289,15 +290,25 @@ static void i_read(papp_gamepad_state_t *st)
 
     papp_gamepad_t g;
     uint32_t b = 0;
-    if (papp_input_gamepad(0, &g)) {
+    bool pad_connected=papp_input_gamepad(0, &g);
+    if (pad_connected) {
         b = g.buttons;
         if (g.ly < -16000) b |= PAPP_BTN_UP;
         if (g.ly > 16000)  b |= PAPP_BTN_DOWN;
         if (g.lx < -16000) b |= PAPP_BTN_LEFT;
         if (g.lx > 16000)  b |= PAPP_BTN_RIGHT;
+#if defined(ORTHO_DOOM_GAME60) || defined(ORTHO_QUAKE_GAME60)
+        if (g.rt > 16000) b |= PAPP_BTN_A;
+#endif
     }
 #if defined(ORTHO_DOOM_GAME60) || defined(ORTHO_QUAKE_GAME60)
-    if (s_surf && papp_thread_self()==s_draw_thread) b |= ortho_touch_input();
+    if (s_surf && papp_thread_self()==s_draw_thread) {
+        if(pad_connected!=s_pad_connected)
+            papp_log("ortho_pad: %s %04x:%04x",pad_connected?g.name:"disconnected",
+                     pad_connected?g.vid:0,pad_connected?g.pid:0);
+        s_pad_connected=pad_connected;
+        if(!pad_connected) b |= ortho_touch_input();
+    }
 #endif
     st->values[PAPP_INPUT_UP]     = !!(b & PAPP_BTN_UP);
     st->values[PAPP_INPUT_DOWN]   = !!(b & PAPP_BTN_DOWN);
