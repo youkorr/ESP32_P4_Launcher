@@ -358,9 +358,15 @@ static void found(esp_bt_gap_cb_param_t *p)
             if (n) snprintf(name, sizeof(name), "%.*s", len, (const char *)n);
         }
     }
-    bool audio = esp_bt_gap_is_valid_cod(cod) &&
-                 ((esp_bt_gap_get_cod_srvc(cod) & ESP_BT_COD_SRVC_RENDERING) ||
-                  esp_bt_gap_get_cod_major_dev(cod) == ESP_BT_COD_MAJOR_DEV_AV);
+    unsigned major=esp_bt_gap_get_cod_major_dev(cod), minor=(cod>>2)&0x3f;
+    /* Portall: NVIDIA Shield gamepad can advertise A/V Gaming/Toy
+     * because of its audio jack, not a speaker. Prefer HID. */
+    bool hid=major==ESP_BT_COD_MAJOR_DEV_PERIPHERAL ||
+             (major==ESP_BT_COD_MAJOR_DEV_AV && minor==0x12);
+    bool audio=!hid && esp_bt_gap_is_valid_cod(cod) &&
+               ((esp_bt_gap_get_cod_srvc(cod)&ESP_BT_COD_SRVC_RENDERING) ||
+                major==ESP_BT_COD_MAJOR_DEV_AV);
+    ESP_LOGI(TAG,"ortho_bt: found %s cod=%06lx hid=%d audio=%d rssi=%d",name,(unsigned long)cod,hid,audio,rssi);
     int n = s_nfound, k;
     for (k = 0; k < n; k++) if (!memcmp(s_found[k].addr, p->disc_res.bda, 6)) break;
     if (k == n) {
@@ -373,7 +379,7 @@ static void found(esp_bt_gap_cb_param_t *p)
     if (rssi != -127) s_found[k].rssi = rssi;
     if (cod) {
         s_found[k].audio = audio;
-        s_found[k].hid = esp_bt_gap_get_cod_major_dev(cod) == ESP_BT_COD_MAJOR_DEV_PERIPHERAL;
+        s_found[k].hid = hid;
     }
 }
 
@@ -461,6 +467,7 @@ static void scan_done_job(void *a)
         esp_ble_gap_stop_scanning();
         s_ble_scan = false;
     }
+    ESP_LOGI(TAG,"ortho_bt: scan completed, %d devices",s_nfound);
     s_scanning = false;
     if (s_scan_hold) {
         s_scan_hold = false;
@@ -586,8 +593,10 @@ static void scan_job(void *a)
     lx_bt_speaker_wait_page();
     lx_bt_pads_cancel_open();
     ble_scan_start();
-    if (esp_bt_gap_start_discovery(ESP_BT_INQ_MODE_GENERAL_INQUIRY, SCAN_S, 0) != ESP_OK) {
-        set_err("scan failed");
+    esp_err_t scan_err=esp_bt_gap_start_discovery(ESP_BT_INQ_MODE_GENERAL_INQUIRY, SCAN_S, 0);
+    ESP_LOGI(TAG,"ortho_bt: classic inquiry %s",esp_err_to_name(scan_err));
+    if (scan_err != ESP_OK) {
+        set_err("Classic discovery failed; see ortho_bt log");
         scan_done_job(NULL);
     }
 }

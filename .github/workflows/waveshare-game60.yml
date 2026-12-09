@@ -26,6 +26,7 @@ jobs:
           idf.py --version
           test "$(idf.py --version)" = "ESP-IDF v5.5.6" || idf.py --version | grep -E 'v5[.]5[.]6([[:space:]]|$)'
           python tools/prepare_launcher_042_ortho.py ${{ matrix.board }}
+          python tools/prepare_portall_rtl.py
       - name: Verify effective network settings
         shell: bash
         run: |
@@ -48,6 +49,8 @@ jobs:
           cp ../sdkconfig.${{ matrix.board }} ../../dist/
           cd ../..
           cp docs/ORTHO_LAUNCHER_042_IDF55.md tools/ortho_launcher_042.defaults tools/papp_dev.py dist/
+          mkdir -p dist/realtek-firmware
+          cp build/ortho_rtl/*.bin build/ortho_rtl/LICENCE.rtlwifi_firmware.txt build/ortho_rtl/README.md dist/realtek-firmware/
       - name: Build Doom Ortho and prepare SD card overlay
         shell: bash
         run: |
@@ -65,6 +68,6 @@ jobs:
           cp build/apps/quake_ortho/quake_ortho.elf build/apps/quake_ortho/quake_ortho.map dist/
       - uses: actions/upload-artifact@v4
         with:
-          name: waveshare-game60-bt-fps-doom-quake
+          name: waveshare-game60-portall-bt-fps
           path: dist/
           if-no-files-found: error

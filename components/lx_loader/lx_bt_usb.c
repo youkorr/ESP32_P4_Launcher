@@ -520,8 +520,9 @@ static bool probe_p(uint16_t op, const uint8_t *par, int n, int ms)
     xSemaphoreTake(s_probe_sem, 0);
     s_probe_op = op;
     s_probe = true;
-    uint8_t cmd[4 + 8] = { H4_CMD, op & 0xFF, op >> 8, (uint8_t)n };
-    memcpy(cmd + 4, par, n);
+    if(n < 0 || n > 255 || (n && !par)) { s_probe=false; return false; }
+    uint8_t cmd[4 + 255] = { H4_CMD, op & 0xFF, op >> 8, (uint8_t)n };
+    if(n) memcpy(cmd + 4, par, n);
     usb_send(cmd, 4 + n);
     bool got = xSemaphoreTake(s_probe_sem, pdMS_TO_TICKS(ms)) == pdTRUE;
     s_probe = false;
@@ -531,6 +532,68 @@ static bool probe_p(uint16_t op, const uint8_t *par, int n, int ms)
 
 static bool probe(uint16_t op, int ms) { return probe_p(op, NULL, 0, ms); }
 
+/* Portall's proven Realtek ROM initialization, using the existing Launcher
+ * USB HCI command/complete transport. Prepared image is generated from
+ * the pinned Portall files, not written to the dongle's nonvolatile memory. */
+#if __has_include("ortho_rtl8761bu_generated.h")
+#include "ortho_rtl8761bu_generated.h"
+#define ORTHO_RTL_PATCH 1
+#endif
+
+static bool probe_ok(uint16_t op, const uint8_t *par, int n, int ms, unsigned min_payload)
+{
+    memset(s_pev,0,sizeof(s_pev));
+    return probe_p(op,par,n,ms) && s_pev[1]==0x0e && s_pev[2]>=min_payload &&
+           (s_pev[4]|(s_pev[5]<<8))==op && s_pev[6]==0;
+}
+static bool rtl_initialize(void)
+{
+    if(!probe_ok(0x1001,NULL,0,2000,12)){
+        ESP_LOGW(TAG,"ortho_bt: cannot read local version; continuing normal probe");
+        return true;
+    }
+    unsigned hci=s_pev[7], rev=s_pev[8]|(s_pev[9]<<8);
+    unsigned manufacturer=s_pev[11]|(s_pev[12]<<8), sub=s_pev[13]|(s_pev[14]<<8);
+    ESP_LOGI(TAG,"ortho_bt: manufacturer=%u HCI=%u revision=%04x subversion=%04x",manufacturer,hci,rev,sub);
+    if(manufacturer!=93 || hci!=10 || rev!=0x000b || sub!=0x8761) return true;
+    ESP_LOGI(TAG,"ortho_bt: RTL8761BU running ROM, loading Portall patch");
+#if ORTHO_RTL_PATCH
+    if(!probe_ok(0xfc6d,NULL,0,2000,5)){
+        s_why="Realtek ROM version read failed"; return false;
+    }
+    unsigned rom=s_pev[7];
+    const uint8_t *image=NULL; size_t length=0;
+    for(unsigned i=0;i<sizeof(ortho_rtl_images)/sizeof(ortho_rtl_images[0]);i++){
+        if(ortho_rtl_images[i].rom==rom){image=ortho_rtl_images[i].data;length=ortho_rtl_images[i].size;break;}
+    }
+    if(!image){s_why="Realtek ROM not covered by bundled patch";return false;}
+    unsigned fragments=length/252+1;
+    ESP_LOGI(TAG,"ortho_bt: ROM %u patch %u bytes (%u fragments)",rom,(unsigned)length,fragments);
+    for(unsigned i=0;i<fragments;i++){
+        uint8_t packet[253];
+        unsigned count=i+1==fragments?length%252:252;
+        packet[0]=i<=127?i:((i-128)%127+1);
+        if(i+1==fragments)packet[0]|=0x80;
+        if(count)memcpy(packet+1,image+i*252,count);
+        if(!probe_ok(0xfc20,packet,count+1,2000,4)){
+            ESP_LOGE(TAG,"ortho_bt: Realtek patch failed fragment %u/%u",i+1,fragments);
+            s_why="Realtek patch failed; unplug dongle and retry";return false;
+        }
+    }
+    vTaskDelay(pdMS_TO_TICKS(100));
+    if(!probe_ok(0x1001,NULL,0,2000,12)){
+        s_why="Realtek patch version check failed";return false;
+    }
+    rev=s_pev[8]|(s_pev[9]<<8);sub=s_pev[13]|(s_pev[14]<<8);
+    if(rev==0x000b && sub==0x8761){
+        s_why="Realtek still reports ROM after patch";return false;
+    }
+    ESP_LOGI(TAG,"ortho_bt: patch verified revision=%04x subversion=%04x",rev,sub);
+    return true;
+#else
+    s_why="RTL8761BU patch not included in this build";return false;
+#endif
+}
 static bool open_stream(void);
 
 bool lx_bt_usb_open(void)
@@ -564,7 +627,11 @@ static bool open_stream(void)
     s_fake_p1 = s_fake_le = false;
     s_le_share = 0;
     s_why = "";
-    bool got = probe(0x0C03, 3000) && probe(0x1003, 2000);    /* HCI Reset first: a dongle can be slow to wake */
+    bool got = probe_ok(0x0C03,NULL,0,3000,4);
+    if(!got) got=probe_ok(0x0C03,NULL,0,3000,4);
+    if(!got){s_why="USB Bluetooth HCI Reset failed";return false;}
+    if(!s_d.serial && !rtl_initialize()) return false;
+    got=probe(0x1003,2000);
     if (!got || s_pev[1] != 0x0E || s_pev[2] < 12 || s_pev[4] != 0x03 || s_pev[5] != 0x10 || s_pev[6]) {
         ESP_LOGW(TAG, "%s: no answer to Read Local Supported Features", s_d.name);
         s_why = "The USB Bluetooth dongle does not answer";
