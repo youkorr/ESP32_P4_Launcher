@@ -4,6 +4,7 @@ Only modify a disposable engine checkout. Keep simulation, networking and
 renderer unchanged, so the first experiment isolates presentation."""
 import argparse
 import os
+import shutil
 from pathlib import Path
 import subprocess
 import sys
@@ -38,6 +39,13 @@ def main():
     subprocess.run([sys.executable, str(game / "build.py")], env=env, check=True)
     path = game / "main.c"
     s = path.read_text(encoding="utf-8")
+    shutil.copyfile(ROOT / "apps/common/v1compat/ortho_fps_hud.h", game / "ortho_fps_hud.h")
+    s = replace(s, "#include <sys/stat.h>", '#include <sys/stat.h>\n#include "ortho_fps_hud.h"')
+    s = replace(s, "static bool g_invert, g_show_fps;", "static bool g_invert, g_show_fps = true;")
+    # New saved key: older fps=0 settings no longer hide the new HUD by default.
+    s = replace(s, r"fps=%d\n", r"fpshud=%d\n")
+    s = replace(s, '!strcmp(key, "fps")', '!strcmp(key, "fpshud")')
+    s = s.replace("g_hud.show_fps = g_show_fps;", "g_hud.show_fps = false;")
     s = replace(s, '.id = "giltal.spacekarting", .name = "Space Karting"', '.id = "youkorr.spacekarting_ortho", .name = "Space Karting Ortho"')
     s = replace(s, '#define DATA_DIR "/sd/data/spacekarting"', '#define DATA_DIR "/sd/data/spacekarting_ortho"')
     # No app-owned framebuffers or presenter thread. The two compositor
@@ -76,7 +84,10 @@ def main():
             papp_disp_surface_destroy(g_surf);
         return 1;""")
     s = replace(s, "    int cur = 0, frames = 0;", """    int frames = 0;
-    uint32_t direct_frames = 0, direct_errors = 0;
+    uint32_t direct_frames = 0, direct_errors = 0, hud_frames = 0;
+    unsigned hud_fps = 0;
+    bool hud_valid = false;
+    int64_t hud_start = 0;
     int64_t direct_present_us = 0, direct_max_us = 0;
     int64_t direct_log = papp_time_us();
     papp_log("spacekarting_ortho: direct RGB565 compositor surfaces, 400x240, two buffers\\n");""")
@@ -89,7 +100,8 @@ def main():
     s = replace(s, """        papp_sem_take(g_pres_done, PAPP_WAIT_FOREVER);
         g_pres_buf = px;
         papp_sem_give(g_pres_go);
-        cur ^= 1;""", """        int64_t p0 = papp_time_us();
+        cur ^= 1;""", """        if (g_show_fps && !g_icon) ortho_draw_fps(px, W, W, H, hud_fps, hud_valid);
+        int64_t p0 = papp_time_us();
         int pr = papp_disp_present(g_surf);
         int64_t p1 = papp_time_us();
         int64_t cost = p1 - p0;
@@ -98,6 +110,14 @@ def main():
         if (pr == 0) {
             g_last_frame = px;
             ++direct_frames;
+            if (!hud_start) hud_start = p1;
+            else ++hud_frames;
+            if (p1 - hud_start >= 1000000) {
+                hud_fps = (unsigned)((uint64_t)hud_frames * 1000000u / (uint64_t)(p1 - hud_start));
+                hud_valid = true;
+                hud_frames = 0;
+                hud_start = p1;
+            }
         } else {
             g_last_frame = NULL;
             ++direct_errors;
