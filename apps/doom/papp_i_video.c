@@ -43,17 +43,11 @@ void ortho_doom_render_sample(int64_t us)
 }
 /* A small hot routine, not the entire engine, fits the PAPP FAST budget.
  * Four independent palette lookups per iteration; native RGB565 byte order. */
+#include "../common/v1compat/ortho_palette.h"
 static __attribute__((section(".fast.text"), noinline)) void convert_row(
     uint16_t *dst, const uint8_t *src, int w, const uint16_t *lut)
 {
-    int x = 0;
-    for (; x + 3 < w; x += 4) {
-        dst[x] = lut[src[x]];
-        dst[x+1] = lut[src[x+1]];
-        dst[x+2] = lut[src[x+2]];
-        dst[x+3] = lut[src[x+3]];
-    }
-    for (; x < w; ++x) dst[x] = lut[src[x]];
+    ortho_palette_row(dst, src, (size_t)w, lut);
 }
 #endif
 
