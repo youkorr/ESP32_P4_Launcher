@@ -112,6 +112,16 @@ static void sd_retry_task(void *arg)
     vTaskDelete(NULL);
 }
 
+static void ortho_boot_memory(const char *stage)
+{
+    uint32_t caps=MALLOC_CAP_INTERNAL|MALLOC_CAP_DMA|MALLOC_CAP_8BIT;
+    ESP_LOGI("ortho_boot","%s internal=%u dma=%u largest_dma=%u psram=%u",stage,
+             (unsigned)heap_caps_get_free_size(MALLOC_CAP_INTERNAL|MALLOC_CAP_8BIT),
+             (unsigned)heap_caps_get_free_size(caps),
+             (unsigned)heap_caps_get_largest_free_block(caps),
+             (unsigned)heap_caps_get_free_size(MALLOC_CAP_SPIRAM));
+}
+
 void app_main(void)
 {
     lx_devlink_early_init();
@@ -160,16 +170,31 @@ void app_main(void)
     ESP_ERROR_CHECK(lx_app_init(lx_devlink_app_log, on_app_exit));
     if (lx_input_init(on_system_input) != ESP_OK)
         ESP_LOGE(TAG, "input init failed — DevLink injection only");
+    ortho_boot_memory("before_network");
     if (lx_net_init() != ESP_OK) ESP_LOGE(TAG, "network init failed");
     ESP_ERROR_CHECK(lx_devlink_start());
     if (bsp_info()->caps & BSP_CAP_AUDIO) {
         play_chime();               /* straight to the BSP, before the mixer owns it */
         if (lx_audio_init() != ESP_OK) ESP_LOGE(TAG, "audio mixer init failed");
     }
-    if ((bsp_info()->caps & BSP_CAP_USB_HOST) && lx_usbdisk_start() != ESP_OK)
+    bool deferred_usb=!strcmp(bsp_info()->id,"waveshare_p4_7b");
+    if (!deferred_usb && (bsp_info()->caps & BSP_CAP_USB_HOST) && lx_usbdisk_start() != ESP_OK)
         ESP_LOGE(TAG, "USB drive support failed to start");
-    lx_bt_init();               /* USB Bluetooth dongles + the Bluetooth speaker (after the USB host) */
+    lx_bt_init();               /* core and saved pairing state; Waveshare USB comes later */
     if (home_start() != ESP_OK)
         ESP_LOGE(TAG, "home screen failed to start");
+    if(deferred_usb && (bsp_info()->caps & BSP_CAP_USB_HOST)){
+        /* Let the UI draw and the asynchronous Wi-Fi restore begin before
+         * allocating USB DMA. Bound the delay even if no AP is reachable. */
+        vTaskDelay(pdMS_TO_TICKS(1000));
+        for(int i=0;i<30 && lx_net_state()==LX_NET_CONNECTING;i++)vTaskDelay(pdMS_TO_TICKS(100));
+        ortho_boot_memory("before_usb");
+        esp_err_t usb_err=lx_input_usb_start();
+        if(usb_err==ESP_OK){
+            lx_bt_start_usb();
+            if(lx_usbdisk_start()!=ESP_OK) ESP_LOGW(TAG,"USB storage unavailable");
+        }else ESP_LOGE(TAG,"ortho_bt4: deferred USB startup: %s",esp_err_to_name(usb_err));
+        ortho_boot_memory("after_usb");
+    }
     ESP_LOGI(TAG, "ready");
 }

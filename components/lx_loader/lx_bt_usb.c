@@ -26,6 +26,7 @@
 #include "esp_timer.h"
 #include <string.h>
 #include "lx_bt_priv.h"
+#include "bsp.h"
 #include "esp_log.h"
 #include "usb/usb_host.h"
 #include "freertos/FreeRTOS.h"
@@ -1119,8 +1120,12 @@ void lx_bt_usb_init(void)
         ESP_LOGW(TAG, "no USB host client: dongles not supported (USB host not installed?)");
         return;
     }
-    /* above lwIP (18) and the C6 link: a Wi-Fi download must not hold up the dongle's transfers */
-    xTaskCreatePinnedToCore(client_task, "lx_bt_usb", 4096, NULL, 19, NULL, 0);
+    bool waveshare=!strcmp(bsp_info()->id,"waveshare_p4_7b");
+    if(xTaskCreatePinnedToCore(client_task,"lx_bt_usb",4096,NULL,waveshare?5:19,NULL,waveshare?tskNO_AFFINITY:0)!=pdPASS){
+        ESP_LOGE(TAG,"ortho_bt4: USB HCI client task allocation failed");
+        usb_host_client_deregister(s_client);
+        s_client=NULL;
+    }
 }
 
 #endif

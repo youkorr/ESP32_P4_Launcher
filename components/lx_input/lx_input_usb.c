@@ -854,7 +854,8 @@ static void port_power_off_for_fs(void)
 
 static void usb_lib_task(void *arg)
 {
-    usb_host_config_t cfg = { .intr_flags = ESP_INTR_FLAG_LEVEL3 };
+    bool waveshare=!strcmp(bsp_info()->id,"waveshare_p4_7b");
+    usb_host_config_t cfg = { .intr_flags = waveshare ? ESP_INTR_FLAG_LEVEL1 : ESP_INTR_FLAG_LEVEL3 };
 #if CONFIG_USB_HOST_HUBS_SUPPORTED
     cfg.enum_filter_cb = enum_filter;
 #endif
@@ -912,8 +913,11 @@ esp_err_t lx_input_usb_start(void)
 #endif
     s_connect_q = xQueueCreate(8, sizeof(hid_host_device_handle_t));
     s_restart_q = xQueueCreate(8, sizeof(hid_host_device_handle_t));
-    /* USB host events (also a Bluetooth dongle's): above lwIP (18), a Wi-Fi download must not hold them up */
-    if (xTaskCreatePinnedToCore(usb_lib_task, "usb_host", 4096, xTaskGetCurrentTaskHandle(), 19, NULL, 0) != pdPASS)
+    if(!s_connect_q || !s_restart_q) return ESP_ERR_NO_MEM;
+    /* Portall runs its USB library and client at priority 5, IRQ level 1.
+     * Keep the original policy on other boards. */
+    bool waveshare=!strcmp(bsp_info()->id,"waveshare_p4_7b");
+    if (xTaskCreatePinnedToCore(usb_lib_task, "usb_host", 4096, xTaskGetCurrentTaskHandle(), waveshare?5:19, NULL, waveshare?tskNO_AFFINITY:0) != pdPASS)
         return ESP_ERR_NO_MEM;
     uint32_t err = ESP_ERR_TIMEOUT;
     xTaskNotifyWait(0, 0, &err, pdMS_TO_TICKS(3000));

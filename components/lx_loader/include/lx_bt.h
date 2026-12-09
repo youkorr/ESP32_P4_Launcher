@@ -22,7 +22,8 @@ extern "C" {
 
 enum { LX_BT_USER_APP = 1, LX_BT_USER_SPEAKER = 2, LX_BT_USER_PADS = 4 };
 
-void        lx_bt_init(void);                   /* boot, after the USB host (lx_input_init) */
+void        lx_bt_init(void);                   /* Bluetooth core */
+void        lx_bt_start_usb(void);               /* Waveshare deferred USB host client */
 bool        lx_bt_supported(void);              /* this build has Bluedroid */
 
 /* Takes the stack for `user`, starting it if needed. need_classic: only on a dongle (the C6 is

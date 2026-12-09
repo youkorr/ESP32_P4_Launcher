@@ -12,6 +12,7 @@
 #include <string.h>
 #include "lx_bt_priv.h"
 #include "lx_input.h"
+#include "bsp.h"
 #include "esp_attr.h"
 #include "esp_gap_bt_api.h"
 #include "esp_bt_device.h"
@@ -434,10 +435,15 @@ void lx_bt_init(void)
     }
     lx_bt_speaker_init();
     lx_bt_pads_init();
-    lx_bt_usb_init();
+    if(strcmp(bsp_info()->id,"waveshare_p4_7b")) lx_bt_usb_init();
     TimerHandle_t t = xTimerCreate("bt_afh", pdMS_TO_TICKS(10000), pdTRUE, NULL, afh_tick);
     if (t) xTimerStart(t, 0);
     lx_bt_testpad_init();
+}
+
+void lx_bt_start_usb(void)
+{
+    if(s_task) lx_bt_usb_init();
 }
 
 /* ── DevLink "bt" (test aid) ────────────────────────────────────────────── */
@@ -562,6 +568,7 @@ const char *lx_bt_devlink(const char *cmd)
 #else   /* no Bluedroid: no dongle, no speaker */
 
 void        lx_bt_init(void) {}
+void        lx_bt_start_usb(void) {}
 bool        lx_bt_supported(void) { return false; }
 bool        lx_bt_acquire(int user, bool need_classic, volatile bool *abort) { (void)user; (void)need_classic; (void)abort; return false; }
 void        lx_bt_release(int user) { (void)user; }

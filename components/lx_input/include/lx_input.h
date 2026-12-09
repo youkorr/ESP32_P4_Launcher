@@ -26,6 +26,7 @@ typedef void (*lx_input_sys_cb_t)(lx_input_sys_t ev);
 
 /* Starts the USB HID host when the board has BSP_CAP_USB_HOST. */
 esp_err_t lx_input_init(lx_input_sys_cb_t sys_cb);
+esp_err_t lx_input_usb_start(void); /* Waveshare deferred boot */
 
 /* Consumers */
 bool     lx_input_gamepad(int player, papp_gamepad_t *out);

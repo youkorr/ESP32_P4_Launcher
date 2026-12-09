@@ -1628,8 +1628,7 @@ static void on_bt_open(lv_event_t *ev)
     lv_screen_load(s_bt_scr);
     lv_obj_clean(s_bt_list);
     bt_focus();
-    lx_bt_pad_t pads[1];
-    if (!lx_bt_speaker_name()[0] && !lx_bt_pads_list(pads, 1) && lx_bt_dongle_present()) on_bt_scan(NULL);
+    lv_list_add_text(s_bt_list,"Press Scan when the controller is in pairing mode.");
 }
 
 static void on_bt_back(lv_event_t *ev) { show_settings(); }

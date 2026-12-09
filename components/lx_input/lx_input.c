@@ -1102,7 +1102,13 @@ esp_err_t lx_input_init(lx_input_sys_cb_t sys_cb)
 
     board_start();
 
-    if (bsp_info()->caps & BSP_CAP_USB_HOST) return lx_input_usb_start();
+    if (bsp_info()->caps & BSP_CAP_USB_HOST) {
+        if(!strcmp(bsp_info()->id,"waveshare_p4_7b")){
+            ESP_LOGI(TAG,"ortho_bt4: USB deferred until UI/network initialization");
+            return ESP_OK;
+        }
+        return lx_input_usb_start();
+    }
     ESP_LOGI(TAG, "no USB host on this board");
     return ESP_OK;
 }
