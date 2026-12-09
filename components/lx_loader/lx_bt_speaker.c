@@ -87,6 +87,21 @@ static volatile uint32_t s_taken;      /* frames Bluedroid took (status) */
 static volatile bool s_playing;
 static void start_job(void *a);
 
+/* BT8: Portall-style silence suspension. Keep the mixer tap installed so
+ * sound can wake a suspended stream even on boards with no internal codec. */
+#if CONFIG_CHERRYUSB_HOST
+#define BT_IDLE_MS 10000u
+#define BT_IDLE_POLL_MS 200u
+#define BT_IDLE_RETRY_MS 2000u
+enum { BT_ACTIVE, BT_SUSPENDING, BT_SUSPENDED, BT_RESUMING };
+static int s_idle_state;
+static uint32_t s_sound_ms, s_request_ms;
+static TimerHandle_t s_idle_timer;
+static uint32_t idle_now(void) { return (uint32_t)(esp_timer_get_time() / 1000); }
+static int idle_state(void) { return __atomic_load_n(&s_idle_state, __ATOMIC_ACQUIRE); }
+static void idle_set(int state) { __atomic_store_n(&s_idle_state, state, __ATOMIC_RELEASE); }
+#endif
+
 /* ── Saved speaker ──────────────────────────────────────────────────────── */
 
 static void cfg_save(void)
@@ -126,6 +141,17 @@ static void tap(const int16_t *in, int n)
     if (!s_ring) return;
     int vol = lx_audio_master_volume_get();
     int32_t gain = vol * vol * 256 / 10000;          /* 0..256, roughly even steps to the ear */
+#if CONFIG_CHERRYUSB_HOST
+    bool sound = false;
+    if (gain) {
+        for (int i = 0; i < n * 2; i++) {
+            if (((int32_t)in[i] * gain) >> 8) { sound = true; break; }
+        }
+    }
+    if (sound) __atomic_store_n(&s_sound_ms, idle_now(), __ATOMIC_RELEASE);
+    /* Do not fill the ring with silence while the transport is suspended. */
+    if (!sound && idle_state() != BT_ACTIVE) return;
+#endif
     uint32_t head = s_head, tail = __atomic_load_n(&s_tail, __ATOMIC_ACQUIRE);
     for (int i = 0; i < n; i++) {
         s_prev[0] = s_cur[0]; s_prev[1] = s_cur[1];
@@ -184,6 +210,10 @@ static void audio_on(void)
     s_lim = (uint32_t)(s_rate * FILL_MS / 1000);
     if (s_lim > s_cap) s_lim = s_cap;
     s_dropped = s_short = 0;
+#if CONFIG_CHERRYUSB_HOST
+    __atomic_store_n(&s_sound_ms, idle_now(), __ATOMIC_RELEASE);
+    idle_set(BT_ACTIVE);
+#endif
     lx_audio_set_tap(tap);
     s_playing = true;
     ESP_LOGI(TAG, "playing on %s at %d Hz", s_name, s_rate);
@@ -191,6 +221,9 @@ static void audio_on(void)
 
 static void audio_off(void)
 {
+#if CONFIG_CHERRYUSB_HOST
+    idle_set(BT_ACTIVE);
+#endif
     if (!s_playing) return;
     s_playing = false;
     lx_audio_set_tap(NULL);
@@ -277,6 +310,41 @@ static void start_job(void *a)
     esp_a2d_media_ctrl(ESP_A2D_MEDIA_CTRL_CHECK_SRC_RDY);
 }
 
+#if CONFIG_CHERRYUSB_HOST
+/* Runs on lx_bt, never on the mixer or USB reader. Media commands are
+ * asynchronous; wait for state events and bound retries if a sink refuses. */
+static void idle_job(void *a)
+{
+    (void)a;
+    if (!s_linked || !s_on || !s_playing) return;
+    uint32_t now = idle_now();
+    uint32_t quiet = now - __atomic_load_n(&s_sound_ms, __ATOMIC_ACQUIRE);
+    int st = idle_state();
+    if (st == BT_SUSPENDING || st == BT_RESUMING) {
+        if (now - s_request_ms < BT_IDLE_RETRY_MS) return;
+        st = s_state == LX_BT_SPK_PLAYING ? BT_ACTIVE : BT_SUSPENDED;
+        idle_set(st);
+    }
+    if (now - s_request_ms < BT_IDLE_RETRY_MS) return;
+    if (st == BT_ACTIVE && s_state == LX_BT_SPK_PLAYING && quiet >= BT_IDLE_MS) {
+        s_request_ms = now;
+        idle_set(BT_SUSPENDING);
+        if (esp_a2d_media_ctrl(ESP_A2D_MEDIA_CTRL_SUSPEND) != ESP_OK) idle_set(BT_ACTIVE);
+        else ESP_LOGI(TAG, "BT8: A2DP suspend requested after 10s of silence (HID stays connected)");
+    } else if (st == BT_SUSPENDED && quiet < BT_IDLE_MS) {
+        s_request_ms = now;
+        idle_set(BT_RESUMING);
+        if (esp_a2d_media_ctrl(ESP_A2D_MEDIA_CTRL_CHECK_SRC_RDY) != ESP_OK) idle_set(BT_SUSPENDED);
+        else ESP_LOGI(TAG, "BT8: sound detected, A2DP resume requested");
+    }
+}
+static void idle_tick(TimerHandle_t t)
+{
+    (void)t;
+    if (s_linked && s_on && s_playing) lx_bt_post(idle_job, NULL);
+}
+#endif
+
 /* ── Bluedroid callbacks (BTC task: no waiting on the lx_bt task here) ──── */
 
 static void a2d_cb(esp_a2d_cb_event_t ev, esp_a2d_cb_param_t *p)
@@ -325,6 +393,11 @@ static void a2d_cb(esp_a2d_cb_event_t ev, esp_a2d_cb_param_t *p)
     case ESP_A2D_MEDIA_CTRL_ACK_EVT:
         if (p->media_ctrl_stat.status != ESP_A2D_MEDIA_CTRL_ACK_SUCCESS) {
             ESP_LOGW(TAG, "media control %d refused (%d)", p->media_ctrl_stat.cmd, p->media_ctrl_stat.status);
+#if CONFIG_CHERRYUSB_HOST
+            if (p->media_ctrl_stat.cmd == ESP_A2D_MEDIA_CTRL_SUSPEND && idle_state() == BT_SUSPENDING)
+                idle_set(BT_ACTIVE);
+            else if (idle_state() == BT_RESUMING) idle_set(BT_SUSPENDED);
+#endif
             break;
         }
         if (p->media_ctrl_stat.cmd == ESP_A2D_MEDIA_CTRL_CHECK_SRC_RDY) esp_a2d_media_ctrl(ESP_A2D_MEDIA_CTRL_START);
@@ -332,8 +405,22 @@ static void a2d_cb(esp_a2d_cb_event_t ev, esp_a2d_cb_param_t *p)
     case ESP_A2D_AUDIO_STATE_EVT:
         if (p->audio_stat.state == ESP_A2D_AUDIO_STATE_STARTED) {
             s_state = LX_BT_SPK_PLAYING;
+#if CONFIG_CHERRYUSB_HOST
+            if (s_playing) {
+                idle_set(BT_ACTIVE);
+                ESP_LOGI(TAG, "BT8: A2DP active again");
+            } else
+#endif
             audio_on();
         } else {
+#if CONFIG_CHERRYUSB_HOST
+            if (s_linked && idle_state() != BT_ACTIVE) {
+                s_state = LX_BT_SPK_CONNECTED;
+                idle_set(BT_SUSPENDED);
+                ESP_LOGI(TAG, "BT8: A2DP suspended; mixer wake detector remains active");
+                break;
+            }
+#endif
             audio_off();
             if (s_linked) {
                 s_state = LX_BT_SPK_CONNECTED;
@@ -574,6 +661,11 @@ void lx_bt_speaker_init(void)
     s_state = s_on && s_saved ? LX_BT_SPK_NO_DONGLE : LX_BT_SPK_OFF;
     s_retry = xTimerCreate("bt_spk", pdMS_TO_TICKS(RETRY_MS), pdTRUE, NULL, retry_tick);
     if (s_retry) xTimerStart(s_retry, 0);
+#if CONFIG_CHERRYUSB_HOST
+    s_idle_timer = xTimerCreate("bt8_idle", pdMS_TO_TICKS(BT_IDLE_POLL_MS), pdTRUE, NULL, idle_tick);
+    if (s_idle_timer) xTimerStart(s_idle_timer, 0);
+    else ESP_LOGW(TAG, "BT8 idle timer unavailable; normal A2DP behavior retained");
+#endif
     s_scan_timer=xTimerCreate("bt_scan_limit",pdMS_TO_TICKS(35000),pdFALSE,NULL,scan_timeout_tick);
     if (s_saved) ESP_LOGI(TAG, "saved speaker %s (%s)", s_name, s_on ? "on" : "off");
 }
