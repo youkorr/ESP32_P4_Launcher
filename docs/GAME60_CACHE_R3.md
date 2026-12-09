@@ -1,0 +1,9 @@
+# Game60 Render R3 — L2 cache A/B
+
+Inspired by 0015/a3d's published hardware experiments: https://github.com/0015/a3d#performance . That project reports about 11% less rendering time with a combined 256 KiB / 128-byte cache setting on its own P4 benchmark, not a result on Launcher. The ESP-IDF 5.5.6 P4 cache Kconfig supports independent cache capacity and line size. R3 isolates capacity first: 128 KiB vs 256 KiB, both 64-byte lines. Existing compositor, PPA, SDIO, USB and game allocations have 64-byte alignment assumptions. Do not select 128-byte lines without a separate alignment and cache-maintenance audit.
+
+Both variants use Waveshare 7B, three native framebuffers, ESP-IDF 5.5.6, same Ortho RX/TX HP04 and BT14 Core1, same firmware sources and same already-installed R2 FPS HUD PAPPs. Only cache size and version label differ. Larger cache can reduce available internal RAM, so this is not a recommended replacement firmware until tested. No C6 flash, no ROM or save changes, no change to main, no a3d code imported.
+
+Compare on same board, SD, position, power, game track/level, audio and controller state. Start with 128K reference; save logs and CSVs before switching. Test boot, display and touch, SD, network NetBench without and with dongle, actual audio playback, Doom, Quake, Space Karting. Capture ortho_diag and ortho_game60 lines, DMA free/largest, RX SRAM mask, errors, FPS, PPA_ms, wait_ms, queue_ms, max_gap_ms, game render and raster times. Reject 256K if boot fails, memory reserve is compromised, network/audio regress, or FPS do not improve reproducibly. Reflash matching 128K firmware if necessary. Build success is not hardware validation.
+
+Subsequent independent study: a3d has textured rasterization and skeletal GLB assets; e3d already has dual-core band rendering, SIMD and lighting/shadows/fog. A dedicated a3d-to-Ortho PAPP demonstrator needs a C++ runtime/ABI and tile ownership audit. It is not included in this cache experiment.
