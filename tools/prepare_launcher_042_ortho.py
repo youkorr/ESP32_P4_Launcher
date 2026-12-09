@@ -85,6 +85,25 @@ CONFIG_ORTHO_SDIO_RX_LAZY_CLEAR=y
         update = ROOT / "components/lx_update"
         replace_once(update / "CMakeLists.txt", "esp-tls mbedtls json)", "esp-tls mbedtls espressif__cjson)")
         (update / "idf_component.yml").write_text('dependencies:\n  espressif/cjson: "1.7.19"\n')
+        launcher_main = ROOT / "launcher/main"
+        replace_once(launcher_main / "CMakeLists.txt", "fatfs vfs json lwip", "fatfs vfs espressif__cjson lwip")
+        replace_once(launcher_main / "idf_component.yml", '  lvgl/lvgl: "9.2.2"\n',
+            '  lvgl/lvgl: "9.2.2"\n  espressif/cjson: "1.7.19"\n')
+        # Check all project component definitions, not only the first one
+        # reported by CMake. Comments and the legacy USB tree are excluded.
+        import re
+        roots = (ROOT / "components", ROOT / "launcher/main", board_dir)
+        stale_json = []
+        for root in roots:
+            for cmake in root.rglob("CMakeLists.txt"):
+                code = "\n".join(line.split("#", 1)[0] for line in cmake.read_text().splitlines())
+                for match in re.finditer(r"\b(?:PRIV_REQUIRES|REQUIRES)\s+([^)]*)", code):
+                    if re.search(r'(?<![\w/.-])json(?![\w/.-])', match.group(1)):
+                        stale_json.append(str(cmake.relative_to(ROOT)))
+                        break
+        if stale_json:
+            raise RuntimeError("Legacy json dependency still present: " + ", ".join(sorted(set(stale_json))))
+        print("IDF 6.1 cJSON dependency verified in lx_update and launcher/main")
 
         # BT9: one HCI policy variable at a time. Keep the original BT7
         # continuous audio behavior for a meaningful active-audio comparison.
