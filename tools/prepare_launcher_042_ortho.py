@@ -122,7 +122,7 @@ CONFIG_ORTHO_SDIO_RX_LAZY_CLEAR=y
         else if (data[1] == 0x0D && len >= 8) data[6] &= ~0x04; /* Write Link Policy Settings (handle, policy) */
     }""", """    /* BT9: leave Bluedroid's link policy unchanged, as Portall does. */""")
         replace_once(cherry, '    ESP_LOGI(TAG,"CherryUSB 1.6.1 HS host exclusive, init=%d",e);',
-            '    ESP_LOGI(TAG,"BT10: native sniff; continuous A2DP; selectable AFH; legacy role/credits; CherryUSB 1.6.1 HS init=%d",e);')
+            '    ESP_LOGI(TAG,"BT12: independent stereo mixer clock; legacy role/credits; selectable AFH; CherryUSB 1.6.1 HS init=%d",e);')
         # BT10: isolate the manually forced AFH map. Default to the controller's
         # native policy as in Portall. Restore BT9 policy via an SD marker + reboot.
         bt = ROOT / "components/lx_loader/lx_bt.c"
@@ -133,6 +133,11 @@ CONFIG_ORTHO_SDIO_RX_LAZY_CLEAR=y
         replace_once(cherry, "            err=usbh_submit_urb(&out_urb);\n            if(err>=0){s_sent++;if(len>=3)out_count((data[1]|data[2]<<8)&0xfff,1);}", "            int64_t started = esp_timer_get_time();\n            err=usbh_submit_urb(&out_urb);\n            __atomic_add_fetch(&diag_tx_us, (uint32_t)(esp_timer_get_time()-started), __ATOMIC_RELAXED);\n            if(err>=0){\n                __atomic_add_fetch(&diag_tx_pkts, 1, __ATOMIC_RELAXED);\n                __atomic_add_fetch(&diag_tx_bytes, (uint32_t)(len-1), __ATOMIC_RELAXED);\n                s_sent++;if(len>=3)out_count((data[1]|data[2]<<8)&0xfff,1);\n            } else __atomic_add_fetch(&diag_tx_fail, 1, __ATOMIC_RELAXED);")
         replace_once(cherry, "            if(event)evt_feed(buf,urb->actual_length);\n            else acl_feed(buf,urb->actual_length);", "            if(event){\n                __atomic_add_fetch(&diag_rx_evt_bytes, (uint32_t)urb->actual_length, __ATOMIC_RELAXED);\n                evt_feed(buf,urb->actual_length);\n            } else {\n                __atomic_add_fetch(&diag_rx_acl_bytes, (uint32_t)urb->actual_length, __ATOMIC_RELAXED);\n                acl_feed(buf,urb->actual_length);\n            }")
         replace_once(cherry, "    arrival_t pending={0};bool have=false,notified=false;\n    for(;;){", "    arrival_t pending={0};bool have=false,notified=false;\n    int64_t diag_at=esp_timer_get_time();\n    for(;;){\n        int64_t now=esp_timer_get_time();\n        if(now-diag_at>=3000000){\n            uint32_t dt=(uint32_t)((now-diag_at)/1000);\n            diag_at=now;\n            uint32_t tx=__atomic_exchange_n(&diag_tx_pkts,0,__ATOMIC_RELAXED);\n            uint32_t bytes=__atomic_exchange_n(&diag_tx_bytes,0,__ATOMIC_RELAXED);\n            uint32_t busy=__atomic_exchange_n(&diag_tx_us,0,__ATOMIC_RELAXED);\n            uint32_t fail=__atomic_exchange_n(&diag_tx_fail,0,__ATOMIC_RELAXED);\n            uint32_t evt=__atomic_exchange_n(&diag_rx_evt_bytes,0,__ATOMIC_RELAXED);\n            uint32_t rx=__atomic_exchange_n(&diag_rx_acl_bytes,0,__ATOMIC_RELAXED);\n            if(s_streaming) ESP_LOGI(TAG,\n                \"BT10 HCI dt_ms=%lu acl_tx=%lu acl_tx_B=%lu tx_wait_us=%lu tx_fail=%lu evt_rx_B=%lu acl_rx_B=%lu dma_free=%u dma_largest=%u\",\n                (unsigned long)dt,(unsigned long)tx,(unsigned long)bytes,(unsigned long)busy,(unsigned long)fail,\n                (unsigned long)evt,(unsigned long)rx,\n                (unsigned)heap_caps_get_free_size(MALLOC_CAP_INTERNAL|MALLOC_CAP_DMA),\n                (unsigned)heap_caps_get_largest_free_block(MALLOC_CAP_INTERNAL|MALLOC_CAP_DMA));\n        }")
+        # BT12 is based on BT10 to retain the role and credit workarounds.
+        from ortho_bt12_audio import apply as audio_bt12
+        from ortho_bt12_diagnostics import apply as diagnostics_bt12
+        audio_bt12(ROOT, replace_once)
+        diagnostics_bt12(ROOT, replace_once)
     # Preserve network and graphics, except for necessary IDF API migration.
     net = ROOT / "components/lx_net/lx_net.c"
     replace_once(net, "    s_started = true;\n", """    esp_err_t hp_ps = esp_wifi_set_ps(WIFI_PS_NONE);
@@ -152,7 +157,7 @@ CONFIG_ORTHO_SDIO_RX_LAZY_CLEAR=y
     # Isolate test firmware from official P4/C6 updates (including USB/SD).
     version = ROOT / "components/lx_common/include/lx_common.h"
     replace_once(version, '#define LX_LAUNCHER_VERSION  "0.42.0"',
-        '#define LX_LAUNCHER_VERSION  "0.42.0-ortho-game60-bt10-idf611"')
+        '#define LX_LAUNCHER_VERSION  "0.42.0-ortho-game60-bt12-idf611"')
     upd = ROOT / "components/lx_update/lx_update.c"
     replace_once(upd, "bool lx_update_available(char *version, size_t len)\n{",
         "bool lx_update_available(char *version, size_t len)\n{\n    return false;")
