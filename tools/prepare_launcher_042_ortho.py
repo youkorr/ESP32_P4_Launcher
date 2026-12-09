@@ -17,6 +17,7 @@ def replace_once(path, old, new):
 def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("board", choices=["m5stack_tab5", "waveshare_p4_7b"])
+    parser.add_argument("--bt-core", type=int, choices=[0, 1], default=0)
     args = parser.parse_args()
     tab = args.board == "m5stack_tab5"
     if HOSTED.exists():
@@ -99,7 +100,7 @@ CONFIG_ORTHO_SDIO_RX_LAZY_CLEAR=y
         else if (data[1] == 0x0D && len >= 8) data[6] &= ~0x04; /* Write Link Policy Settings (handle, policy) */
     }""", """    /* BT9: leave Bluedroid's link policy unchanged, as Portall does. */""")
         replace_once(cherry, '    ESP_LOGI(TAG,"CherryUSB 1.6.1 HS host exclusive, init=%d",e);',
-            '    ESP_LOGI(TAG,"BT13 IDF5.5.6: independent stereo mixer clock; legacy role/credits; selectable AFH; CherryUSB 1.6.1 HS init=%d",e);')
+            '    ESP_LOGI(TAG,"BT14 IDF5.5.6: native HCI/legacy opt-in; DMA pressure test; CPU affinity A/B; CherryUSB 1.6.1 HS init=%d",e);')
         # BT10: isolate the manually forced AFH map. Default to the controller's
         # native policy as in Portall. Restore BT9 policy via an SD marker + reboot.
         bt = ROOT / "components/lx_loader/lx_bt.c"
@@ -117,6 +118,14 @@ CONFIG_ORTHO_SDIO_RX_LAZY_CLEAR=y
         # IDF 5.5.6 legacy PCM source uses fixed 44.1 kHz stereo S16.
         replace_once(speaker, "            uint8_t f = p->audio_cfg.mcc.cie.sbc_info.samp_freq;\n            s_rate = f & ESP_A2D_SBC_CIE_SF_48K ? 48000 : f & ESP_A2D_SBC_CIE_SF_44K ? 44100 :\n                     f & ESP_A2D_SBC_CIE_SF_32K ? 32000 : 16000;", "            s_rate = 44100; /* IDF 5.5.6 legacy PCM feeding contract */")
         diagnostics_bt12(ROOT, replace_once)
+        from ortho_bt14_hci import apply as hci_bt14
+        from ortho_bt14_netbench import apply as netbench_bt14
+        hci_bt14(ROOT, replace_once)
+        netbench_bt14(ROOT, replace_once)
+        with board.open("a") as out:
+            out.write(f"\nCONFIG_BT_BLUEDROID_PINNED_TO_CORE_{args.bt_core}=y\n")
+            out.write("\nCONFIG_FREERTOS_GENERATE_RUN_TIME_STATS=y\nCONFIG_FREERTOS_RUN_TIME_STATS_USING_ESP_TIMER=y\n")
+        print(f"BT14: Bluedroid and USB transport workers on CPU{args.bt_core}; network unchanged")
     # Preserve network and graphics, except for necessary IDF API migration.
     net = ROOT / "components/lx_net/lx_net.c"
     replace_once(net, "    s_started = true;\n", """    esp_err_t hp_ps = esp_wifi_set_ps(WIFI_PS_NONE);
@@ -136,7 +145,7 @@ CONFIG_ORTHO_SDIO_RX_LAZY_CLEAR=y
     # Isolate test firmware from official P4/C6 updates (including USB/SD).
     version = ROOT / "components/lx_common/include/lx_common.h"
     replace_once(version, '#define LX_LAUNCHER_VERSION  "0.42.0"',
-        '#define LX_LAUNCHER_VERSION  "0.42.0-ortho-game60-bt13-idf556"')
+        '#define LX_LAUNCHER_VERSION  "0.42.0-ortho-game60-bt14-idf556"')
     upd = ROOT / "components/lx_update/lx_update.c"
     replace_once(upd, "bool lx_update_available(char *version, size_t len)\n{",
         "bool lx_update_available(char *version, size_t len)\n{\n    return false;")
