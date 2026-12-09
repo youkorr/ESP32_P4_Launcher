@@ -1,0 +1,15 @@
+# Game60 Render R2 — Space Karting A/B experiment
+
+Source: Gil Tal's Space Karting 0.2.1 / e3d, pinned at 208b41b2b46eb959c2e98f264c6b53ae3e537464. See the upstream LICENSE and source notices (retained). Baseline is built unchanged with the R1 Launcher SDK; Ortho is a separate app ID youkorr.spacekarting_ortho, with independent saves and settings. The R1 firmware already supports the required two-buffer surface API; no reflash is required for this first experiment.
+
+The original renders to two private 400x240 RGB565 buffers and uses a separate presenter thread with a single-buffer compositor surface. The R2 experiment renders directly into two compositor-owned surfaces and calls papp_disp_present, allowing the existing R1 present worker to scale asynchronously. It removes one app-owned full-frame allocation net (192000 bytes), the extra presenter stack/semaphores, and the extra presenter handoff. It does NOT remove the engine's tile-to-frame copy or claim zero-copy across the whole graphics pipeline. Original menu behavior is preserved with a temporary snapshot of the last submitted frame, taken only when opening a menu. Snapshot allocation failure gives a plain menu background. The compositor must keep the previous submitted source alive until presentation completes; R1's two-buffer ownership is required.
+
+Unchanged: 400x240 output, 320x240 3D viewport, e3d geometry/rasterization, both cores, runtime PIE/xespv dispatch, simulation at 120 Hz, original physics, sound, ESP-NOW protocol, and all Launcher firmware/network/BT settings. No change to Gil's repo, upstream game, R1 branch or main.
+
+## Install / compare
+
+Copy the two directories from SDcard/apps/ to the SD card's apps/ directory; the baseline folder is spacekarting_reference (same original app ID, so do not install it alongside another copy of the official app; if already installed, use that one or temporarily replace its binary after backing it up). The separate Space Karting Ortho app can coexist with the original. Only compare builds with the same game settings, track, pilot, rivals, and audio state; use SHOW FPS in the game menu. Start with Redrock Run and three AI opponents; repeat on Neon Rift. Test both offline and ESP-NOW after offline verification. Do not mix the stock and experimental firmware for the primary A/B.
+
+Logs: original spacekarting perf race lines contain mean and worst 1 s FPS, geometry, raster, update and HUD times. R2 adds spacekarting_ortho accepted_fps, errors, present_avg_us and present_max_us every five seconds. Accepted presentations are not necessarily completed display flips. R1 compositor logs ortho_game60 fps, PPA_ms, wait_ms, queue_ms, max_gap_ms, internal/PSRAM. After exiting, /sd/game60_400x240.csv is written; save it before launching the other variant because both use the same path. Test menu open/close, track changes, exit/restart, Bluetooth audio/controller, and multiplayer. Actual performance and compatibility require hardware testing.
+
+The full upstream commit is used at build time; tools/prepare_spacekarting_r2.py contains the exact patch and rejects unexpected source anchors. No new firmware is produced.
