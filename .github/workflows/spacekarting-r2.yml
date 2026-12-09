@@ -1,7 +1,7 @@
-name: Game60 R2 - Space Karting PAPP A-B
+name: Game60 R2 - Readable FPS HUD for all three games
 on:
   push:
-    branches: [experimental/game60-spacekarting-r2-idf556]
+    branches: [experimental/game60-fps-hud-r2-idf556]
   workflow_dispatch:
 permissions:
   contents: read
@@ -12,6 +12,8 @@ jobs:
       image: espressif/idf:v5.5.6
     steps:
       - uses: actions/checkout@v4
+        with:
+          submodules: recursive
       - name: Fetch pinned e3d source
         shell: bash
         run: |
@@ -26,6 +28,12 @@ jobs:
           git config --global --add safe.directory "$GITHUB_WORKSPACE"
           riscv32-esp-elf-gcc --version
           python tools/prepare_spacekarting_r2.py /tmp/e3d
+      - name: Build Doom and Quake with the shared FPS HUD
+        shell: bash
+        run: |
+          . /opt/esp/idf/export.sh
+          ORTHO_DOOM_GAME60=1 python apps/doom/build.py
+          ORTHO_QUAKE_GAME60=1 python apps/quake/build.py
       - name: Package independent apps and source patch
         shell: bash
         run: |
@@ -40,12 +48,18 @@ jobs:
             fi
             cp "/tmp/e3d/build/$item/$item.elf" "/tmp/e3d/build/$item/$item.map" dist/
           done
-          cp docs/SPACE_KARTING_R2.md tools/prepare_spacekarting_r2.py dist/
+          for item in doom_ortho quake_ortho; do
+            mkdir -p "dist/SDcard/apps/$item"
+            cp "build/apps/$item/$item.papp" "dist/SDcard/apps/$item/"
+            if test -f "build/apps/$item/icon.png"; then cp "build/apps/$item/icon.png" "dist/SDcard/apps/$item/"; fi
+          done
+          cp docs/SPACE_KARTING_R2.md tools/prepare_spacekarting_r2.py apps/common/v1compat/ortho_fps_hud.h dist/
+          printf 'Copy the three Ortho app directories onto the existing R1 SD card. No firmware or ROM changes. FPS is accepted presentation rate, not panel refresh. Space Karting reference is unchanged.\n' > dist/FPS_HUD_README.txt
           git -C /tmp/e3d diff > dist/spacekarting-r2.patch
           cp /tmp/e3d/LICENSE dist/E3D-LICENSE
           git -C /tmp/e3d rev-parse HEAD > dist/E3D-REVISION
       - uses: actions/upload-artifact@v4
         with:
-          name: spacekarting-r2-ab-papp
+          name: game60-r2-fps-hud-papp
           path: dist/
           if-no-files-found: error
