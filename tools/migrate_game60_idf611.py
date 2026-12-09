@@ -38,6 +38,34 @@ def apply():
         "PAPP_IF_USBH, 1, offsetof(papp_if_usbh_t, claim_endpoint)")
     replace_once(service, ".claim_endpoint = usbh_claim_endpoint,", ".claim_endpoint = NULL,")
     replace_once(service, '#include "usb/usb_host.h"', '#include <stddef.h>\n#include "usb/usb_host.h"')
+    # The Waveshare CherryUSB experiment already explicitly disables IDF
+    # USB storage in app_main. Do not build its dormant MSC stack: 1.3.1
+    # requires diskio_bdl.h, which is not exposed by this IDF 6.1.1 build.
+    # Preserve the Launcher ABI and report unsupported, not a fake mount.
+    # The SD card and Bluetooth HID/audio paths are unaffected.
+    disk = ROOT / "components/lx_usbdisk"
+    replace_once(disk / "idf_component.yml",
+        '  espressif/usb_host_msc: "1.3.1"\n', "")
+    replace_once(disk / "CMakeLists.txt",
+        "    PRIV_REQUIRES usb fatfs vfs esp_timer", "    PRIV_REQUIRES esp_common")
+    (disk / "lx_usbdisk.c").write_text(r'''#include "lx_usbdisk.h"
+#include <string.h>
+
+esp_err_t lx_usbdisk_start(void) { return ESP_ERR_NOT_SUPPORTED; }
+void lx_usbdisk_info(lx_usbdisk_info_t *out)
+{
+    if (out) memset(out, 0, sizeof(*out));
+}
+uint32_t lx_usbdisk_generation(void) { return 0; }
+esp_err_t lx_usbdisk_eject(void) { return ESP_ERR_NOT_SUPPORTED; }
+bool lx_usbdisk_is_path(const char *path)
+{
+    size_t n = strlen(LX_USBDISK_PATH);
+    return path && !strncmp(path, LX_USBDISK_PATH, n) &&
+           (path[n] == 0 || path[n] == '/');
+}
+''')
+    print("IDF 6.1: inactive USB MSC excluded; CherryUSB remains sole HS host")
     # IDF 6.1 uses PSA-backed Mbed TLS: SSL no longer accepts a per-config
     # RNG callback. IDF initializes PSA Crypto at boot; verify it explicitly.
     # Preserve the existing certificate, hostname and ALPN policy.
