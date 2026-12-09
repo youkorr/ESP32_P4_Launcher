@@ -27,6 +27,11 @@ static bool palette_dirty = true;
 
 /* Frame conversion buffer (8bpp → RGB565, allocated in PSRAM) */
 #ifdef ORTHO_QUAKE_GAME60
+#include "../common/v1compat/ortho_palette.h"
+static __attribute__((noinline)) void quake_convert_row(uint16_t *dst, const uint8_t *src, size_t width)
+{
+    ortho_palette_row(dst, src, width, palette_lut);
+}
 extern uint16_t *ortho_doom_acquire(int w, int h, int *stride);
 extern int ortho_doom_submit(void);
 #else
@@ -48,8 +53,10 @@ const unsigned *const d_8to24table = NULL;
 
 void VID_SetPalette(unsigned char *palette)
 {
-    memcpy(current_palette, palette, 256 * 3);
-    palette_dirty = true;
+    if (memcmp(current_palette, palette, sizeof(current_palette)) != 0) {
+        memcpy(current_palette, palette, sizeof(current_palette));
+        palette_dirty = true;
+    }
 }
 
 void VID_ShiftPalette(unsigned char *p)
@@ -170,10 +177,7 @@ void VID_Update(vrect_t *rects)
         for(int y=0;y<BASEHEIGHT;y++){
             const uint8_t *src=surf_data+y*BASEWIDTH;
             uint16_t *dst=out+y*stride;
-            for(int x=0;x<BASEWIDTH;x+=4){
-                dst[x]=palette_lut[src[x]];dst[x+1]=palette_lut[src[x+1]];
-                dst[x+2]=palette_lut[src[x+2]];dst[x+3]=palette_lut[src[x+3]];
-            }
+            quake_convert_row(dst, src, BASEWIDTH);
         }
         int64_t converted=_papp_svc->get_time_us();
         total_convert+=converted-now;
