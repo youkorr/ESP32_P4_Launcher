@@ -122,7 +122,7 @@ CONFIG_ORTHO_SDIO_RX_LAZY_CLEAR=y
         else if (data[1] == 0x0D && len >= 8) data[6] &= ~0x04; /* Write Link Policy Settings (handle, policy) */
     }""", """    /* BT9: leave Bluedroid's link policy unchanged, as Portall does. */""")
         replace_once(cherry, '    ESP_LOGI(TAG,"CherryUSB 1.6.1 HS host exclusive, init=%d",e);',
-            '    ESP_LOGI(TAG,"BT10: native sniff; continuous A2DP; selectable AFH; legacy role/credits; CherryUSB 1.6.1 HS init=%d",e);')
+            '    ESP_LOGI(TAG,"BT11: native sniff; continuous A2DP; selectable AFH and HCI policies; CherryUSB 1.6.1 HS init=%d",e);')
         # BT10: isolate the manually forced AFH map. Default to the controller's
         # native policy as in Portall. Restore BT9 policy via an SD marker + reboot.
         bt = ROOT / "components/lx_loader/lx_bt.c"
@@ -133,6 +133,20 @@ CONFIG_ORTHO_SDIO_RX_LAZY_CLEAR=y
         replace_once(cherry, "            err=usbh_submit_urb(&out_urb);\n            if(err>=0){s_sent++;if(len>=3)out_count((data[1]|data[2]<<8)&0xfff,1);}", "            int64_t started = esp_timer_get_time();\n            err=usbh_submit_urb(&out_urb);\n            __atomic_add_fetch(&diag_tx_us, (uint32_t)(esp_timer_get_time()-started), __ATOMIC_RELAXED);\n            if(err>=0){\n                __atomic_add_fetch(&diag_tx_pkts, 1, __ATOMIC_RELAXED);\n                __atomic_add_fetch(&diag_tx_bytes, (uint32_t)(len-1), __ATOMIC_RELAXED);\n                s_sent++;if(len>=3)out_count((data[1]|data[2]<<8)&0xfff,1);\n            } else __atomic_add_fetch(&diag_tx_fail, 1, __ATOMIC_RELAXED);")
         replace_once(cherry, "            if(event)evt_feed(buf,urb->actual_length);\n            else acl_feed(buf,urb->actual_length);", "            if(event){\n                __atomic_add_fetch(&diag_rx_evt_bytes, (uint32_t)urb->actual_length, __ATOMIC_RELAXED);\n                evt_feed(buf,urb->actual_length);\n            } else {\n                __atomic_add_fetch(&diag_rx_acl_bytes, (uint32_t)urb->actual_length, __ATOMIC_RELAXED);\n                acl_feed(buf,urb->actual_length);\n            }")
         replace_once(cherry, "    arrival_t pending={0};bool have=false,notified=false;\n    for(;;){", "    arrival_t pending={0};bool have=false,notified=false;\n    int64_t diag_at=esp_timer_get_time();\n    for(;;){\n        int64_t now=esp_timer_get_time();\n        if(now-diag_at>=3000000){\n            uint32_t dt=(uint32_t)((now-diag_at)/1000);\n            diag_at=now;\n            uint32_t tx=__atomic_exchange_n(&diag_tx_pkts,0,__ATOMIC_RELAXED);\n            uint32_t bytes=__atomic_exchange_n(&diag_tx_bytes,0,__ATOMIC_RELAXED);\n            uint32_t busy=__atomic_exchange_n(&diag_tx_us,0,__ATOMIC_RELAXED);\n            uint32_t fail=__atomic_exchange_n(&diag_tx_fail,0,__ATOMIC_RELAXED);\n            uint32_t evt=__atomic_exchange_n(&diag_rx_evt_bytes,0,__ATOMIC_RELAXED);\n            uint32_t rx=__atomic_exchange_n(&diag_rx_acl_bytes,0,__ATOMIC_RELAXED);\n            if(s_streaming) ESP_LOGI(TAG,\n                \"BT10 HCI dt_ms=%lu acl_tx=%lu acl_tx_B=%lu tx_wait_us=%lu tx_fail=%lu evt_rx_B=%lu acl_rx_B=%lu dma_free=%u dma_largest=%u\",\n                (unsigned long)dt,(unsigned long)tx,(unsigned long)bytes,(unsigned long)busy,(unsigned long)fail,\n                (unsigned long)evt,(unsigned long)rx,\n                (unsigned)heap_caps_get_free_size(MALLOC_CAP_INTERNAL|MALLOC_CAP_DMA),\n                (unsigned)heap_caps_get_largest_free_block(MALLOC_CAP_INTERNAL|MALLOC_CAP_DMA));\n        }")
+        # BT11: adapt Portall's native controller policy and consumer-owned
+        # A2DP high-water regulation. Keep legacy feature compatibility,
+        # pairing, HID callbacks, and existing Portall HCI ledger.
+        replace_once(board, "CONFIG_BT_BLE_50_FEATURES_SUPPORTED=n", "CONFIG_BT_BLE_50_FEATURES_SUPPORTED=y")
+        replace_once(cherry, "static uint8_t s_le_share;", "static uint8_t s_le_share;\nstatic bool s_bt11_legacy;")
+        replace_once(cherry, "    s_opening=true;s_streaming=true;s_why=\"\";", "    FILE *compat = fopen(\"/sd/config/ortho_bt_legacy_hci.txt\", \"r\");\n    s_bt11_legacy = compat != NULL;\n    if (compat) fclose(compat);\n    ESP_LOGI(TAG,\"BT11 HCI policy: %s\",s_bt11_legacy ? \"legacy role/ACL credits\" : \"native Portall-style role/ACL credits\");\n    s_opening=true;s_streaming=true;s_why=\"\";")
+        replace_once(cherry, "else if(probe_ok(0x2002,NULL,0,1000,7)&&!s_pev[9])s_le_share=LE_SHARE;", "else if(probe_ok(0x2002,NULL,0,1000,7)){\n            ESP_LOGI(TAG,\"BT11 controller LE buffers: count=%u len=%u\",(unsigned)s_pev[9],(unsigned)(s_pev[7]|(s_pev[8]<<8)));\n            if(s_bt11_legacy&&!s_pev[9])s_le_share=LE_SHARE;\n        }")
+        replace_once(cherry, "    if (type == H4_CMD && len >= 11 && data[1] == 0x09 && data[2] == 0x04 && data[10] != 0x00)", "    if (s_bt11_legacy && type == H4_CMD && len >= 11 && data[1] == 0x09 && data[2] == 0x04 && data[10] != 0x00)")
+        replace_once(speaker, "#define FILL_MS    60", "#define FILL_MS    100")
+        replace_once(speaker, "static uint32_t s_dropped, s_short;", "static uint32_t s_dropped, s_short, s_catchup;")
+        replace_once(speaker, "            if (head - tail < s_lim) {", "            if (head - tail < s_cap) {")
+        replace_once(speaker, "    int i = 0;\n    for (; i < frames && tail != head; i++, tail++) {\n        const int16_t *f = s_ring + (tail % s_cap) * 2;\n        out[i * 2] = f[0];\n        out[i * 2 + 1] = f[1];\n    }", "    /* Portall policy: only the consumer advances the tail. Preserve the\n     * allocated headroom for scheduling jitter, catch up in whole frames,\n     * and copy contiguous blocks rather than one frame at a time. */\n    if (!s_ring || !s_cap) {\n        memset(buf, 0, (size_t)len);\n        return len;\n    }\n    uint32_t used = head - tail;\n    if (used > s_lim) {\n        uint32_t skip = used - s_lim;\n        tail += skip;\n        s_catchup += skip;\n        used -= skip;\n    }\n    uint32_t take = used < (uint32_t)frames ? used : (uint32_t)frames;\n    uint32_t pos = tail % s_cap;\n    uint32_t first = take < s_cap - pos ? take : s_cap - pos;\n    memcpy(out, s_ring + pos * 2, first * 4);\n    if (take > first) memcpy(out + first * 2, s_ring, (take - first) * 4);\n    tail += take;\n    int i = (int)take;")
+        replace_once(speaker, "    s_dropped = s_short = 0;", "    s_dropped = s_short = s_catchup = 0;")
+        replace_once(speaker, "    ESP_LOGI(TAG, \"audio back on the board (%lu frames dropped, %lu short reads)\",\n             (unsigned long)s_dropped, (unsigned long)s_short);", "    ESP_LOGI(TAG, \"audio back on the board (%lu frames dropped, %lu short reads, %lu catchup frames)\",\n             (unsigned long)s_dropped, (unsigned long)s_short, (unsigned long)s_catchup);")
     # Preserve network and graphics, except for necessary IDF API migration.
     net = ROOT / "components/lx_net/lx_net.c"
     replace_once(net, "    s_started = true;\n", """    esp_err_t hp_ps = esp_wifi_set_ps(WIFI_PS_NONE);
@@ -152,7 +166,7 @@ CONFIG_ORTHO_SDIO_RX_LAZY_CLEAR=y
     # Isolate test firmware from official P4/C6 updates (including USB/SD).
     version = ROOT / "components/lx_common/include/lx_common.h"
     replace_once(version, '#define LX_LAUNCHER_VERSION  "0.42.0"',
-        '#define LX_LAUNCHER_VERSION  "0.42.0-ortho-game60-bt10-idf611"')
+        '#define LX_LAUNCHER_VERSION  "0.42.0-ortho-game60-bt11-idf611"')
     upd = ROOT / "components/lx_update/lx_update.c"
     replace_once(upd, "bool lx_update_available(char *version, size_t len)\n{",
         "bool lx_update_available(char *version, size_t len)\n{\n    return false;")
