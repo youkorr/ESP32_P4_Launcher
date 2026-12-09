@@ -74,12 +74,12 @@ CONFIG_ORTHO_SDIO_RX_CHAIN=4
 CONFIG_ORTHO_SDIO_RX_LAZY_CLEAR=y
 """)
         out.write((ROOT / "tools/ortho_launcher_042.defaults").read_text())
-    if not tab:
+    if True:  # Both diagnostic boards use the identical exclusive CherryUSB backend.
         with (ROOT / "components/lx_loader/idf_component.yml").open("a") as out:
             out.write('  cherry-embedded/cherryusb: "1.6.1"\n')
         with board.open("a") as out:
             out.write("\nCONFIG_CHERRYUSB=y\nCONFIG_CHERRYUSB_HOST=y\nCONFIG_CHERRYUSB_HOST_DWC2_ESP=y\n# CONFIG_CHERRYUSB_HOST_BLUETOOTH is not set\n")
-    if not tab:
+    if True:  # BT14 HCI and memory diagnostics on both boards.
         # BT13: use the original IDF 5.5.6 dependencies and APIs.
         # No IDF 6 USB, JSON, crypto or MSC migration is applied.
         # Keep CherryUSB exclusive: the IDF USB host remains dormant.
@@ -114,7 +114,7 @@ CONFIG_ORTHO_SDIO_RX_LAZY_CLEAR=y
         # BT12 is based on BT10 to retain the role and credit workarounds.
         from ortho_bt12_audio import apply as audio_bt12
         from ortho_bt12_diagnostics import apply as diagnostics_bt12
-        audio_bt12(ROOT, replace_once)
+        audio_bt12(ROOT, replace_once, tab=tab)
         # IDF 5.5.6 legacy PCM source uses fixed 44.1 kHz stereo S16.
         replace_once(speaker, "            uint8_t f = p->audio_cfg.mcc.cie.sbc_info.samp_freq;\n            s_rate = f & ESP_A2D_SBC_CIE_SF_48K ? 48000 : f & ESP_A2D_SBC_CIE_SF_44K ? 44100 :\n                     f & ESP_A2D_SBC_CIE_SF_32K ? 32000 : 16000;", "            s_rate = 44100; /* IDF 5.5.6 legacy PCM feeding contract */")
         diagnostics_bt12(ROOT, replace_once)
@@ -126,6 +126,12 @@ CONFIG_ORTHO_SDIO_RX_LAZY_CLEAR=y
             out.write(f"\nCONFIG_BT_BLUEDROID_PINNED_TO_CORE_{args.bt_core}=y\n")
             out.write("\nCONFIG_FREERTOS_GENERATE_RUN_TIME_STATS=y\nCONFIG_FREERTOS_RUN_TIME_STATS_USING_ESP_TIMER=y\n")
         print(f"BT14: Bluedroid and USB transport workers on CPU{args.bt_core}; network unchanged")
+    if tab:
+        # Prevent the native IDF USB host from starting on the same controller.
+        # Defer USB until UI/network are ready, as in the Waveshare BT14 build.
+        replace_once(ROOT / "components/lx_input/lx_input.c", 'if(!strcmp(bsp_info()->id,"waveshare_p4_7b")){', 'if(CONFIG_CHERRYUSB_HOST || !strcmp(bsp_info()->id,"waveshare_p4_7b")){')
+        replace_once(ROOT / "components/lx_loader/lx_bt.c", 'if(strcmp(bsp_info()->id,"waveshare_p4_7b")) lx_bt_usb_init();', 'if(!CONFIG_CHERRYUSB_HOST && strcmp(bsp_info()->id,"waveshare_p4_7b")) lx_bt_usb_init();')
+        replace_once(ROOT / "launcher/main/main.c", 'bool deferred_usb=!strcmp(bsp_info()->id,"waveshare_p4_7b");', 'bool deferred_usb=CONFIG_CHERRYUSB_HOST || !strcmp(bsp_info()->id,"waveshare_p4_7b");')
     # Preserve network and graphics, except for necessary IDF API migration.
     net = ROOT / "components/lx_net/lx_net.c"
     replace_once(net, "    s_started = true;\n", """    esp_err_t hp_ps = esp_wifi_set_ps(WIFI_PS_NONE);
@@ -145,6 +151,7 @@ CONFIG_ORTHO_SDIO_RX_LAZY_CLEAR=y
     # Isolate test firmware from official P4/C6 updates (including USB/SD).
     version = ROOT / "components/lx_common/include/lx_common.h"
     replace_once(version, '#define LX_LAUNCHER_VERSION  "0.42.0"',
+        '#define LX_LAUNCHER_VERSION  "0.42.0-ortho-tab5-v1-bt14-idf556"' if tab else
         '#define LX_LAUNCHER_VERSION  "0.42.0-ortho-game60-bt14-idf556"')
     upd = ROOT / "components/lx_update/lx_update.c"
     replace_once(upd, "bool lx_update_available(char *version, size_t len)\n{",
