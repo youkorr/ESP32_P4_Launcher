@@ -18,8 +18,14 @@ def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("board", choices=["m5stack_tab5", "waveshare_p4_7b"])
     parser.add_argument("--bt-core", type=int, choices=[0, 1], default=0)
+    parser.add_argument("--tab-fbs", type=int, choices=[2, 3], default=2)
     args = parser.parse_args()
     tab = args.board == "m5stack_tab5"
+    if tab and args.tab_fbs == 3:
+        display = ROOT / "boards/m5stack_tab5/board/board_display.c"
+        replace_once(display, "#define NUM_FBS 2", "#define NUM_FBS 3")
+        replace_once(display, "    void *fb0 = NULL, *fb1 = NULL;\n    ESP_RETURN_ON_ERROR(esp_lcd_dpi_panel_get_frame_buffer(s_panel, NUM_FBS, &fb0, &fb1), TAG, \"fbs\");\n    s_fbs[0] = fb0;\n    s_fbs[1] = fb1;", "    void *fb0 = NULL, *fb1 = NULL, *fb2 = NULL;\n    ESP_RETURN_ON_ERROR(esp_lcd_dpi_panel_get_frame_buffer(s_panel, NUM_FBS, &fb0, &fb1, &fb2), TAG, \"fbs\");\n    s_fbs[0] = fb0;\n    s_fbs[1] = fb1;\n    s_fbs[2] = fb2;\n    ESP_LOGI(TAG, \"Game60 R1: Tab5 triple framebuffer, fb2=%p\", fb2);")
+        # Keep ILI9881C at 60 MHz, original DSI initialization and touch detection.
     if HOSTED.exists():
         raise SystemExit("Use a fresh checkout")
     subprocess.run(["git", "init", str(HOSTED)], check=True)
@@ -151,8 +157,8 @@ CONFIG_ORTHO_SDIO_RX_LAZY_CLEAR=y
     # Isolate test firmware from official P4/C6 updates (including USB/SD).
     version = ROOT / "components/lx_common/include/lx_common.h"
     replace_once(version, '#define LX_LAUNCHER_VERSION  "0.42.0"',
-        '#define LX_LAUNCHER_VERSION  "0.42.0-ortho-tab5-v1-bt14-idf556"' if tab else
-        '#define LX_LAUNCHER_VERSION  "0.42.0-ortho-game60-bt14-idf556"')
+        f'#define LX_LAUNCHER_VERSION  "0.42.0-ortho-render-r1-tab5-{args.tab_fbs}fb"' if tab else
+        '#define LX_LAUNCHER_VERSION  "0.42.0-ortho-render-r1-7b-3fb"')
     upd = ROOT / "components/lx_update/lx_update.c"
     replace_once(upd, "bool lx_update_available(char *version, size_t len)\n{",
         "bool lx_update_available(char *version, size_t len)\n{\n    return false;")
