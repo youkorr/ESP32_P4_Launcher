@@ -18,6 +18,7 @@
 #include "lx_net.h"
 #include "lx_c6.h"
 #include "esp_log.h"
+#include "esp_timer.h"
 #include "esp_hosted_misc.h"
 #if CONFIG_ESP_HOSTED_HOST_FEAT_BT
 #include "eh_host_feat_bt_mcu.h"
