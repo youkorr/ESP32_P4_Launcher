@@ -1,7 +1,7 @@
-name: Waveshare Ortho Game60 - IDF 6.1.1
+name: Waveshare Ortho Game60 BT11 - IDF 6.1.1
 on:
   push:
-    branches: [experimental/waveshare-game60-idf611]
+    branches: [experimental/waveshare-game60-bt11]
   workflow_dispatch:
 permissions:
   contents: read
@@ -51,17 +51,17 @@ jobs:
           idf.py -B build_ortho size
           cd build_ortho
           mkdir -p ../../dist
-          python -m esptool --chip esp32p4 merge-bin -o ../../dist/launcher_${{ matrix.board }}_042_ortho_game60_bt9_idf611_full.bin @flash_args
+          python -m esptool --chip esp32p4 merge-bin -o ../../dist/launcher_${{ matrix.board }}_042_ortho_game60_bt11_idf611_full.bin @flash_args
           cp launcher_${{ matrix.board }}.bin launcher_${{ matrix.board }}.elf launcher_${{ matrix.board }}.map flasher_args.json ../../dist/
           cp ../sdkconfig.${{ matrix.board }} ../../dist/
           cd ../..
           cp docs/ORTHO_LAUNCHER_042_IDF55.md tools/ortho_launcher_042.defaults tools/papp_dev.py dist/
           mkdir -p dist/realtek-firmware
           cp build/ortho_rtl/*.bin build/ortho_rtl/LICENCE.rtlwifi_firmware.txt build/ortho_rtl/README.md dist/realtek-firmware/
-      - name: Publish compiled BT9 firmware before building games
+      - name: Publish compiled BT11 firmware before building games
         uses: actions/upload-artifact@v4
         with:
-          name: waveshare-game60-bt9-idf611-firmware
+          name: waveshare-game60-bt11-idf611-firmware
           path: dist/
           if-no-files-found: error
       - name: Build Doom Ortho and prepare SD card overlay
@@ -88,6 +88,6 @@ jobs:
           printf 'Enable native LAN NetBench on port 7262; remove this file and reboot to disable.\n' > dist/SDcard/config/ortho_netbench.txt
       - uses: actions/upload-artifact@v4
         with:
-          name: waveshare-game60-bt9-idf611-cherryusb
+          name: waveshare-game60-bt11-idf611-cherryusb
           path: dist/
           if-no-files-found: error
