@@ -14,6 +14,7 @@ GLUE = ['papp_main.c', 'papp_vid.c', 'papp_snd.c', 'papp_input.c', 'papp_sys.c',
 FAST = '-DIRAM_ATTR=__attribute__((section(".fast.text")))'     # hot paths to internal SRAM
 
 srcs = [os.path.join(HERE, d, f) for d, files in SRCS.items() for f in files] + [os.path.join(HERE, f) for f in GLUE]
-v1build.build('quake', srcs, includes=[os.path.join(HERE, i) for i in ['compat', 'quake/winquake', 'quake/esp32quake', 'quake']],
-              defines=['-DESP32_QUAKE=1', '-DESP_PLATFORM=1', '-DCONFIG_IDF_TARGET_ESP32P4=1', '-DCONFIG_IDF_TARGET_ARCH_RISCV=1', '-fcommon'] + [FAST, "-O3"], menu_button='0', volume_button='0',
-              rename_main=False, extra_ldflags=['-Wl,--allow-multiple-definition'], icon_dir=HERE, title='Quake')
+experimental = os.environ.get("ORTHO_QUAKE_GAME60") == "1"
+v1build.build('quake_ortho' if experimental else 'quake', srcs, includes=[os.path.join(HERE, i) for i in ['compat', 'quake/winquake', 'quake/esp32quake', 'quake']],
+              defines=['-DESP32_QUAKE=1', '-DESP_PLATFORM=1', '-DCONFIG_IDF_TARGET_ESP32P4=1', '-DCONFIG_IDF_TARGET_ARCH_RISCV=1', '-fcommon'] + [FAST, "-O3"] + (["-DORTHO_QUAKE_GAME60=1"] if experimental else []), menu_button='0', volume_button='0',
+              rename_main=False, extra_ldflags=['-Wl,--allow-multiple-definition'], icon_dir=HERE, title='Quake Ortho' if experimental else 'Quake')

@@ -26,7 +26,12 @@ static uint8_t current_palette[256 * 3];
 static bool palette_dirty = true;
 
 /* Frame conversion buffer (8bpp → RGB565, allocated in PSRAM) */
+#ifdef ORTHO_QUAKE_GAME60
+extern uint16_t *ortho_doom_acquire(int w, int h, int *stride);
+extern int ortho_doom_submit(void);
+#else
 static uint16_t *s_conv_buf = NULL;
+#endif
 
 /* Z-buffer and surfcache (allocated in PSRAM, replaces static BSS arrays) */
 static int16_t *s_zbuffer = NULL;
@@ -72,6 +77,7 @@ void VID_Init(unsigned char *palette)
         }
     }
 
+    #ifndef ORTHO_QUAKE_GAME60
     /* Allocate RGB565 conversion buffer */
     s_conv_buf = (uint16_t *)_papp_svc->mem_caps_alloc(
         BASEWIDTH * BASEHEIGHT * sizeof(uint16_t), PAPP_MEM_CAP_SPIRAM);
@@ -80,6 +86,7 @@ void VID_Init(unsigned char *palette)
         return;
     }
 
+    #endif
     /* Allocate Z-buffer in PSRAM */
     s_zbuffer = (int16_t *)_papp_svc->mem_caps_alloc(
         BASEWIDTH * BASEHEIGHT * sizeof(int16_t), PAPP_MEM_CAP_SPIRAM);
@@ -149,6 +156,21 @@ void VID_Update(vrect_t *rects)
         palette_dirty = false;
     }
 
+#ifdef ORTHO_QUAKE_GAME60
+    int stride=0;
+    uint16_t *out=ortho_doom_acquire(BASEWIDTH,BASEHEIGHT,&stride);
+    if(out && stride>=BASEWIDTH){
+        for(int y=0;y<BASEHEIGHT;y++){
+            const uint8_t *src=surf_data+y*BASEWIDTH;
+            uint16_t *dst=out+y*stride;
+            for(int x=0;x<BASEWIDTH;x+=4){
+                dst[x]=palette_lut[src[x]];dst[x+1]=palette_lut[src[x+1]];
+                dst[x+2]=palette_lut[src[x+2]];dst[x+3]=palette_lut[src[x+3]];
+            }
+        }
+        ortho_doom_submit();
+    }
+#else
     /* Convert 8bpp indexed → RGB565 using palette LUT */
     for (int y = 0; y < BASEHEIGHT; y++) {
         const uint8_t *src = surf_data + y * BASEWIDTH;
@@ -163,6 +185,7 @@ void VID_Update(vrect_t *rects)
     _papp_svc->display_write_frame_custom(s_conv_buf, BASEWIDTH, BASEHEIGHT,
                                           2.0f, false);
 
+#endif
     /* Swap to the other surface for next frame */
     current_surface = 1 - current_surface;
     vid.buffer = vid.conbuffer = s_surface_data[current_surface];

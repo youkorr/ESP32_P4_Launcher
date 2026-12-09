@@ -202,8 +202,9 @@ void I_InitSound(void)
     music_player->setvolume(snd_MusicVolume);
 
     _papp_svc->audio_init(AUDIO_SAMPLE_RATE);
-    _papp_svc->task_create(soundTask, "doom_snd", 4096, NULL, 8,
+    int rc=_papp_svc->task_create(soundTask, "doom_snd", 4096, NULL, 8,
                            &doom_sound_task_handle, 1);
+    _papp_svc->log_printf("doom_ortho: sound task rc=%d\n",rc);
 }
 
 void I_ShutdownSound(void)

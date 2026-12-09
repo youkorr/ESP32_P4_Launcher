@@ -8,6 +8,8 @@
 #include "esp_log.h"
 #include "esp_check.h"
 #include "driver/i2s_std.h"
+#include "driver/gpio.h"
+#include "esp_timer.h"
 #include "esp_codec_dev.h"
 #include "esp_codec_dev_defaults.h"
 #include "freertos/FreeRTOS.h"
@@ -87,7 +89,10 @@ esp_err_t bsp_audio_init(void)
         ESP_LOGE(TAG, "ES8311 setup failed");
         return ESP_FAIL;
     }
-    esp_codec_dev_set_out_vol(s_codec, 60);
+    int volume_rc=esp_codec_dev_set_out_vol(s_codec,60);
+    ESP_RETURN_ON_ERROR(gpio_set_direction(BOARD_AUDIO_PA,GPIO_MODE_OUTPUT),TAG,"PA direction");
+    ESP_RETURN_ON_ERROR(gpio_set_level(BOARD_AUDIO_PA,1),TAG,"PA enable");
+    ESP_LOGI(TAG,"ortho_audio: GPIO%d high, volume rc=%d",BOARD_AUDIO_PA,volume_rc);
 
     board_set_cap(BSP_CAP_AUDIO);
     ESP_LOGI(TAG, "ES8311 ready, %d Hz 16-bit stereo", BOARD_AUDIO_RATE);
@@ -103,7 +108,21 @@ size_t bsp_audio_write(const int16_t *stereo, size_t frames, uint32_t timeout_ms
 {
     if (!s_codec) return 0;
     size_t written = 0;
-    i2s_channel_write(s_tx, stereo, frames * 4, &written, pdMS_TO_TICKS(timeout_ms));
+    esp_err_t err=i2s_channel_write(s_tx, stereo, frames * 4, &written, pdMS_TO_TICKS(timeout_ms));
+    static int64_t start;
+    static unsigned count, errors, peak;
+    for(size_t i=0;i<frames*2;i++){
+        int v=stereo[i];unsigned a=v<0?(unsigned)-v:(unsigned)v;
+        if(a>peak)peak=a;
+    }
+    count+=written/4;
+    if(err!=ESP_OK||written!=frames*4)errors++;
+    int64_t now=esp_timer_get_time();
+    if(!start)start=now;
+    if(now-start>=2000000){
+        ESP_LOGI(TAG,"ortho_audio: i2s_frames=%u peak=%u errors=%u PA=enabled",count,peak,errors);
+        start=now;count=errors=peak=0;
+    }
     return written / 4;
 }
 

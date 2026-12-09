@@ -53,13 +53,18 @@ jobs:
         run: |
           . /opt/esp/idf/export.sh
           ORTHO_DOOM_GAME60=1 python apps/doom/build.py
+          ORTHO_QUAKE_GAME60=1 python apps/quake/build.py
           mkdir -p dist/SDcard/apps/doom_ortho dist/SDcard/roms/doom dist/SDcard/saves/doom
           cp build/apps/doom_ortho/doom_ortho.papp build/apps/doom_ortho/icon.png dist/SDcard/apps/doom_ortho/
           cp SDcard/roms/doom/doom1.wad dist/SDcard/roms/doom/
           printf 'uncapped_framerate 1\n' > dist/SDcard/saves/doom/prboom-ortho.cfg
           cp build/apps/doom_ortho/doom_ortho.elf build/apps/doom_ortho/doom_ortho.map dist/
+          mkdir -p dist/SDcard/apps/quake_ortho dist/SDcard/roms/quake/id1 dist/SDcard/saves/quake dist/SDcard/config/quake
+          cp build/apps/quake_ortho/quake_ortho.papp build/apps/quake_ortho/icon.png dist/SDcard/apps/quake_ortho/
+          cp SDcard/roms/quake/id1/pak0.pak dist/SDcard/roms/quake/id1/
+          cp build/apps/quake_ortho/quake_ortho.elf build/apps/quake_ortho/quake_ortho.map dist/
       - uses: actions/upload-artifact@v4
         with:
-          name: waveshare-game60-idf556-firmware-and-doom
+          name: waveshare-game60-touch-doom-quake
           path: dist/
           if-no-files-found: error

@@ -61,7 +61,7 @@ static papp_surface_t *surface_for(int w, int h)
     if (!s_surf) {
         papp_surface_cfg_t cfg = { .width = w, .height = h, .format = PAPP_PIXFMT_RGB565,
                                    .scale = PAPP_SCALE_FIT_ASPECT,
-#ifdef ORTHO_DOOM_GAME60
+#if defined(ORTHO_DOOM_GAME60) || defined(ORTHO_QUAKE_GAME60)
                                    .buffers = 2
 #else
                                    .buffers = 1
@@ -74,7 +74,95 @@ static papp_surface_t *surface_for(int w, int h)
     return s_surf;
 }
 
-#ifdef ORTHO_DOOM_GAME60
+#if defined(ORTHO_DOOM_GAME60) || defined(ORTHO_QUAKE_GAME60)
+/* Touch buttons use normalized coordinates inside the game's surface.
+ * One geometry table drives drawing and hit testing; no LVGL or extra frame.
+ * Two fingers can move and fire simultaneously. */
+typedef struct { int x,y,w,h; uint32_t button; char label; } ortho_button_t;
+static const ortho_button_t s_buttons[] = {
+    {10,55,18,18,PAPP_BTN_UP,'U'}, {10,77,18,18,PAPP_BTN_DOWN,'D'},
+    {0,66,10,19,PAPP_BTN_LEFT,'L'}, {28,66,10,19,PAPP_BTN_RIGHT,'R'},
+    {80,67,19,28,PAPP_BTN_A,'F'}, {61,77,18,18,PAPP_BTN_B,'B'},
+#ifdef ORTHO_QUAKE_GAME60
+    {1,1,15,12,PAPP_BTN_START,'M'},
+    {81,48,18,15,PAPP_BTN_Y,'S'},
+#else
+    {1,1,15,12,PAPP_BTN_X,'M'},
+    {81,48,18,15,PAPP_BTN_START,'O'},
+#endif
+    {64,48,15,15,PAPP_BTN_SELECT,'W'},
+    {82,1,17,12,0,'V'}, {18,1,13,12,0,'X'},
+};
+static uint32_t s_touch_buttons;
+static bool s_volume_down, s_exit_down;
+static int64_t s_exit_since;
+static unsigned s_hud_fps, s_hud_frames;
+static int64_t s_hud_start;
+static int inside(const ortho_button_t *b, int x, int y)
+{ return x >= b->x && x < b->x+b->w && y >= b->y && y < b->y+b->h; }
+/* 3x5 glyphs, one bit per pixel. */
+static const uint8_t *hud_glyph(char c)
+{
+    static const char keys[]="UDLRFBMOSWVXQ0123456789";
+    static const uint8_t bits[][5] = {
+        {2,7,2,2,2},{2,2,2,7,2},{2,4,7,4,2},{2,1,7,1,2},
+        {7,4,6,4,4},{6,5,6,5,6},{5,7,7,5,5},{7,5,5,5,7},
+        {7,4,7,1,7},{5,5,7,7,5},{5,5,5,5,2},{5,5,2,5,5},
+        {7,5,5,7,1},{7,5,5,5,7},{2,6,2,2,7},{7,1,7,4,7},
+        {7,1,7,1,7},{5,5,7,1,1},{7,4,7,1,7},{7,4,7,5,7},
+        {7,1,1,1,1},{7,5,7,5,7},{7,5,7,1,7}};
+    const char *p=strchr(keys,c);
+    return p ? bits[p-keys] : NULL;
+}
+static void hud_text(uint16_t *dst,int stride,int w,int h,int x,int y,char c,int scale)
+{
+    const uint8_t *g=hud_glyph(c);
+    if(!g) return;
+    for(int r=0;r<5;r++) for(int col=0;col<3;col++) if(g[r]&(4>>col))
+        for(int dy=0;dy<scale;dy++) for(int dx=0;dx<scale;dx++) {
+            int px=x+col*scale+dx, py=y+r*scale+dy;
+            if(px>=0 && px<w && py>=0 && py<h) dst[py*stride+px]=0xffff;
+        }
+}
+static void ortho_touch_hud(uint16_t *dst,int stride,int w,int h)
+{
+    for(unsigned i=0;i<sizeof(s_buttons)/sizeof(s_buttons[0]);i++){
+        const ortho_button_t *b=&s_buttons[i];
+        int x0=b->x*w/100,y0=b->y*h/100,x1=(b->x+b->w)*w/100,y1=(b->y+b->h)*h/100;
+        uint16_t border=(b->button && (s_touch_buttons&b->button))?0x07e0:0xffff;
+        for(int x=x0;x<x1;x++){dst[y0*stride+x]=border;dst[(y1-1)*stride+x]=border;}
+        for(int y=y0;y<y1;y++){dst[y*stride+x0]=border;dst[y*stride+x1-1]=border;}
+        hud_text(dst,stride,w,h,(x0+x1)/2-3,(y0+y1)/2-5,b->label,2);
+    }
+    hud_text(dst,stride,w,h,w/2-12,3,'Q',2);
+    hud_text(dst,stride,w,h,w/2-3,3,'0'+(s_hud_fps/10)%10,2);
+    hud_text(dst,stride,w,h,w/2+6,3,'0'+s_hud_fps%10,2);
+}
+static uint32_t ortho_touch_input(void)
+{
+    papp_touch_point_t pts[5];
+    int n=s_surf ? papp_disp_touch(s_surf,pts,5):0;
+    uint32_t buttons=0; bool vol=false,exit=false;
+    for(int i=0;i<n;i++){
+        int x=pts[i].x*100/s_sw,y=pts[i].y*100/s_sh;
+        for(unsigned j=0;j<sizeof(s_buttons)/sizeof(s_buttons[0]);j++){
+            const ortho_button_t *b=&s_buttons[j];
+            if(!inside(b,x,y)) continue;
+            buttons|=b->button;
+            if(b->label=='V') vol=true;
+            if(b->label=='X') exit=true;
+        }
+    }
+    if(vol&&!s_volume_down) papp_ui_volume();
+    s_volume_down=vol;
+    int64_t now=papp_time_us();
+    if(exit&&!s_exit_down) s_exit_since=now;
+    if(exit&&now-s_exit_since>=1000000) v1_exit_requested=true;
+    s_exit_down=exit;
+    s_touch_buttons=buttons;
+    return buttons;
+}
+
 /* Write the palette conversion directly into the compositor's writable
  * surface. present() transfers its ownership, rotating to the other buffer;
  * the old source is kept alive until the worker finishes. Single producer. */
@@ -88,7 +176,21 @@ uint16_t *ortho_doom_acquire(int w, int h, int *stride)
 }
 int ortho_doom_submit(void)
 {
-    return s_surf ? papp_disp_present(s_surf) : -1;
+    if (!s_surf) return -1;
+    int stride=0;
+    uint16_t *dst=papp_disp_lock(s_surf,&stride);
+    if (!dst || stride<s_sw) return -1;
+    ortho_touch_hud(dst,stride,s_sw,s_sh);
+    int rc=papp_disp_present(s_surf);
+    int64_t now=papp_time_us();
+    if(!s_hud_start) s_hud_start=now;
+    if(rc==0) s_hud_frames++;
+    if(now-s_hud_start>=1000000){
+        s_hud_fps=(unsigned)((uint64_t)s_hud_frames*1000000/(now-s_hud_start));
+        if(s_hud_fps>99)s_hud_fps=99;
+        s_hud_start=now;s_hud_frames=0;
+    }
+    return rc;
 }
 #endif
 
@@ -141,11 +243,21 @@ static void a_init(int rate)
     papp_audio_cfg_t cfg = { .rate = rate, .channels = 2, .format = PAPP_AUDIO_S16 };
     s_stream = papp_audio_open(&cfg);
     s_rate = rate;
+#if defined(ORTHO_DOOM_GAME60) || defined(ORTHO_QUAKE_GAME60)
+    papp_log("ortho_audio: stream %s rate=%d",s_stream?"OK":"FAILED",rate);
+#endif
 }
 
 static void a_submit(short *stereo, int frames)
 {
-    if (s_stream && frames > 0) papp_audio_write(s_stream, stereo, frames, 1000);
+    if (s_stream && frames > 0) {
+        size_t n=papp_audio_write(s_stream,stereo,frames,1000);
+#if defined(ORTHO_DOOM_GAME60) || defined(ORTHO_QUAKE_GAME60)
+        static unsigned short_writes;
+        if(n!=(size_t)frames && (++short_writes<=3 || short_writes%100==0))
+            papp_log("ortho_audio: short write %u/%d",(unsigned)n,frames);
+#endif
+    } else if (frames>0) papp_delay_ms(10); /* do not spin if mixer unavailable */
 }
 
 /* ── Input ─────────────────────────────────────────────────────────────── */
@@ -184,6 +296,9 @@ static void i_read(papp_gamepad_state_t *st)
         if (g.lx < -16000) b |= PAPP_BTN_LEFT;
         if (g.lx > 16000)  b |= PAPP_BTN_RIGHT;
     }
+#if defined(ORTHO_DOOM_GAME60) || defined(ORTHO_QUAKE_GAME60)
+    if (s_surf && papp_thread_self()==s_draw_thread) b |= ortho_touch_input();
+#endif
     st->values[PAPP_INPUT_UP]     = !!(b & PAPP_BTN_UP);
     st->values[PAPP_INPUT_DOWN]   = !!(b & PAPP_BTN_DOWN);
     st->values[PAPP_INPUT_LEFT]   = !!(b & PAPP_BTN_LEFT);
@@ -198,7 +313,11 @@ static void i_read(papp_gamepad_state_t *st)
     st->values[PAPP_INPUT_R]      = !!(b & (PAPP_BTN_R1 | PAPP_BTN_R2));
 
     bool draws = !s_drawn || papp_thread_self() == s_draw_thread;
+#if defined(ORTHO_DOOM_GAME60) || defined(ORTHO_QUAKE_GAME60)
+    int edge = 0; /* use labeled controls; do not steal directional touch */
+#else
     int edge = draws ? edge_tap() : 0;
+#endif
     if (edge < 0) { menu_touch = true; menu_hold = 6; }
     if (draws && menu_hold > 0 && --menu_hold == 0) menu_touch = false;
     st->values[PAPP_INPUT_MENU] = (V1_MENU_BUTTON && (b & V1_MENU_BUTTON)) || menu_touch;
