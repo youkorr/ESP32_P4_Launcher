@@ -42,5 +42,7 @@ def build(name, game_srcs, includes, defines=(), menu_button="PAPP_BTN_X", volum
                   "-Upapp_exit_requested", "-Umain"]
     return papp_build.build(
         name, [host] + list(game_srcs), includes=list(includes) + [HERE], libc=True, libc_glue=False,
-        app_cflags=QUIET + defs + list(extra_cflags), per_file_cflags={host: host_flags},
+        # Legacy Doom/Quake declarations use pre-C23 non-prototype function
+        # types; GCC 15 defaults to GNU C23. Keep the existing C17 semantics.
+        app_cflags=["-std=gnu17"] + QUIET + defs + list(extra_cflags), per_file_cflags={host: host_flags},
         extra_ldflags=list(extra_ldflags), icon_dir=icon_dir)
