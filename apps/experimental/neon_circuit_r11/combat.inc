@@ -106,7 +106,7 @@ static void laser(e3d_t *e,const e3d_mesh *m,const float a[3],const float b[3]){
     float ux=dx/len,uy=dy/len,uz=dz/len;
     float inv=1.f/sqrtf(ux*ux+uz*uz);
     float zx=-uz*inv,zz=ux*inv;
-    float yx=-uy*zz,yy=uz*zx-ux*zz,yz=uy*zx;
+    float yx=-uy*zz,yy=ux*zz-uz*zx,yz=uy*zx;
     e3d_object o;e3d_object_init(&o,m);
     o.m.m[0][0]=dx;o.m.m[1][0]=dy;o.m.m[2][0]=dz;
     o.m.m[0][1]=yx*.065f;o.m.m[1][1]=yy*.065f;o.m.m[2][1]=yz*.065f;
