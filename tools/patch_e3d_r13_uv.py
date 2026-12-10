@@ -31,7 +31,7 @@ def patch(root):
             elif (x%32-5)**2+(y%32-5)**2<4 or (x%32-26)**2+(y%32-26)**2<4: p=235
             tex.append(p)
     table="static const uint8_t r13_metal[4096]={\n"+",\n".join(",".join(map(str,tex[i:i+32])) for i in range(0,len(tex),32))+"\n};\n"
-    s=replace_once(s,"static void raster_tri(const e3d_t *e, const prim_t *p, tile_t *tl)",table+"static void raster_tri(const e3d_t *e, const prim_t *p, tile_t *tl)")
+    s=replace_once(s,"E3D_FAST static void raster_tri(const e3d_t *e, const prim_t *p, tile_t *tl)",table+"E3D_FAST static void raster_tri(const e3d_t *e, const prim_t *p, tile_t *tl)")
     # Only use UV mode on fully projected visible triangles. Dominant-axis
     # planar UV from object-local position, bounded range fits byte.
     mark="""        if (fast) {
