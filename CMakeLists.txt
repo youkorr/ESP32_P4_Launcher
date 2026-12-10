@@ -30,3 +30,13 @@ add_test(NAME quality COMMAND quality_test)
 add_executable(picture_quality_test tests/picture_quality_test.c)
 target_link_libraries(picture_quality_test PRIVATE p4g)
 add_test(NAME picture_quality COMMAND picture_quality_test)
+
+# Verify identical pixels at band seams for every supported tile height.
+foreach(th 4 8 16)
+    add_executable(tile_aa_test_${th} tests/tile_aa_test.c e3d/src/e3d.c e3d/src/e3d_render.c e3d/src/e3d_simd_pie.c e3d/src/e3d_simd_espv.c)
+    target_compile_definitions(tile_aa_test_${th} PRIVATE E3D_HOST TILE_H=${th})
+    target_include_directories(tile_aa_test_${th} PRIVATE e3d/include include e3d/src)
+    target_compile_options(tile_aa_test_${th} PRIVATE -O2)
+    target_link_libraries(tile_aa_test_${th} PRIVATE m)
+    add_test(NAME tile_aa_${th} COMMAND tile_aa_test_${th})
+endforeach()

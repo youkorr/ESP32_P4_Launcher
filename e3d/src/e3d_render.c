@@ -159,6 +159,12 @@ struct e3d {
     int njobs, jobs_cap;
     int next_job;                  /* the next job to take, shared by the threads */
     int next_band;                 /* and the next band to draw */
+    int next_seam;
+    bool aa_tiled;
+    uint16_t *aa_seams;
+    void *aa_seams_alloc;
+    size_t aa_pitch;
+    int64_t aa_local_us[2];
     int task;                      /* what the worker does on go: 0 geometry, 1 raster */
     int nbands;
     tile_t tile[2];
@@ -181,6 +187,8 @@ struct e3d {
 
 static void raster(e3d_t *e, int tid);
 static void aa_part(e3d_t *e, int tid);
+static void aa_seams_run(e3d_t *e, int tid);
+static void aa_tile_finish(e3d_t *e, tile_t *tl, int band);
 static void geo_run(e3d_t *e, int tid);
 static bool light_batch_check(void (*light_batch)(const int16_t *, int16_t *, int, const int16_t *, int));
 
@@ -200,7 +208,9 @@ static int worker_main(void *arg)
             continue;
         if (e->quit)
             break;
-        if (e->task == 2)
+        if (e->task == 3)
+            aa_seams_run(e, 1);
+        else if (e->task == 2)
             aa_part(e, 1);
         else if (e->task)
             raster(e, 1);
@@ -303,6 +313,11 @@ unsigned e3d_tile_sram_mask(const e3d_t *e)
 int e3d_active_threads(const e3d_t *e){return e?e->threads:0;}
 int e3d_tile_height(void){return TILE_H;}
 const char *e3d_simd_name(void){return s_simd?s_simd->name:"scalar";}
+int e3d_aa_mode(const e3d_t *e){return !e||!e->par.aa?0:e->aa_tiled?2:1;}
+size_t e3d_aa_seam_bytes(const e3d_t *e)
+{
+    return e&&e->aa_seams_alloc ? (size_t)(e->nbands-1)*4*e->aa_pitch*sizeof(uint16_t)+63 : 0;
+}
 
 void e3d_destroy(e3d_t *e)
 {
@@ -335,6 +350,7 @@ void e3d_destroy(e3d_t *e)
         free(g->lscratch);
     }
     free(e->jobs);
+    if (e->aa_seams_alloc) e3d_port_ext_free(e->aa_seams_alloc);
     tile_free(&e->tile[0]);
     tile_free(&e->tile[1]);
     free(e);
@@ -2068,6 +2084,12 @@ E3D_FAST static void raster_band(e3d_t *e, tile_t *tl, int band)
         }
     if (e->par.fog_density > 0.f)
         fog_tile(e, tl);
+    if (e->aa_tiled) {
+        int64_t t=now_us();
+        aa_tile_finish(e,tl,band);
+        e->aa_local_us[tl==&e->tile[1]]+=now_us()-t;
+        return;
+    }
     if (e->stride == W) {
         copy_block(e->fb + y0 * W, tl->c, sizeof(uint16_t) * (size_t)n);
     } else {
@@ -2162,6 +2184,85 @@ E3D_FAST static void aa_row(const uint16_t *n, const uint16_t *c, const uint16_t
     }
 }
 
+/* Preserve the original four rows around each band boundary. The two
+ * contributing workers write disjoint, cache-line-aligned halves. No framebuffer
+ * reads, no rerasterisation, and no dependency on band scheduling order.
+ * Depth/stencil are dead after fog; reuse them for output and luminance. */
+static bool aa_prepare_tiles(e3d_t *e)
+{
+    if (e->par.aa != 2 || e->w < 3 || e->h < 4) return false;
+    if (e->nbands <= 1) return true;
+    if (!e->aa_seams_alloc) {
+        size_t pitch=((size_t)e->w+31u)&~(size_t)31u;
+        if (!pitch || (size_t)(e->nbands-1)>(SIZE_MAX-63)/(8*pitch)) return false;
+        size_t bytes=(size_t)(e->nbands-1)*8*pitch;
+        void *raw=e3d_port_ext_alloc(bytes+63);
+        if (!raw) return false;
+        e->aa_seams_alloc=raw;
+        e->aa_seams=(uint16_t *)(((uintptr_t)raw+63u)&~(uintptr_t)63u);
+        e->aa_pitch=pitch;
+    }
+    return true;
+}
+
+E3D_FAST static void aa_tile_finish(e3d_t *e, tile_t *tl, int band)
+{
+    const int w=e->w, rows=tl->y1-tl->y0;
+    const size_t bytes=(size_t)w*sizeof(uint16_t), pitch=e->aa_pitch;
+    if (band>0) {
+        uint16_t *seam=e->aa_seams+(size_t)(band-1)*4*pitch;
+        copy_block(seam+2*pitch,tl->c,bytes);
+        copy_block(seam+3*pitch,tl->c+(rows>1?w:0),bytes);
+    }
+    if (band+1<e->nbands) {
+        uint16_t *seam=e->aa_seams+(size_t)band*4*pitch;
+        copy_block(seam,tl->c+(size_t)(rows-2)*w,bytes);
+        copy_block(seam+pitch,tl->c+(size_t)(rows-1)*w,bytes);
+    }
+    for (int j=0;j<rows;++j) aa_luma(tl->c+(size_t)j*w,tl->s+(size_t)j*w,w);
+    uint16_t *out=(uint16_t *)(void *)tl->z;
+    for (int j=0;j<rows;++j) {
+        int y=tl->y0+j;
+        const uint16_t *c=tl->c+(size_t)j*w;
+        uint16_t *dst=e->fb+(size_t)y*e->stride;
+        if (y==0 || y==e->h-1) { copy_block(dst,c,bytes); continue; }
+        /* The two rows around each seam are written once by task 3. */
+        if (j==0 || j==rows-1) continue;
+        copy_block(out,c,bytes);
+        const uint8_t *l=tl->s+(size_t)j*w;
+        aa_row(c-w,c,c+w,l-w,l,l+w,out,w);
+        copy_block(dst,out,bytes);
+    }
+}
+
+static void aa_seams_run(e3d_t *e, int tid)
+{
+    int w=e->w;
+    size_t bytes=(size_t)w*sizeof(uint16_t),pitch=e->aa_pitch;
+    tile_t *tl=&e->tile[tid];
+    uint16_t *r=tl->c,*out=(uint16_t *)(void *)tl->z;
+    uint8_t *l=tl->s;
+    for (;;) {
+        int i=__atomic_fetch_add(&e->next_seam,1,__ATOMIC_RELAXED);
+        if (i>=e->nbands-1) break;
+        const uint16_t *seam=e->aa_seams+(size_t)i*4*pitch;
+        for(int j=0;j<4;++j) {
+            copy_block(r+(size_t)j*w,seam+(size_t)j*pitch,bytes);
+            aa_luma(r+(size_t)j*w,l+(size_t)j*w,w);
+        }
+        int boundary=(i+1)*TILE_H;
+        for(int j=1;j<=2;++j) {
+            int y=boundary+j-2;
+            if(y<=0 || y>=e->h-1) continue;
+            const uint16_t *c=r+(size_t)j*w;
+            const uint8_t *lc=l+(size_t)j*w;
+            copy_block(out,c,bytes);
+            aa_row(c-w,c,c+w,lc-w,lc,lc+w,out,w);
+            copy_block(e->fb+(size_t)y*e->stride,out,bytes);
+        }
+    }
+}
+
 /* Rows [y0, y1) of the frame, with thread tid's tile as scratch. With two
  * threads the frame is split in two halves, and the row on each side of the
  * split is the one row a half reads that the other half would write: those two
@@ -2244,7 +2345,9 @@ static void run(e3d_t *e, int task)
     if (e->threads == 2) {
         e->task = task;
         e3d_port_sem_give(e->go);
-        if (task == 2)
+        if (task == 3)
+            aa_seams_run(e, 0);
+        else if (task == 2)
             aa_part(e, 0);
         else if (task)
             raster(e, 0);
@@ -2254,7 +2357,9 @@ static void run(e3d_t *e, int task)
         return;
     }
 #endif
-    if (task == 2)
+    if (task == 3)
+        aa_seams_run(e, 0);
+    else if (task == 2)
         aa_part(e, 0);
     else if (task)
         raster(e, 0);
@@ -2273,11 +2378,18 @@ void e3d_end(e3d_t *e)
     e->next_band = 0;
     if (e->par.fog_density > 0.f)
         fog_table(e);
+    e->aa_tiled=aa_prepare_tiles(e);
+    e->aa_local_us[0]=e->aa_local_us[1]=0;
+    e->next_seam=0;
     run(e, 1);
     int64_t ta = now_us();
-    if (e->par.aa) aa_frame(e);
+    if (e->aa_tiled) {
+        if (e->nbands>1) run(e,3);
+    } else if (e->par.aa) aa_frame(e);
     int64_t t2 = now_us();
-    e->st_frame.t_aa_us = (int)(t2 - ta);
+    int64_t local=e->aa_local_us[0]>e->aa_local_us[1]?e->aa_local_us[0]:e->aa_local_us[1];
+    e->st_frame.t_aa_us = e->aa_tiled ? (int)(local+t2-ta) : e->par.aa ? (int)(t2-ta) : 0;
+    e->st_frame.t_aa_seam_us=e->aa_tiled?(int)(t2-ta):0;
     for (int k = 0; k < 2; k++) {
         e->st_frame.tris_drawn += e->geo[k].tris_drawn;
         e->st_frame.shadow_tris += e->geo[k].shadow_tris;

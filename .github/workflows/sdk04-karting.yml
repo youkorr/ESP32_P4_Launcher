@@ -1,0 +1,41 @@
+name: Space Karting - SDK 0.4 tiled AA
+on:
+  push:
+    branches: [sdk/esp32p4-3d-v0.4-preview]
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  karting:
+    runs-on: ubuntu-latest
+    container:
+      image: espressif/idf:v5.5.6
+    steps:
+      - uses: actions/checkout@v4
+      - name: Fetch pinned original engine and official Launcher SDK
+        shell: bash
+        run: |
+          git init /tmp/e3d
+          git -C /tmp/e3d fetch --depth=1 https://github.com/giltal/ESP32_P4_3D_Engine.git "$(cat reference/E3D_REVISION.txt)"
+          git -C /tmp/e3d checkout --detach FETCH_HEAD
+          git -C /tmp/e3d submodule update --init --recursive
+          git init /tmp/launcher
+          git -C /tmp/launcher fetch --depth=1 https://github.com/giltal/ESP32_P4_Launcher.git "$(cat reference/LAUNCHER_SDK_REVISION.txt)"
+          git -C /tmp/launcher checkout --detach FETCH_HEAD
+          git -C /tmp/launcher submodule update --init --recursive
+      - name: Test HD HUD and build deterministic PAPP variants
+        shell: bash
+        run: |
+          . /opt/esp/idf/export.sh
+          git config --global --add safe.directory "$GITHUB_WORKSPACE"
+          cc -std=c99 -O2 -Wall -Wextra -Werror tests/karting/test_fast_hud.c -o /tmp/test_fast_hud
+          /tmp/test_fast_hud
+          python -m py_compile tools/prepare_karting_sdk04.py
+          python tools/prepare_karting_sdk04.py --engine /tmp/e3d --launcher /tmp/launcher
+          cp docs/SDK04_TILE_AA.md build/karting-sdk04/README.md
+          git rev-parse HEAD > build/karting-sdk04/BUILD_REVISION.txt
+      - uses: actions/upload-artifact@v4
+        with:
+          name: spacekarting-sdk04
+          path: build/karting-sdk04/
+          if-no-files-found: error

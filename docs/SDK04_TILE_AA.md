@@ -1,0 +1,7 @@
+# SDK 0.4 tiled AA preview
+Based on 990fb5743bc323fdca57267223e47efea7550a2c. Keeps 640x480 viewport, 800x480 PAPP surface, 48x11 near hull, original colors, dithering and fast HUD. All apps use FIT_ASPECT for large display.
+- 04 REF AA: 8 rows, original frame AA.
+- 04 TILE8: 8 rows, local AA and saved original seam rows.
+- 04 TILE16: 16 rows, same filter, less seam traffic but larger tile memory (check mask).
+- 04 NO AA: 8 rows, only disables AA as a diagnostic lower bound.
+Each band completes raster and fog before reusing depth/stencil scratch. Save two original rows per side of each seam to persistent, 64-byte-aligned external storage, filter interior in SRAM, write each pixel once; then process seam pairs in a separate dual-core task. No framebuffer readback or duplicate triangle work. 640x480/8-row seams cost 302143 bytes allocation incl alignment slack; 16-row seams cost 148543 bytes. If allocation fails, fall back to original frame AA and report aa_mode=1. Host tests compare pixels on all tile sizes including partial bands, dither/fog and mesh, with padded stride. Host is single-core; real dual-core output and speed not yet validated. CSV includes mean_aa_seam_us and mean_aa_us (max worker local + seam wall; includes tile output, not precise separate AA). Compare total raster and frame time, not just AA timers. Report actual AA mode, tile_sram_mask, SIMD and memory. No new vectorized Z shader, HUD redesign or native compositor integration yet; these are later independent experiments. No firmware flash required. Original branches unchanged.

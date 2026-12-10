@@ -30,3 +30,6 @@ Single producer controls begin/draw/end and material registration. The upstream 
 
 ## 0.3 optional picture quality
 Set `par->dither = true` for ordered RGB565 Gouraud/floor shading and `par->aa = 1` for the post-raster edge pass, before beginning a frame. Both default to off for compatibility. `t_aa_us` is included in `t_raster_us`. The edge pass reuses four tile color rows and three stencil rows, and holds the two shared boundary rows until both workers finish. `p4g_smooth_profile` in `include/p4g_quality.h` inserts Catmull-Rom midpoints into known longitudinal profiles, not arbitrary meshes. See SDK03_QUALITY.md.
+
+## 0.4 tiled edge AA
+Set `par->aa=2` for local filtering after fog and before final tile output. Original mode 1 is the reference and the allocation-failure fallback. Mode 2 preserves original rows across seams in a persistent aligned allocation (about 295 KiB at 640x480/8 rows), never rerasterises geometry or reads back the framebuffer. Depth/stencil are reused after their last consumer. `e3d_aa_mode` reports the actual last frame mode. `t_aa_us` in tiled mode estimates max accumulated worker-local time (including tile output and staging) + seam pass wall time; do not compare this as an exact isolated AA wall-clock measurement or add it to raster time. `t_aa_seam_us` is measured separately.
