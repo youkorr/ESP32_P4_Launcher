@@ -101,9 +101,9 @@ def optimize(s):
     run(e, 1);""")
     # Test the depth before sqrt; identical visibility and arithmetic.
     s = replace(s, """            float d = sqrtf(ddx * ddx + ddy * ddy) / R;
-            int at = (y - tl->y0) * W + x;
+            int at = (y - tl->y0) * e->w + x;
             if (d >= 1.f || w < tl->z[at])
-                continue;""", """            int at = (y - tl->y0) * W + x;
+                continue;""", """            int at = (y - tl->y0) * e->w + x;
             if (w < tl->z[at]) continue;
             float d = sqrtf(ddx * ddx + ddy * ddy) / R;
             if (d >= 1.f) continue;""")
