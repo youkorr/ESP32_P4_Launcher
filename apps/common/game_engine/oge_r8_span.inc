@@ -91,7 +91,7 @@ static bool r8_span_check(void)
     int32_t ref[32];
     uint16_t c[32], expected[32];
     for(int t=0;t<256;++t){
-        int32_t w=20000+t*91, dw=(t%17-8)*31;
+        int32_t w=(t&2)?-20000-t*91:20000+t*91, dw=(t%17-8)*31;
         int32_t r=(t&1)?16000000:2000, dr=(t&1)?-220000:220000;
         int32_t g=5000000, dg=(t%9-4)*10000;
         int32_t b=10000000, db=(t%7-3)*10000;
