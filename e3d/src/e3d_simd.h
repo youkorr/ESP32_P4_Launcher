@@ -19,6 +19,7 @@
 #include <stdint.h>
 
 #include "e3d_port.h"
+#include "e3d_depth8.h"
 
 typedef struct {
     const char *name;
@@ -27,6 +28,7 @@ typedef struct {
     /* dst (and src) 16-byte aligned, n a multiple of 64 */
     void (*fill64)(void *dst, uint32_t v, size_t n);
     void (*copy64)(void *dst, const void *src, size_t n);
+    p4g_depth8_fn depth8;
 } e3d_simd_t;
 
 extern const e3d_simd_t *const e3d_simd_pie;    /* chip v1.x; NULL when not built for it */

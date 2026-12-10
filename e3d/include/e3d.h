@@ -157,6 +157,7 @@ typedef struct {
     bool  fog_keep_bg;            /* true: pixels nothing was drawn on (a painted sky) keep their
                                      colours; false (default): they get all fog */
     bool dither;                  /* ordered RGB565, opt-in */
+    bool simd_raster;             /* opt-in exact 32-bit depth batches */
     uint8_t aa;                   /* 0 off, 1 frame AA, 2 tiled AA (fallback to 1) */
 } e3d_params;
 
@@ -188,6 +189,7 @@ unsigned e3d_tile_sram_mask(const e3d_t *e);
 int e3d_active_threads(const e3d_t *e);
 int e3d_tile_height(void);
 const char *e3d_simd_name(void);
+const char *e3d_raster_kernel(const e3d_t *e);
 int e3d_aa_mode(const e3d_t *e); /* actual last frame mode */
 size_t e3d_aa_seam_bytes(const e3d_t *e);
 
@@ -216,6 +218,7 @@ typedef struct {
     int t_geom_us, t_raster_us;
     int t_aa_us;                  /* included in raster; mode 2: max worker local time + seam wall time */
     int t_aa_seam_us;             /* tiled seam pass wall time */
+    uint32_t simd_pixels;         /* candidate pixels processed in SIMD blocks */
 } e3d_stats;
 const e3d_stats *e3d_get_stats(e3d_t *e);
 

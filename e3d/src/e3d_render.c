@@ -94,6 +94,7 @@ typedef struct {
     int32_t *z;                    /* 1/x in 2.30, 0 = nothing */
     uint8_t *s;                    /* stencil: 1 floor, 2 shadowed floor */
     int y0, y1;
+    uint32_t simd_pixels;
 } tile_t;
 
 typedef struct {
@@ -196,6 +197,7 @@ static bool light_batch_check(void (*light_batch)(const int16_t *, int16_t *, in
  * choice per run, made by the first e3d_create */
 static const e3d_simd_t *s_simd;
 static bool s_simd_picked;
+static p4g_depth8_fn s_depth8;
 
 #if E3D_PORT_THREADS
 static int worker_main(void *arg)
@@ -279,6 +281,11 @@ e3d_t *e3d_create(int width, int height, int threads)
         s_simd_picked = true;
         const e3d_simd_t *simd = e3d_simd_pick();
         s_simd = simd && light_batch_check(simd->light) ? simd : NULL;
+        s_depth8 = s_simd && p4g_depth8_check(s_simd->depth8) ? s_simd->depth8 : NULL;
+#if defined(E3D_HOST) && defined(P4G_TEST_DEPTH8)
+        s_depth8=p4g_depth8_c;
+#endif
+        E3D_LOG("Raster depth8: %s",s_depth8?"validated":"scalar fallback");
         E3D_LOG("SIMD: %s", s_simd ? s_simd->name : "none, plain C");
     }
 #if E3D_PORT_THREADS
@@ -313,6 +320,10 @@ unsigned e3d_tile_sram_mask(const e3d_t *e)
 int e3d_active_threads(const e3d_t *e){return e?e->threads:0;}
 int e3d_tile_height(void){return TILE_H;}
 const char *e3d_simd_name(void){return s_simd?s_simd->name:"scalar";}
+const char *e3d_raster_kernel(const e3d_t *e)
+{
+    return e&&e->par.simd_raster&&s_depth8?"simd-depth8":"scalar";
+}
 int e3d_aa_mode(const e3d_t *e){return !e||!e->par.aa?0:e->aa_tiled?2:1;}
 size_t e3d_aa_seam_bytes(const e3d_t *e)
 {
@@ -1716,6 +1727,59 @@ static const uint8_t r13_metal[4096]={
 55,111,239,184,196,189,182,194,187,199,192,185,197,190,183,195,188,200,193,186,198,191,184,196,189,182,194,187,199,192,185,197,
 55,111,239,188,200,193,186,198,191,184,196,189,182,194,187,199,192,185,197,190,183,195,188,200,193,186,198,191,184,196,189,182
 };
+/* Aligned vector Z batches; RGB565 interpolation and Bayer quantisation
+ * deliberately use the existing exact scalar math. No depth quantisation.
+ * Short spans, unaligned prefixes and tails remain scalar. */
+E3D_FAST static void depth_flat_span(tile_t *tl,uint16_t *fb,int32_t *zb,int n,int32_t w,int32_t dw,uint16_t color)
+{
+    int i=0;
+    for(;i<n && ((uintptr_t)(zb+i)&15);i++,w+=dw)
+        if(w>zb[i]){zb[i]=w;fb[i]=color;}
+    int32_t candidate[8] __attribute__((aligned(16)));
+    uint32_t mask[8] __attribute__((aligned(16)));
+    for(;i+8<=n;i+=8){
+        for(int j=0;j<8;j++,w+=dw)candidate[j]=w;
+        s_depth8(zb+i,candidate,mask,0);
+        tl->simd_pixels+=8;
+        for(int j=0;j<8;j++)if(mask[j])fb[i+j]=color;
+    }
+    for(;i<n;i++,w+=dw)if(w>zb[i]){zb[i]=w;fb[i]=color;}
+}
+
+E3D_FAST static void depth_gouraud_span(tile_t *tl,uint16_t *fb,int32_t *zb,uint8_t *st,int n,
+    int32_t w,int32_t dw,int32_t r,int32_t g,int32_t b,int32_t dr,int32_t dg,int32_t db,
+    const uint8_t *bt,int xs)
+{
+    int i=0;
+    int floor=st!=NULL;
+#define P4G_SHADE(j) (bt?pack565_d(r,g,b,bt[(xs+(j))&3]):pack565(r,g,b))
+#define P4G_ADVANCE() do{w+=dw;r+=dr;g+=dg;b+=db;}while(0)
+    for(;i<n&&((uintptr_t)(zb+i)&15);i++,P4G_ADVANCE()){
+        if(floor||w>zb[i]){zb[i]=w;if(floor)st[i]=1;fb[i]=P4G_SHADE(i);}
+    }
+    int32_t candidate[8] __attribute__((aligned(16)));
+    uint32_t mask[8] __attribute__((aligned(16)));
+    for(;i+8<=n;i+=8){
+        for(int j=0;j<8;j++,w+=dw)candidate[j]=w;
+        s_depth8(zb+i,candidate,mask,floor);
+        tl->simd_pixels+=8;
+        if(floor)for(int j=0;j<8;j++)st[i+j]=1;
+        if(!(mask[0]|mask[1]|mask[2]|mask[3]|mask[4]|mask[5]|mask[6]|mask[7])){
+            r=(int32_t)((uint32_t)r+8u*(uint32_t)dr);
+            g=(int32_t)((uint32_t)g+8u*(uint32_t)dg);
+            b=(int32_t)((uint32_t)b+8u*(uint32_t)db);
+            continue;
+        }
+        for(int j=0;j<8;j++,r+=dr,g+=dg,b+=db)
+            if(mask[j])fb[i+j]=P4G_SHADE(i+j);
+    }
+    for(;i<n;i++,P4G_ADVANCE()){
+        if(floor||w>zb[i]){zb[i]=w;if(floor)st[i]=1;fb[i]=P4G_SHADE(i);}
+    }
+#undef P4G_SHADE
+#undef P4G_ADVANCE
+}
+
 E3D_FAST static void raster_tri(const e3d_t *e, const prim_t *p, tile_t *tl)
 {
     int i0 = 0, i1 = 1, i2 = 2, t;
@@ -1787,6 +1851,10 @@ E3D_FAST static void raster_tri(const e3d_t *e, const prim_t *p, tile_t *tl)
             uint16_t *fb = tl->c + row0;
             int32_t *zb = tl->z + row0;
             int32_t w = (int32_t)(wr + dwdx * ((float)xs + 0.5f - x0));
+            if(e->par.simd_raster && s_depth8 && xe-xs>=16){
+                depth_flat_span(tl,fb+xs,zb+xs,xe-xs,w,dw,flat);
+                continue;
+            }
             for (int i = xs; i < xe; i++, w += dw)
                 if (w > zb[i]) {
                     zb[i] = w;
@@ -1874,6 +1942,11 @@ E3D_FAST static void raster_tri(const e3d_t *e, const prim_t *p, tile_t *tl)
         span_c(rr + drdx * dx, dr, n, &cr, &sr);
         span_c(gr + dgdx * dx, dg, n, &cg, &sg);
         span_c(br + dbdx * dx, db, n, &cb, &sb2);
+        if(e->par.simd_raster&&s_depth8&&n>=16){
+            depth_gouraud_span(tl,fb,zb,mode==M_FLOOR?tl->s+row0+xs:NULL,n,w,dw,cr,cg,cb,sr,sg,sb2,
+                               e->par.dither?k_bayer4[y&3]:NULL,xs);
+            continue;
+        }
         if (e->par.dither) {
             const uint8_t *bt = k_bayer4[y & 3];
             if (mode == M_FLOOR) {
@@ -2381,6 +2454,7 @@ void e3d_end(e3d_t *e)
     e->aa_tiled=aa_prepare_tiles(e);
     e->aa_local_us[0]=e->aa_local_us[1]=0;
     e->next_seam=0;
+    e->tile[0].simd_pixels=e->tile[1].simd_pixels=0;
     run(e, 1);
     int64_t ta = now_us();
     if (e->aa_tiled) {
@@ -2390,6 +2464,7 @@ void e3d_end(e3d_t *e)
     int64_t local=e->aa_local_us[0]>e->aa_local_us[1]?e->aa_local_us[0]:e->aa_local_us[1];
     e->st_frame.t_aa_us = e->aa_tiled ? (int)(local+t2-ta) : e->par.aa ? (int)(t2-ta) : 0;
     e->st_frame.t_aa_seam_us=e->aa_tiled?(int)(t2-ta):0;
+    e->st_frame.simd_pixels=e->tile[0].simd_pixels+e->tile[1].simd_pixels;
     for (int k = 0; k < 2; k++) {
         e->st_frame.tris_drawn += e->geo[k].tris_drawn;
         e->st_frame.shadow_tris += e->geo[k].shadow_tris;
