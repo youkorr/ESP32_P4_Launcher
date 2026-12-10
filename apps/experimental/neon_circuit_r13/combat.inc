@@ -139,6 +139,7 @@ static void laser(e3d_t *e,const e3d_mesh *m,const float a[3],const float b[3]){
     for(int j=0;j<3;++j)o.m.m[j][3]=a[j];
     o.flags=E3D_NO_SHADOW|E3D_UNLIT|E3D_DOUBLE_SIDED;e3d_draw(e,&o);
 }
+static bool uv_enabled=true;
 static void combat(e3d_t *e,const r13_assets *a,int frame,float camera_z){
     int phase=frame%100,cycle=frame/100;
     float tx=24.f-phase*.095f,ty=.12f,tz=1.6f*sinf(cycle*1.73f+.5f);
@@ -146,10 +147,10 @@ static void combat(e3d_t *e,const r13_assets *a,int frame,float camera_z){
     const float ship_x=8.2f;
     /* Camera is behind and above the ship, exposing its canopy and twin engines. */
     float roll=17.f*sinf(frame*.026f);
-    object(e,a->ship,ship_x,sy,sz,1,1,1,roll,E3D_TEXTURED,-1);
+    object(e,a->ship,ship_x,sy,sz,1,1,1,roll,uv_enabled?E3D_TEXTURED:0,-1);
     e3d_mat ship_model;model(&ship_model,ship_x,sy,sz,1,1,1,roll);
     /* One smaller escort to avoid occluding the target. */
-    object(e,a->ship,17.f,-1.0f,-2.5f+.35f*sinf(frame*.03f),.65f,.65f,.65f,-7,E3D_TEXTURED,-1);
+    object(e,a->ship,17.f,-1.0f,-2.5f+.35f*sinf(frame*.03f),.65f,.65f,.65f,-7,uv_enabled?E3D_TEXTURED:0,-1);
     /* Unlit cyan engine cores, small and depth-tested. Rotate their offsets
      * with the same roll as the hull. */
     for(int j=-1;j<=1;j+=2){
