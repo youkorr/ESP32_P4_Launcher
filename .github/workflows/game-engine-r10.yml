@@ -1,0 +1,54 @@
+name: Game60 R10 - Final quality comparison
+on:
+  push:
+    branches: [experimental/game60-r10-final]
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    container:
+      image: espressif/idf:v5.5.6
+    steps:
+      - uses: actions/checkout@v4
+      - name: Test render target
+        shell: bash
+        run: |
+          gcc -std=c11 -O2 -Wall -Wextra -Werror tools/oge_target_test.c -o /tmp/oge-target-test
+          /tmp/oge-target-test
+      - name: Fetch pinned e3d
+        shell: bash
+        run: |
+          git init /tmp/e3d
+          git -C /tmp/e3d fetch --depth=1 https://github.com/giltal/ESP32_P4_3D_Engine.git 208b41b2b46eb959c2e98f264c6b53ae3e537464
+          git -C /tmp/e3d checkout --detach FETCH_HEAD
+          git -C /tmp/e3d submodule update --init --recursive
+      - name: Host scene validation and build three PAPPs
+        shell: bash
+        run: |
+          . /opt/esp/idf/export.sh
+          git config --global --add safe.directory "$GITHUB_WORKSPACE"
+          python tools/prepare_neon_circuit_r10.py /tmp/e3d
+      - name: Package
+        shell: bash
+        run: |
+          mkdir -p dist/SDcard/apps
+          for variant in classic texture 480; do
+            name="neon_r10_${variant}"
+            mkdir -p "dist/SDcard/apps/$name"
+            cp "/tmp/e3d/build/$name/$name.papp" "dist/SDcard/apps/$name/"
+            cp "/tmp/e3d/build/$name/icon.png" "dist/SDcard/apps/$name/"
+            cp "/tmp/e3d/build/$name/$name.map" dist/
+          done
+          cp docs/GAME_ENGINE_HANDOFF_GIL.md tools/prepare_neon_circuit_r10.py tools/prepare_spacekarting_r5.py dist/
+          cp apps/experimental/neon_circuit_r10/main.c dist/
+          cp -r apps/common/game_engine dist/
+          cp apps/common/v1compat/ortho_fps_hud.h dist/
+          cp /tmp/e3d/LICENSE dist/E3D-LICENSE
+          git -C /tmp/e3d rev-parse HEAD > dist/E3D-REVISION
+      - uses: actions/upload-artifact@v4
+        with:
+          name: game-engine-r10-final
+          path: dist/
+          if-no-files-found: error
