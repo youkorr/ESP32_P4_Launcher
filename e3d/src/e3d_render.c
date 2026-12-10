@@ -40,7 +40,12 @@
 #define SRAM_RESERVE (40 * 1024)
 #define DMA_RESERVE  (48 * 1024)   /* of that, DMA-capable: SD card transfers and Wi-Fi buffers */
 #define NEAR    2.0f               /* view-space x of the near plane */
+#ifndef TILE_H
 #define TILE_H  16
+#endif
+#if TILE_H != 4 && TILE_H != 8 && TILE_H != 16
+#error Unsupported tile height
+#endif
 #define FOG_ZN  2048               /* fog factors by 1/x: 6 mantissa bits of each power of two */
 
 enum { M_FLAT, M_GOURAUD, M_FLOOR, M_SHADOW, M_LINE, M_GLOW, M_TEXTURE, M_SDK_TEXTURE0=16 };
@@ -274,6 +279,23 @@ e3d_t *e3d_create(int width, int height, int threads)
 #endif
     return e;
 }
+
+/* Query actual placement, not the requested allocator flags. */
+unsigned e3d_tile_sram_mask(const e3d_t *e)
+{
+    if(!e)return 0;
+    unsigned mask=0;
+    size_t n=(size_t)e->w*TILE_H;
+    for(int k=0;k<e->threads;++k){
+        const tile_t *t=&e->tile[k];
+        if(e3d_port_is_hp_sram(t->c,n*2))mask|=1u<<(3*k);
+        if(e3d_port_is_hp_sram(t->z,n*4))mask|=2u<<(3*k);
+        if(e3d_port_is_hp_sram(t->s,n))mask|=4u<<(3*k);
+    }
+    return mask;
+}
+int e3d_active_threads(const e3d_t *e){return e?e->threads:0;}
+int e3d_tile_height(void){return TILE_H;}
 
 void e3d_destroy(e3d_t *e)
 {

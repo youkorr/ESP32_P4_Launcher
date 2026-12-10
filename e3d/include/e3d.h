@@ -180,6 +180,10 @@ bool e3d_object_set_material(e3d_object *o,unsigned slot,const uint8_t (*uv)[2],
 /* width x height target. threads: 1, or 2 to rasterise half the rows on core 1. */
 e3d_t *e3d_create(int width, int height, int threads);
 void   e3d_destroy(e3d_t *e);
+/* Diagnostic mask: colour/depth/stencil bits 0/1/2 for core 0, 3/4/5 for core 1. */
+unsigned e3d_tile_sram_mask(const e3d_t *e);
+int e3d_active_threads(const e3d_t *e);
+int e3d_tile_height(void);
 
 e3d_camera *e3d_cam(e3d_t *e);
 e3d_light  *e3d_light_get(e3d_t *e);
