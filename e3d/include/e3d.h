@@ -161,6 +161,8 @@ typedef struct {
     bool fast_dither;             /* opt-in exact safe-span unrolled scalar dither */
     bool cache_setup;             /* opt-in per-worker multiband triangle setup cache */
     bool fast_fog;                /* skip exactly transparent/opaque fog blends */
+    bool precompute_setup;        /* bounded per-geometry-worker triangle setup arena */
+    bool constant_spans;          /* exact constant RGB span path */
     uint8_t aa;                   /* 0 off, 1 frame AA, 2 tiled AA (fallback to 1) */
 } e3d_params;
 
@@ -224,6 +226,7 @@ typedef struct {
     uint32_t simd_pixels;         /* candidate pixels processed in SIMD blocks */
     uint32_t prim_chunks, prim_chunks_sram; /* used blocks in last frame */
     uint32_t setup_hits, setup_misses, setup_workers; /* cache diagnostics */
+    uint32_t prepared_tris, prepared_uses, constant_pixels;
 } e3d_stats;
 const e3d_stats *e3d_get_stats(e3d_t *e);
 
@@ -231,9 +234,9 @@ const e3d_stats *e3d_get_stats(e3d_t *e);
 void e3d_text(uint16_t *pixels, int stride, int w, int h, int x, int y, const char *s,
               uint16_t color, int scale);
 
+/* Pixel-exact alternative to e3d_text: clipped horizontal glyph runs. */
+void e3d_text_fast(uint16_t *pixels,int stride,int w,int h,int x,int y,const char *s,uint16_t color,int scale);
+
 #ifdef __cplusplus
 }
 #endif
-
-/* Pixel-exact alternative to e3d_text: clipped horizontal glyph runs. */
-void e3d_text_fast(uint16_t *pixels,int stride,int w,int h,int x,int y,const char *s,uint16_t color,int scale);

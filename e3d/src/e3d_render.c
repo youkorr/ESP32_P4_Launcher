@@ -77,6 +77,7 @@ _Static_assert(sizeof(prim_t) == 36, "prim_t size");
 /* The primitive stays 36 bytes. Only repeated band setup is cached, on the
  * worker that consumes it. Entries are invalidated at every new frame. */
 #define SETUP_N 32
+#define PREP_N 1024 /* per geometry worker; bounded PSRAM arena */
 typedef struct {
     const prim_t *key;
     float sl,s01,s12,ex1,ex2,ey1,ey2;
@@ -109,6 +110,7 @@ typedef struct {
     uint32_t simd_pixels;
     setup_t *setup;
     uint32_t setup_hits, setup_misses;
+    uint32_t prepared_uses, constant_pixels;
 } tile_t;
 
 typedef struct {
@@ -132,6 +134,8 @@ typedef struct {
     plist_t list[NLAYERS];
     prim_t **pool;                 /* chunks: npool_sram in SRAM, then PSRAM ones */
     int npool, npool_sram, pool_cap, pool_used;
+    setup_t *prepared;
+    unsigned nprepared;
     bin_t *bins;
     void *scratch;                 /* holds the arrays below */
     void *lscratch;                /* holds nl */
@@ -367,6 +371,7 @@ void e3d_destroy(e3d_t *e)
                 free(g->pool[i]);
         }
         free(g->pool);
+        if(g->prepared)e3d_port_ext_free(g->prepared);
         if (g->bins)
             for (int i = 0; i < e->nbands * NLAYERS; i++)
                 if (g->bins[i].i)
@@ -482,7 +487,43 @@ static bool bin_grow(bin_t *bin)
 
 /* p (the last one pushed to the layer) into the bins of the bands that rows
  * [y0, y1) touch (0 <= y0, y1 <= h) */
-static inline void bin_prim(const e3d_t *e, geo_t *g, int layer, const prim_t *p, int y0, int y1)
+/* Same floating point expressions as raster_tri; row origin remains
+ * band-local, preserving edge/depth/color rounding. Upper 16 bits of
+ * prim_write's final word are unused, so the primitive remains 36 bytes.
+ * Only triangles spanning >=3 bands amortize the extra PSRAM record. */
+E3D_FAST static void prepare_prim(geo_t *g,prim_t *p)
+{
+    if(!g->prepared||g->nprepared>=PREP_N)return;
+    if(p->mode!=M_FLAT&&p->mode!=M_GOURAUD&&p->mode!=M_FLOOR)return;
+    int i0=0,i1=1,i2=2,t;
+    if(p->y[i1]<p->y[i0]){t=i0;i0=i1;i1=t;}
+    if(p->y[i2]<p->y[i0]){t=i0;i0=i2;i2=t;}
+    if(p->y[i2]<p->y[i1]){t=i1;i1=i2;i2=t;}
+    const float k4=1.f/SUB;
+    float x0=p->x[i0]*k4,x1=p->x[i1]*k4,x2=p->x[i2]*k4;
+    float y0=p->y[i0]*k4,y1=p->y[i1]*k4,y2=p->y[i2]*k4;
+    float area=(x1-x0)*(y2-y0)-(x2-x0)*(y1-y0);
+    if(!(fabsf(area)>1e-3f))return;
+    setup_t *sc=&g->prepared[g->nprepared++];
+    sc->sl=(x2-x0)/(y2-y0);
+    sc->s01=y1>y0?(x1-x0)/(y1-y0):0.f;
+    sc->s12=y2>y1?(x2-x1)/(y2-y1):0.f;
+    float ia=1.f/area;
+    float ex1=(y2-y0)*ia,ex2=(y1-y0)*ia,ey1=(x2-x0)*ia,ey2=(x1-x0)*ia;
+    sc->ex1=ex1;sc->ex2=ex2;sc->ey1=ey1;sc->ey2=ey2;
+    sc->dwdx=(float)(p->w[i1]-p->w[i0])*ex1-(float)(p->w[i2]-p->w[i0])*ex2;
+    sc->dwdy=(float)(p->w[i2]-p->w[i0])*ey2-(float)(p->w[i1]-p->w[i0])*ey1;
+    if(p->mode!=M_FLAT){
+#define PREP_GRAD(A,dx,dy) do{ \
+        sc->dx=(float)(A[i1]-A[i0])*65536.f*ex1-(float)(A[i2]-A[i0])*65536.f*ex2; \
+        sc->dy=(float)(A[i2]-A[i0])*65536.f*ey2-(float)(A[i1]-A[i0])*65536.f*ey1; \
+    }while(0)
+        PREP_GRAD(p->r,drdx,drdy);PREP_GRAD(p->g,dgdx,dgdy);PREP_GRAD(p->b,dbdx,dbdy);
+#undef PREP_GRAD
+    }
+    p->u[8]=(p->u[8]&0xffffu)|((uint32_t)g->nprepared<<16);
+}
+static inline void bin_prim(const e3d_t *e, geo_t *g, int layer, prim_t *p, int y0, int y1)
 {
     (void)p;
     if (y1 <= y0)
@@ -491,6 +532,7 @@ static inline void bin_prim(const e3d_t *e, geo_t *g, int layer, const prim_t *p
     unsigned b = (unsigned)y0 / TILE_H, b1 = (unsigned)(y1 - 1) / TILE_H;
     if (b1 >= (unsigned)e->nbands)
         b1 = (unsigned)e->nbands - 1;
+    if(e->par.precompute_setup&&b1>=b+2)prepare_prim(g,p);
     bin_t *bin = &g->bins[b * NLAYERS + layer];
     for (; b <= b1; b++, bin += NLAYERS) {
         if (__builtin_expect(bin->n == bin->cap, 0) && !bin_grow(bin))
@@ -519,6 +561,7 @@ void e3d_begin(e3d_t *e, uint16_t *pixels, int stride)
 #endif
     for (int k = 0; k < 2; k++) {
         e->geo[k].pool_used = 0;
+        e->geo[k].nprepared=0;
         for (int i = 0; i < NLAYERS; i++)
             e->geo[k].list[i].n = 0;
         e->geo[k].tris_drawn = e->geo[k].shadow_tris = 0;
@@ -1815,7 +1858,7 @@ static void setup_prepare(e3d_t *e)
         if(t->setup)memset(t->setup,0,n);
     }
 }
-E3D_FAST static void raster_tri(const e3d_t *e, const prim_t *p, tile_t *tl)
+E3D_FAST static void raster_tri(const e3d_t *e, const prim_t *p, tile_t *tl, setup_t *prepared)
 {
     int i0 = 0, i1 = 1, i2 = 2, t;
     if (p->y[i1] < p->y[i0]) { t = i0; i0 = i1; i1 = t; }
@@ -1837,11 +1880,12 @@ E3D_FAST static void raster_tri(const e3d_t *e, const prim_t *p, tile_t *tl)
     /* edges in 16.16 at the first row's pixel centre, stepped per row */
     float py = (float)ys + 0.5f;
     int mode=p->mode;
-    setup_t *sc=NULL;
-    bool hit=false;
+    setup_t *sc=prepared;
+    bool hit=prepared!=NULL;
+    if(hit)tl->prepared_uses++;
     /* Single-band triangles never pay the cache store cost. Texture and
      * shadow paths retain their original setup. */
-    if(e->par.cache_setup && tl->setup &&
+    if(!hit && e->par.cache_setup && tl->setup &&
        (mode==M_GOURAUD||mode==M_FLOOR||mode==M_FLAT) &&
        (((Y0+7)>>4)<tl->y0 || ((Y2+7)>>4)>tl->y1)){
         unsigned slot=((uintptr_t)p>>2)&(SETUP_N-1);
@@ -2020,6 +2064,21 @@ E3D_FAST static void raster_tri(const e3d_t *e, const prim_t *p, tile_t *tl)
         span_c(rr + drdx * dx, dr, n, &cr, &sr);
         span_c(gr + dgdx * dx, dg, n, &cg, &sg);
         span_c(br + dbdx * dx, db, n, &cb, &sb2);
+        /* Exactly constant color after the original span clamp: only
+         * depth changes. Prepack the four Bayer phases once per span. */
+        if(e->par.constant_spans&&n>=8&&sr==0&&sg==0&&sb2==0){
+            uint16_t c[4];
+            for(int j=0;j<4;j++)c[j]=e->par.dither?
+                pack565_d(cr,cg,cb,k_bayer4[y&3][(xs+j)&3]):pack565(cr,cg,cb);
+            tl->constant_pixels+=(uint32_t)n;
+            if(mode==M_FLOOR){
+                uint8_t *sb=tl->s+row0+xs;
+                for(int i=0;i<n;i++,w+=dw){zb[i]=w;sb[i]=1;fb[i]=c[i&3];}
+            }else{
+                for(int i=0;i<n;i++,w+=dw)if(w>zb[i]){zb[i]=w;fb[i]=c[i&3];}
+            }
+            continue;
+        }
         if(e->par.simd_raster&&s_depth8&&n>=16){
             depth_gouraud_span(tl,fb,zb,mode==M_FLOOR?tl->s+row0+xs:NULL,n,w,dw,cr,cg,cb,sr,sg,sb2,
                                e->par.dither?k_bayer4[y&3]:NULL,xs);
@@ -2237,7 +2296,13 @@ E3D_FAST static void raster_band(e3d_t *e, tile_t *tl, int band)
                 else if (p->mode == M_GLOW)
                     raster_glow(e, p, tl);
                 else
-                    raster_tri(e, p, tl);
+                {
+                    geo_t *g=&e->geo[k];
+                    unsigned id=p->u[8]>>16;
+                    setup_t *sc=e->par.precompute_setup&&id&&id<=g->nprepared?
+                        &g->prepared[id-1]:NULL;
+                    raster_tri(e,p,tl,sc);
+                }
             }
         }
     if (e->par.fog_density > 0.f)
@@ -2530,6 +2595,12 @@ void e3d_end(e3d_t *e)
     if (!e->fb)
         return;
     e->next_job = 0;
+    /* Allocate outside parallel geometry. PSRAM, not scarce HP SRAM.
+     * Failure is harmless: prim_write clears the setup index. */
+    if(e->par.precompute_setup)
+        for(int k=0;k<e->threads;k++)
+            if(!e->geo[k].prepared)
+                e->geo[k].prepared=e3d_port_ext_alloc(PREP_N*sizeof(setup_t));
     xform(&e->view, e->light.pos, e->vlight);
     run(e, 0);
     int64_t t1 = now_us();
@@ -2540,7 +2611,10 @@ void e3d_end(e3d_t *e)
     e->aa_local_us[0]=e->aa_local_us[1]=0;
     e->next_seam=0;
     e->tile[0].simd_pixels=e->tile[1].simd_pixels=0;
-    for(int k=0;k<e->threads;k++)e->tile[k].setup_hits=e->tile[k].setup_misses=0;
+    for(int k=0;k<e->threads;k++){
+        e->tile[k].setup_hits=e->tile[k].setup_misses=0;
+        e->tile[k].prepared_uses=e->tile[k].constant_pixels=0;
+    }
     setup_prepare(e);
     run(e, 1);
     int64_t ta = now_us();
@@ -2554,6 +2628,9 @@ void e3d_end(e3d_t *e)
     e->st_frame.simd_pixels=e->tile[0].simd_pixels+e->tile[1].simd_pixels;
     for(int k=0;k<e->threads;k++){
         const geo_t *g=&e->geo[k];
+        e->st_frame.prepared_tris+=g->nprepared;
+        e->st_frame.prepared_uses+=e->tile[k].prepared_uses;
+        e->st_frame.constant_pixels+=e->tile[k].constant_pixels;
         e->st_frame.setup_hits+=e->tile[k].setup_hits;
         e->st_frame.setup_misses+=e->tile[k].setup_misses;
         e->st_frame.setup_workers+=e->par.cache_setup&&e->tile[k].setup!=NULL;
