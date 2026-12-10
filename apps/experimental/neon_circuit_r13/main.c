@@ -259,6 +259,16 @@ int main(int argc,char **argv){
     if(assets.ship->ntris!=488||!model_test())return 3;
     init_atlas(t.atlas);if(!verify_map(&t))return 7;
     if(R13_FAST_MAP)pack_rays(t.rays);configure(e,&t);
+    uint16_t *untextured=malloc(W*H*2);
+    if(!untextured)return 8;
+    uv_enabled=false;scene(e,&assets,&t,p,W+8,44);
+    for(int y=0;y<H;++y)memcpy(untextured+y*W,p+y*(W+8),W*2);
+    uv_enabled=true;scene(e,&assets,&t,p,W+8,44);
+    unsigned changed=0;
+    for(int y=0;y<H;++y)for(int x=0;x<W;++x)changed+=p[y*(W+8)+x]!=untextured[y*W+x];
+    free(untextured);
+    printf("R13: UV changed %u pixels on identical frame\n",changed);
+    if(changed<100)return 9;
     const int frames[]={0,38,44,49,50,56,66,76,99,144,156,299};
     for(unsigned i=0;i<sizeof(frames)/sizeof(frames[0]);++i){
         for(int j=0;j<(W+8)*H;++j)p[j]=0x1234;
