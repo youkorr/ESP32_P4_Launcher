@@ -15,18 +15,26 @@ def run(*a, **kw):
 # Dispatch only long Gouraud spans, preserving scalar prefix/tail and
 # original floor, shadow, line and flat paths. No extra per-frame buffers.
 SPAN = r"""
-static inline bool r8_gouraud(int32_t *z, uint16_t *c, int n,
+static inline bool r8_gouraud(tile_t *tl,int32_t *z, uint16_t *c, int n,
     int32_t w,int32_t dw,int32_t r,int32_t g,int32_t b,int32_t dr,int32_t dg,int32_t db)
 {
     if(n < 16 || !s_simd || !s_simd->span || !s_r8_ok) return false;
     int64_t end=(int64_t)w+(int64_t)dw*(n-1);
     if(end<INT32_MIN || end>INT32_MAX)return false;
+    /* R8 logical RGB shifts require nonnegative 16.16 channels. */
+    int64_t er=(int64_t)r+(int64_t)dr*(n-1);
+    int64_t eg=(int64_t)g+(int64_t)dg*(n-1);
+    int64_t eb=(int64_t)b+(int64_t)db*(n-1);
+    if((uint32_t)r>C_MAX || (uint32_t)g>C_MAX || (uint32_t)b>C_MAX ||
+       er<0 || er>C_MAX || eg<0 || eg>C_MAX || eb<0 || eb>C_MAX)return false;
     int i=0;
     for(;i<n && ((uintptr_t)(z+i)&15);++i,w+=dw,r+=dr,g+=dg,b+=db)
         if(w>z[i]){z[i]=w;c[i]=pack565(r,g,b);}
     int count=(n-i)&~3;
     if(count){
         s_simd->span(z+i,c+i,count,w,dw,r,g,b,dr,dg,db);
+        ++tl->r8_spans;
+        tl->r8_pixels += (uint32_t)count;
         i+=count;
         if(i==n)return true;
         w=(int32_t)((int64_t)w+(int64_t)count*dw);
@@ -58,9 +66,14 @@ def install(e, original, rgb):
     shutil.copyfile(ROOT/"apps/common/game_engine/oge_r8_span.inc",src/"oge_r8_span.inc")
 
 def renderer(s):
+    s=replace(s,"    int y0, y1;\n} tile_t;","    int y0, y1;\n    uint32_t r8_spans, r8_pixels;\n} tile_t;")
     s=replace(s,"static bool s_simd_picked;","""static bool s_simd_picked;
 static bool s_r8_ok;
-int e3d_r8_status(void) { return s_r8_ok ? 1 : (s_simd ? -1 : 0); }""")
+int e3d_r8_status(void) { return s_r8_ok ? 1 : (s_simd ? -1 : 0); }
+void e3d_r8_counts(const e3d_t *e,uint32_t *spans,uint32_t *pixels) {
+    *spans=e->tile[0].r8_spans+e->tile[1].r8_spans;
+    *pixels=e->tile[0].r8_pixels+e->tile[1].r8_pixels;
+}""")
     s=replace(s,'        E3D_LOG("SIMD: %s", s_simd ? s_simd->name : "none, plain C");',
         '''        E3D_LOG("SIMD: %s", s_simd ? s_simd->name : "none, plain C");
         s_r8_ok = s_simd && s_simd->span_check && s_simd->span_check();
@@ -69,7 +82,7 @@ int e3d_r8_status(void) { return s_r8_ok ? 1 : (s_simd ? -1 : 0); }""")
     s=replace(s,"""        } else {
             for (int i = 0; i < n; i++, w += dw, cr += sr, cg += sg, cb += sb2)
                 if (w > zb[i]) {""","""        } else {
-            if (r8_gouraud(zb,fb,n,w,dw,cr,cg,cb,sr,sg,sb2)) continue;
+            if (r8_gouraud(tl,zb,fb,n,w,dw,cr,cg,cb,sr,sg,sb2)) continue;
             for (int i = 0; i < n; i++, w += dw, cr += sr, cg += sg, cb += sb2)
                 if (w > zb[i]) {""")
     return s
@@ -79,7 +92,7 @@ def report(s,name,variant):
     # rather than silently reporting C as SIMD. No writes in measured loops.
     status = "1" if variant=="base" else "e3d_r8_status()"
     if variant!="base":
-        s=replace(s,'#include "e3d.h"','#include "e3d.h"\nextern int e3d_r8_status(void);')
+        s=replace(s,'#include "e3d.h"','#include "e3d.h"\nextern int e3d_r8_status(void);\nextern void e3d_r8_counts(const e3d_t *,uint32_t *,uint32_t *);')
     s=replace(s,"    if (!nosound)\n        audio_start();",
         """    int r8_status = """+status+""";
     FILE *status_file = fopen("/sd/"""+name+"""_status.txt","w");
@@ -98,6 +111,16 @@ def report(s,name,variant):
     }
     if (!nosound)
         audio_start();""")
+    if variant!="base":
+        s=replace(s,"    audio_stop();\n    if (profile)", """    audio_stop();
+    uint32_t vector_spans=0,vector_pixels=0;
+    e3d_r8_counts(e,&vector_spans,&vector_pixels);
+    status_file=fopen("/sd/"""+name+"""_status.txt","a");
+    if(status_file) {
+        fprintf(status_file,"vector_spans=%lu\\nvector_pixels=%lu\\n",(unsigned long)vector_spans,(unsigned long)vector_pixels);
+        fclose(status_file);
+    }
+    if (profile)""")
     return s
 
 def main():
