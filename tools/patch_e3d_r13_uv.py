@@ -74,17 +74,18 @@ def patch(root):
         float ur=u0+dudy*(py-y0),vr=v0+dvdy*(py-y0),lr=l0+dldy*(py-y0);
         for(int y=ys;y<ye;y++,xa+=dxa,xb+=dxb,row0+=W,wr+=dwdy,ur+=dudy,vr+=dvdy,lr+=dldy){
             ROW_SPAN();
+            if(xs>=xe)continue;
             uint16_t *fb=tl->c+row0;
             int32_t *zb=tl->z+row0;
             float dx=(float)xs+.5f-x0;
             int32_t w=(int32_t)(wr+dwdx*dx);
-            float u=ur+dudx*dx,v=vr+dvdx*dx,l=lr+dldx*dx;
-            for(int i=xs;i<xe;++i,w+=dw,u+=dudx,v+=dvdx,l+=dldx){
+            float u=ur+dudx*dx,v=vr+dvdx*dx,luma=lr+dldx*dx;
+            for(int i=xs;i<xe;++i,w+=dw,u+=dudx,v+=dvdx,luma+=dldx){
                 if(w<=zb[i]||w<=0)continue;
                 float inv=1.f/(float)w;
                 int tx=(int)fminf(255.f,fmaxf(0.f,u*inv))>>2;
                 int ty=(int)fminf(255.f,fmaxf(0.f,v*inv))>>2;
-                int light=(int)fminf(255.f,fmaxf(0.f,l));
+                int light=(int)fminf(255.f,fmaxf(0.f,luma));
                 int c=light*r13_metal[ty*64+tx]>>8;
                 zb[i]=w;
                 fb[i]=PACK_RGB(c,(c*105/100), (c*113/100));
