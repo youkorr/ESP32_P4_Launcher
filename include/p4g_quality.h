@@ -49,3 +49,29 @@ static inline unsigned p4g_resolution_scale(unsigned current,unsigned frame_us,
         return (uint64_t)frame_us*100u>(uint64_t)budget_us*115u?1:2;
     return free_bytes>=hd_extra_bytes&&(uint64_t)frame_us*100u<(uint64_t)budget_us*45u?2:1;
 }
+
+/* Insert one Catmull-Rom midpoint between each original station.
+ * Preserve original stations, keep X monotonic and radius nonnegative.
+ * Output arrays must not overlap input arrays. */
+static inline bool p4g_smooth_profile(const float *x,const float *r,const float *y,
+    unsigned n,float *ox,float *orr,float *oy,size_t cap)
+{
+    if(!x||!r||!y||!ox||!orr||!oy||n<2||n>64||cap<2u*n-1u)return false;
+    bool inc=x[1]>x[0];
+    for(unsigned i=0;i<n;++i)
+        if(!isfinite(x[i])||!isfinite(r[i])||!isfinite(y[i])||r[i]<0||
+           (i&&(inc?x[i]<=x[i-1]:x[i]>=x[i-1])))return false;
+    const float *in[3]={x,r,y};float *out[3]={ox,orr,oy};
+    for(unsigned c=0;c<3;++c)for(unsigned i=0;i<n;++i){
+        out[c][2*i]=in[c][i];
+        if(i+1<n){
+            float p0=in[c][i?i-1:0],p1=in[c][i],p2=in[c][i+1],p3=in[c][i+2<n?i+2:n-1];
+            float mid=.5625f*(p1+p2)-.0625f*(p0+p3);
+            if(!isfinite(mid))return false;
+            if(c==0&&!(mid>fminf(p1,p2)&&mid<fmaxf(p1,p2)))mid=p1*.5f+p2*.5f;
+            if(c==1&&mid<0.f)mid=0.f;
+            out[c][2*i+1]=mid;
+        }
+    }
+    return true;
+}

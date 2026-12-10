@@ -1,4 +1,4 @@
-# ESP32-P4 3D Graphics SDK — 0.2 experimental preview
+# ESP32-P4 3D Graphics SDK — 0.3 experimental preview
 
 A neutral, source-based collaboration proposal for Gil Tal and Michael Blostien. This is a separate experimental SDK snapshot, not an official release or a replacement for the Launcher. e3d upstream revision: 208b41b2b46eb959c2e98f264c6b53ae3e537464. The engine is vendored with its upstream MIT license and notices intact. See docs/API.md, docs/BENCHMARKS.md, docs/INTEGRATION.md.
 
@@ -39,3 +39,6 @@ R13 reference scene was built and run on the contributor's P4 experimental Launc
 
 ## 0.2 quality experiment
 See [quality API and limitations](docs/SDK02_QUALITY.md). SDK 0.1 remains a separate unchanged branch.
+
+## 0.3 picture quality
+Combined opt-in ordered dithering, dual-core AA and longitudinal profile interpolation with HD SRAM experiments. See [SDK03_QUALITY](docs/SDK03_QUALITY.md).

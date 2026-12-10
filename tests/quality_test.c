@@ -20,6 +20,11 @@ int main(void)
     assert(p4g_round_lod(100,64)==64&&p4g_round_lod(100,48)==48);
     assert(p4g_resolution_scale(1,10000,33333,1000000,500000)==2);
     assert(p4g_resolution_scale(2,45000,33333,1000000,500000)==1);
+    float ox[5],orr[5],oy[5];
+    assert(p4g_smooth_profile(x,r,y,3,ox,orr,oy,5));
+    assert(!p4g_smooth_profile(x,r,y,3,ox,orr,oy,4));
+    for(unsigned i=0;i<3;++i){assert(ox[2*i]==x[i]&&orr[2*i]==r[i]&&oy[2*i]==y[i]);}
+    for(unsigned i=1;i<5;++i)assert(ox[i]<ox[i-1]&&orr[i]>=0);
     uint16_t p[7][9],old[7][9];
     for(int i=0;i<7;++i)for(int j=0;j<9;++j)p[i][j]=j<7?(i+j<6?0xffff:0):0x1234;
     memcpy(old,p,sizeof p);p4g_aa(&p[0][0],7,7,9);

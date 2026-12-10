@@ -177,6 +177,7 @@ struct e3d {
 /* ── Setup ───────────────────────────────────────────────────────────────── */
 
 static void raster(e3d_t *e, int tid);
+static void aa_part(e3d_t *e, int tid);
 static void geo_run(e3d_t *e, int tid);
 static bool light_batch_check(void (*light_batch)(const int16_t *, int16_t *, int, const int16_t *, int));
 
@@ -196,7 +197,9 @@ static int worker_main(void *arg)
             continue;
         if (e->quit)
             break;
-        if (e->task)
+        if (e->task == 2)
+            aa_part(e, 1);
+        else if (e->task)
             raster(e, 1);
         else
             geo_run(e, 1);
@@ -1511,6 +1514,23 @@ static inline uint16_t pack565(int32_t r, int32_t g, int32_t b)
     return (uint16_t)(((r >> 8) & 0xF800) | ((g >> 13) & 0x07E0) | (b >> 19));
 }
 
+/* Ordered dithering: RGB565 drops 3 bits of red and blue and 2 of green, so a
+ * smooth shade falls into steps of 8 and 4. A 4x4 Bayer threshold, added in
+ * 16.16 before the cut, spreads each in-between shade over neighbouring pixels.
+ * Fixed in screen space, so a still picture stays still: it does not shimmer. */
+static const uint8_t k_bayer4[4][4] = { { 0, 8, 2, 10 }, { 12, 4, 14, 6 }, { 3, 11, 1, 9 }, { 15, 7, 13, 5 } };
+
+static inline uint16_t pack565_d(int32_t r, int32_t g, int32_t b, int32_t t)
+{
+    r += t << 15;   /* 0 .. 7.5 of a red or blue step of 8 */
+    g += t << 14;   /* 0 .. 3.75 of a green step of 4 */
+    b += t << 15;
+    r = r > C_MAX ? C_MAX : r;
+    g = g > C_MAX ? C_MAX : g;
+    b = b > C_MAX ? C_MAX : b;
+    return pack565(r, g, b);
+}
+
 static inline int32_t fx16(float v)   /* to 16.16, kept in range */
 {
     return (int32_t)(v < -32000.f ? -32000.f * 65536.f : v > 32000.f ? 32000.f * 65536.f : v * 65536.f);
@@ -1834,7 +1854,23 @@ E3D_FAST static void raster_tri(const e3d_t *e, const prim_t *p, tile_t *tl)
         span_c(rr + drdx * dx, dr, n, &cr, &sr);
         span_c(gr + dgdx * dx, dg, n, &cg, &sg);
         span_c(br + dbdx * dx, db, n, &cb, &sb2);
-        if (mode == M_FLOOR) {
+        if (e->par.dither) {
+            const uint8_t *bt = k_bayer4[y & 3];
+            if (mode == M_FLOOR) {
+                uint8_t *sb = tl->s + row0 + xs;
+                for (int i = 0; i < n; i++, w += dw, cr += sr, cg += sg, cb += sb2) {
+                    zb[i] = w;
+                    sb[i] = 1;
+                    fb[i] = pack565_d(cr, cg, cb, bt[(xs + i) & 3]);
+                }
+            } else {
+                for (int i = 0; i < n; i++, w += dw, cr += sr, cg += sg, cb += sb2)
+                    if (w > zb[i]) {
+                        zb[i] = w;
+                        fb[i] = pack565_d(cr, cg, cb, bt[(xs + i) & 3]);
+                    }
+            }
+        } else if (mode == M_FLOOR) {
             uint8_t *sb = tl->s + row0 + xs;
             for (int i = 0; i < n; i++, w += dw, cr += sr, cg += sg, cb += sb2) {
                 zb[i] = w;
@@ -2036,6 +2072,121 @@ E3D_FAST static void raster_band(e3d_t *e, tile_t *tl, int band)
     }
 }
 
+static inline int luma565(uint16_t c)
+{
+    /* 0..250; red : green : blue weigh 1 : 2 : 1, near enough to Rec. 601 for edges */
+    return (int)((c >> 11) + ((c >> 5) & 63) + (c & 31)) << 1;
+}
+
+static inline uint16_t mix565(uint16_t a, uint16_t b, int w)   /* w 0..256 of b */
+{
+    int ia = 256 - w;
+    int r = ((a >> 11) * ia + (b >> 11) * w + 128) >> 8;
+    int g = (((a >> 5) & 63) * ia + ((b >> 5) & 63) * w + 128) >> 8;
+    int bl = ((a & 31) * ia + (b & 31) * w + 128) >> 8;
+    return (uint16_t)((r << 11) | (g << 5) | bl);
+}
+
+static void aa_luma(const uint16_t *c, uint8_t *l, int w)
+{
+    for (int x = 0; x < w; x++)
+        l[x] = (uint8_t)luma565(c[x]);
+}
+
+/* n, c, s: the rows above, at and below, with their lumas */
+E3D_FAST static void aa_row(const uint16_t *n, const uint16_t *c, const uint16_t *s, const uint8_t *l_n,
+                            const uint8_t *l_c, const uint8_t *l_s, uint16_t *out, int w)
+{
+    for (int x = 1; x < w - 1; x++) {
+        int lm = l_c[x], ln = l_n[x], ls = l_s[x], lw = l_c[x - 1], le = l_c[x + 1];
+        int lo = lm < ln ? lm : ln, hi = lm < ln ? ln : lm;
+        lo = ls < lo ? ls : lo;
+        hi = ls > hi ? ls : hi;
+        lo = lw < lo ? lw : lo;
+        hi = lw > hi ? lw : hi;
+        lo = le < lo ? le : lo;
+        hi = le > hi ? le : hi;
+        int range = hi - lo;
+        if (range < 24 || range < (hi >> 3))
+            continue;
+        int gv = ln + ls - 2 * lm, gh = lw + le - 2 * lm;
+        gv = gv < 0 ? -gv : gv;
+        gh = gh < 0 ? -gh : gh;
+        uint16_t across;
+        if (gv >= gh) {   /* the edge runs along the row: blend with the row above or below */
+            int dn = ln - lm, ds = ls - lm;
+            across = dn * dn >= ds * ds ? n[x] : s[x];
+        } else {
+            int dw = lw - lm, de = le - lm;
+            across = dw * dw >= de * de ? c[x - 1] : c[x + 1];
+        }
+        int d = ((ln + ls + lw + le) >> 2) - lm;
+        d = d < 0 ? -d : d;
+        /* d / range: 1/4 on a straight edge (one neighbour of four differs),
+         * 1/2 on a 45-degree step, 3/4 on a corner that sticks out. Straight
+         * edges are left exactly as they are; steps get up to 3/8 of the
+         * neighbour across them. */
+        int sub = ((d << 9) / range) - 128;   /* (d / range - 1/4) * 512 */
+        sub = sub < 0 ? 0 : sub > 256 ? 256 : sub;
+        int wgt = (sub * 3) >> 3;
+        if (wgt > 0)
+            out[x] = mix565(c[x], across, wgt);
+    }
+}
+
+/* Rows [y0, y1) of the frame, with thread tid's tile as scratch. With two
+ * threads the frame is split in two halves, and the row on each side of the
+ * split is the one row a half reads that the other half would write: those two
+ * rows are written to hold[] instead, and into the frame only after both halves
+ * are done, so each half reads the frame as it was drawn. */
+static void aa_part(e3d_t *e, int tid)
+{
+    int w = e->w, h = e->h, stride = e->stride;
+    int mid = h / 2, y0 = 1, y1 = h - 1;
+    if (e->threads == 2) {
+        y0 = tid ? mid : 1;
+        y1 = tid ? h - 1 : mid;
+    }
+    if (y0 >= y1)
+        return;
+    tile_t *tl = &e->tile[tid];
+    uint16_t *r[3] = { tl->c, tl->c + w, tl->c + 2 * w }, *hold = tl->c + 3 * w;
+    uint8_t *l[3] = { tl->s, tl->s + w, tl->s + 2 * w };
+    int held = e->threads == 2 ? (tid ? y0 : y1 - 1) : -1;
+    memcpy(r[(y0 - 1) % 3], e->fb + (size_t)(y0 - 1) * stride, sizeof(uint16_t) * (size_t)w);
+    memcpy(r[y0 % 3], e->fb + (size_t)y0 * stride, sizeof(uint16_t) * (size_t)w);
+    aa_luma(r[(y0 - 1) % 3], l[(y0 - 1) % 3], w);
+    aa_luma(r[y0 % 3], l[y0 % 3], w);
+    for (int y = y0; y < y1; y++) {
+        int in = (y - 1) % 3, ic = y % 3, is = (y + 1) % 3;
+        memcpy(r[is], e->fb + (size_t)(y + 1) * stride, sizeof(uint16_t) * (size_t)w);
+        aa_luma(r[is], l[is], w);
+        uint16_t *out = e->fb + (size_t)y * stride;
+        if (y == held) {
+            memcpy(hold, r[ic], sizeof(uint16_t) * (size_t)w);
+            out = hold;
+        }
+        aa_row(r[in], r[ic], r[is], l[in], l[ic], l[is], out, w);
+    }
+}
+
+static void run(e3d_t *e, int task);
+
+static void aa_frame(e3d_t *e)
+{
+    int w = e->w, h = e->h, stride = e->stride;
+    if (w < 3 || h < 4 || TILE_H < 4)
+        return;
+    if (e->threads != 2) {
+        aa_part(e, 0);
+        return;
+    }
+    run(e, 2);
+    int mid = h / 2;
+    memcpy(e->fb + (size_t)(mid - 1) * stride, e->tile[0].c + 3 * w, sizeof(uint16_t) * (size_t)w);
+    memcpy(e->fb + (size_t)mid * stride, e->tile[1].c + 3 * w, sizeof(uint16_t) * (size_t)w);
+}
+
 static void raster(e3d_t *e, int tid)
 {
     tile_t *tl = &e->tile[tid];
@@ -2065,7 +2216,9 @@ static void run(e3d_t *e, int task)
     if (e->threads == 2) {
         e->task = task;
         e3d_port_sem_give(e->go);
-        if (task)
+        if (task == 2)
+            aa_part(e, 0);
+        else if (task)
             raster(e, 0);
         else
             geo_run(e, 0);
@@ -2073,7 +2226,9 @@ static void run(e3d_t *e, int task)
         return;
     }
 #endif
-    if (task)
+    if (task == 2)
+        aa_part(e, 0);
+    else if (task)
         raster(e, 0);
     else
         geo_run(e, 0);
@@ -2091,7 +2246,10 @@ void e3d_end(e3d_t *e)
     if (e->par.fog_density > 0.f)
         fog_table(e);
     run(e, 1);
+    int64_t ta = now_us();
+    if (e->par.aa) aa_frame(e);
     int64_t t2 = now_us();
+    e->st_frame.t_aa_us = (int)(t2 - ta);
     for (int k = 0; k < 2; k++) {
         e->st_frame.tris_drawn += e->geo[k].tris_drawn;
         e->st_frame.shadow_tris += e->geo[k].shadow_tris;

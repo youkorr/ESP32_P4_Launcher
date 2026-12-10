@@ -26,3 +26,7 @@ endforeach()
 add_executable(quality_test tests/quality_test.c)
 target_link_libraries(quality_test PRIVATE p4g)
 add_test(NAME quality COMMAND quality_test)
+
+add_executable(picture_quality_test tests/picture_quality_test.c)
+target_link_libraries(picture_quality_test PRIVATE p4g)
+add_test(NAME picture_quality COMMAND picture_quality_test)

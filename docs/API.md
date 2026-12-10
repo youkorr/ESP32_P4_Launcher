@@ -27,3 +27,6 @@ e3d_end(engine);
 - Use p4g_target.h with your own backend callbacks; p4g_papp.h implements a two-buffer PAPP surface. Borrow writable pixels only between p4g_begin and p4g_end; submit invalidates the borrow. Do not write to submitted buffers. The compositor performs scale/rotation through its existing PPA path. Zero intermediate copies does not mean zero memory traffic: e3d still copies raster tiles to the target, and PPA writes panel buffers.
 
 Single producer controls begin/draw/end and material registration. The upstream engine may use two internal worker threads. Destroy renderer before freeing assets if unsure about active frame lifetime. No API/ABI stability guarantee at preview stage.
+
+## 0.3 optional picture quality
+Set `par->dither = true` for ordered RGB565 Gouraud/floor shading and `par->aa = 1` for the post-raster edge pass, before beginning a frame. Both default to off for compatibility. `t_aa_us` is included in `t_raster_us`. The edge pass reuses four tile color rows and three stencil rows, and holds the two shared boundary rows until both workers finish. `p4g_smooth_profile` in `include/p4g_quality.h` inserts Catmull-Rom midpoints into known longitudinal profiles, not arbitrary meshes. See SDK03_QUALITY.md.
