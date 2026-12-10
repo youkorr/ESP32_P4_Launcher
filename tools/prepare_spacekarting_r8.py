@@ -92,7 +92,7 @@ def report(s,name,variant):
     # rather than silently reporting C as SIMD. No writes in measured loops.
     status = "1" if variant=="base" else "e3d_r8_status()"
     if variant!="base":
-        s=replace(s,'#include "e3d.h"','#include "e3d.h"\nextern int e3d_r8_status(void);\nextern void e3d_r8_counts(const e3d_t *,uint32_t *,uint32_t *);')
+        s=replace(s,'#include "sk.h"','#include "sk.h"\nextern int e3d_r8_status(void);\nextern void e3d_r8_counts(const e3d_t *,uint32_t *,uint32_t *);')
     s=replace(s,"    if (!nosound)\n        audio_start();",
         """    int r8_status = """+status+""";
     FILE *status_file = fopen("/sd/"""+name+"""_status.txt","w");
