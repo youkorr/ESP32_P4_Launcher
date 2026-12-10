@@ -26,4 +26,12 @@ e3d_end(engine);
 - Legacy E3D_TEXTURED is the R13 fixed procedural-metal compatibility mode, not the general API. Use e3d_object_set_material for new code.
 - Use p4g_target.h with your own backend callbacks; p4g_papp.h implements a two-buffer PAPP surface. Borrow writable pixels only between p4g_begin and p4g_end; submit invalidates the borrow. Do not write to submitted buffers. The compositor performs scale/rotation through its existing PPA path. Zero intermediate copies does not mean zero memory traffic: e3d still copies raster tiles to the target, and PPA writes panel buffers.
 
+## Picture quality, on for every game
+
+Two settings in `e3d_params`, on by default, so a game rebuilt on this SDK gets them without a change:
+
+- `dither` (default `true`): smooth shading and floors are packed to RGB565 through a fixed 4x4 ordered pattern, so a gradient keeps its in-between shades instead of falling into bands of 8 (red, blue) and 4 (green). Fixed in screen space: a still picture does not shimmer. Flat-coloured triangles, lines and textures are unchanged.
+- `aa` (default `1`): after the frame, each pixel is compared with its four neighbours, and on a stair step it is moved up to 3/8 of the way towards the neighbour across the edge (FXAA's sub-pixel idea). Straight edges, flat areas and the stride padding are never changed. With two threads the pass is split over both cores and gives exactly the one-thread result. Thin one-pixel lines lose some brightness. The HUD is drawn after `e3d_end`, so text is not touched.
+- `e3d_stats.t_aa_us` reports the edge pass; it is included in `t_raster_us`. Set `aa = 0` or `dither = false` to compare or to win the time back.
+
 Single producer controls begin/draw/end and material registration. The upstream engine may use two internal worker threads. Destroy renderer before freeing assets if unsure about active frame lifetime. No API/ABI stability guarantee at preview stage.

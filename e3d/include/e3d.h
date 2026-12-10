@@ -154,6 +154,9 @@ typedef struct {
     bool  shadows;
     bool  fog_keep_bg;            /* true: pixels nothing was drawn on (a painted sky) keep their
                                      colours; false (default): they get all fog */
+    bool  dither;                 /* true (default): smooth shading keeps its in-between shades in
+                                     RGB565 through a fixed 4x4 pattern instead of turning into bands */
+    uint8_t aa;                   /* edge smoothing after the frame: 0 off, 1 (default) on */
 } e3d_params;
 
 typedef struct e3d e3d_t;
@@ -202,7 +205,8 @@ void e3d_end(e3d_t *e);
 
 typedef struct {
     int objects, tris_in, tris_drawn, shadow_tris;
-    int t_geom_us, t_raster_us;
+    int t_geom_us, t_raster_us;   /* raster includes the edge smoothing */
+    int t_aa_us;                  /* of which the edge smoothing */
 } e3d_stats;
 const e3d_stats *e3d_get_stats(e3d_t *e);
 
