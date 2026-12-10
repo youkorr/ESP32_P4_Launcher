@@ -48,8 +48,8 @@ static e3d_mesh *ship(void){
     const section_t gun[]={{1.12f,-.22f,.13f,.13f},{2.83f,-.18f,.09f,.09f}};
     loft(&b,hull,5,12,0,0x446a88,0xc0c9d2,0x273440,0xe6edf2);
     loft(&b,glass,3,8,0,0x174c66,0x469fc1,0x15344a,0x2d6c90);
-    loft(&b,engine,2,6,-.72f,0x343b49,0x707b87,0x24eaff,0x445360);
-    loft(&b,engine,2,6,.72f,0x343b49,0x707b87,0x24eaff,0x445360);
+    loft(&b,engine,2,6,-.72f,0x343b49,0x707b87,0x187c9a,0x445360);
+    loft(&b,engine,2,6,.72f,0x343b49,0x707b87,0x187c9a,0x445360);
     loft(&b,gun,2,6,0,0x495867,0x98b7cf,0x32465b,0x63f9ff);
     if(b.nv!=m->nverts||b.nt!=m->ntris){e3d_mesh_free(m);return NULL;}
     e3d_mesh_finish(m,68.f);
@@ -91,10 +91,25 @@ static void assets_close(r11_assets *a){
     if(a->beam)e3d_mesh_free(a->beam);
     if(a->spark)e3d_mesh_free(a->spark);
 }
+/* These API calls construct matrices, not accumulate. Compose T*R*S. */
+static void model(e3d_mat *out,float x,float y,float z,float sx,float sy,float sz,float roll){
+    e3d_mat r,s;
+    e3d_move(out,x,y,z);
+    e3d_rotate(&r,roll,0,0);
+    e3d_scale(&s,sx,sy,sz);
+    e3d_mul(out,&r);e3d_mul(out,&s);
+}
+#ifdef R11_HOST
+static bool model_test(void){
+    e3d_mat m;model(&m,7.f,-1.f,2.f,.13f,.22f,.22f,90.f);
+    float v[3]={1,1,0};e3d_apply(&m,v);
+    return fabsf(v[0]-7.13f)<.0001f && fabsf(v[1]+1.f)<.0001f && fabsf(v[2]-1.78f)<.0001f;
+}
+#endif
 static void object(e3d_t *e,const e3d_mesh *m,float x,float y,float z,
                    float sx,float sy,float sz,float roll,uint32_t flags,int32_t col){
     e3d_object o;e3d_object_init(&o,m);
-    e3d_scale(&o.m,sx,sy,sz);e3d_rotate(&o.m,roll,0,0);e3d_move(&o.m,x,y,z);
+    model(&o.m,x,y,z,sx,sy,sz,roll);
     o.flags=E3D_NO_SHADOW|flags;o.color=col;e3d_draw(e,&o);
 }
 /* Align closed beam along segment. The torus, pulse and debris use the
@@ -117,25 +132,28 @@ static void laser(e3d_t *e,const e3d_mesh *m,const float a[3],const float b[3]){
 static void combat(e3d_t *e,const r11_assets *a,int frame,float camera_z){
     int phase=frame%100,cycle=frame/100;
     float tx=24.f-phase*.095f,ty=.12f,tz=1.6f*sinf(cycle*1.73f+.5f);
-    float sz=camera_z+.7f*sinf(frame*.026f),sy=-.90f;
+    float sz=camera_z+.85f*sinf(frame*.026f),sy=-1.24f;
+    const float ship_x=9.0f;
     /* Camera is behind and above the ship, exposing its canopy and twin engines. */
     float roll=9.f*sinf(frame*.026f);
-    object(e,a->ship,7.8f,sy,sz,1,1,1,roll,0,-1);
+    object(e,a->ship,ship_x,sy,sz,1,1,1,roll,0,-1);
+    e3d_mat ship_model;model(&ship_model,ship_x,sy,sz,1,1,1,roll);
     /* One smaller escort to avoid occluding the target. */
     object(e,a->ship,17.f,-1.0f,-2.5f+.35f*sinf(frame*.03f),.65f,.65f,.65f,-7,0,-1);
     /* Unlit cyan engine cores, small and depth-tested. Rotate their offsets
      * with the same roll as the hull. */
-    float ang=roll*.01745329252f,cs=cosf(ang),sn=sinf(ang);
     for(int j=-1;j<=1;j+=2){
-        float oz=j*.72f,oy=-.10f;
-        object(e,a->spark,5.28f,sy+oy*cs-oz*sn,sz+oy*sn+oz*cs,.13f,.22f,.22f,0,E3D_UNLIT,0x51e9ff);
+        float core[3]={-2.50f,-.10f,j*.72f};
+        e3d_apply(&ship_model,core);
+        object(e,a->spark,core[0],core[1],core[2],.075f,.15f,.15f,roll,E3D_UNLIT,0x51e9ff);
     }
     if(phase<50){
         object(e,a->ring,tx,ty,tz,1,1,1,frame*2.f,0,-1);
         object(e,a->spark,tx,ty,tz,.28f,.28f,.28f,0,E3D_UNLIT,0xffcb45);
     }
     if(phase>=36&&phase<50){
-        float muzzle[3]={10.63f,sy-.18f,sz},target[3]={tx,ty,tz};
+        float muzzle[3]={2.83f,-.18f,0.f},target[3]={tx,ty,tz};
+        e3d_apply(&ship_model,muzzle);
         float f=(phase-36)/13.f,back=fmaxf(0.f,f-.24f);
         float p[3],q[3];for(int j=0;j<3;++j){
             p[j]=muzzle[j]+(target[j]-muzzle[j])*back;
