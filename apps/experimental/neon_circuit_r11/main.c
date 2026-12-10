@@ -214,7 +214,7 @@ int main(int argc,char **argv){
     uint16_t *p=calloc((W+8)*H,sizeof(*p));
     t.atlas=malloc(ATLAS_SIZE*2);
     if(!e||!p||!t.atlas||!assets_open(&assets))return 2;
-    if(assets.ship->ntris!=240)return 3;
+    if(assets.ship->ntris!=240||!model_test())return 3;
     init_atlas(t.atlas);configure(e,&t);
     const int frames[]={0,38,44,49,50,56,66,76,99,144,156,299};
     for(unsigned i=0;i<sizeof(frames)/sizeof(frames[0]);++i){
@@ -236,19 +236,19 @@ int main(int argc,char **argv){
             fclose(f);
         }
     }
-    printf("R11: 240 ship triangles, 12 combat frames, stride guards OK\n");
+    printf("R11: 240 ship triangles, composed model transform OK, 12 combat frames, stride guards OK\n");
     free(t.atlas);free(p);assets_close(&assets);e3d_destroy(e);
     return 0;
 }
 #else
 #if R11_W == 480
 #define APP_ID "youkorr.neon_r11_480"
-#define APP_NAME "Neon R11 COMBAT 480"
-#define CSV "/sd/neon_r11_480.csv"
+#define APP_NAME "Neon R11.1 COMBAT 480"
+#define CSV "/sd/neon_r111_480.csv"
 #else
 #define APP_ID "youkorr.neon_r11_400"
-#define APP_NAME "Neon R11 COMBAT 400"
-#define CSV "/sd/neon_r11_400.csv"
+#define APP_NAME "Neon R11.1 COMBAT 400"
+#define CSV "/sd/neon_r111_400.csv"
 #endif
 PAPP_MANIFEST(.id=APP_ID,.name=APP_NAME,.version=PAPP_APP_VERSION,.main_stack=16384);
 typedef struct{uint32_t n;uint64_t time,geometry,raster,present;uint32_t dma,tri;} sample_t;
