@@ -78,7 +78,7 @@ def main():
         for p,data in zip(files,smooth if curve else curved):p.write_text(data)
         s,rs=highres(source,render,num,den)
         s=diagnostic(s,fast)
-        rs=replace(rs,"    par->fog_keep_bg = true;",f"    par->fog_keep_bg = true;\\n    par->dither = {str(dither).lower()};\\n    par->aa = {int(aa)};")
+        rs=replace(rs,"    par->fog_keep_bg = true;",f"    par->fog_keep_bg = true;\n    par->dither = {str(dither).lower()};\n    par->aa = {int(aa)};")
         if geo:
             rs=replace(rs,"ahead < 110.f","ahead < 160.f")
         s=s.replace("spacekarting_r5",name).replace("Space Karting R5","Karting "+label)
