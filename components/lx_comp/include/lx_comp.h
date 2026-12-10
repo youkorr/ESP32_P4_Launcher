@@ -38,6 +38,17 @@ esp_err_t lx_comp_init(void);
 /* Display size as seen by apps (landscape, rotation already applied). */
 void lx_comp_display_size(int *w, int *h);
 
+/* Native-orientation renderer, synchronous and exclusive. The callback receives
+ * the hidden RGB565 DSI framebuffer, native dimensions and stride in pixels.
+ * It must finish all CPU/DMA writes and join workers before returning, must not
+ * retain the pointer, and must not call compositor functions. No active app
+ * surface is allowed. A failed callback is not presented. No PPA, scale or
+ * rotation is performed; the callback is responsible for a full native frame. */
+typedef esp_err_t (*lx_native_render_fn)(uint16_t *pixels, int width, int height,
+                                         int stride_px, void *ctx);
+esp_err_t lx_comp_native_render(lx_native_render_fn render, void *ctx);
+
+
 lx_surface_t *lx_comp_surface_create(int w, int h, lx_scale_t scale, int buffers);
 void          lx_comp_surface_destroy(lx_surface_t *s);
 void          lx_comp_destroy_all(void);          /* app teardown */

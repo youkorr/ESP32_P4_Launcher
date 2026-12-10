@@ -859,6 +859,38 @@ int lx_comp_touch_read(lx_surface_t *s, bsp_touch_point_t *pts, int max)
     return n < 0 ? n : out;
 }
 
+/* Native DIRECT path. Keep the existing app ABI and surface semantics unchanged.
+ * The lock covers the entire borrow, including cache publication and flip.
+ * A pending flip that times out is NOT permission to reuse a framebuffer. */
+esp_err_t lx_comp_native_render(lx_native_render_fn render, void *ctx)
+{
+    if (!render || !s_lock) return ESP_ERR_INVALID_ARG;
+    wait_idle();
+    xSemaphoreTake(s_lock, portMAX_DELAY);
+    esp_err_t err = ESP_ERR_INVALID_STATE;
+    if (s_surface || bsp_display_fb_count() != 2) goto out;
+    if (!bsp_display_wait_flip(FLIP_WAIT_MS)) {
+        err = ESP_ERR_TIMEOUT;
+        goto out;
+    }
+    const bsp_info_t *b = bsp_info();
+    int visible = bsp_display_visible();
+    if (visible < 0 || visible > 1 || !b->display_w || !b->display_h) goto out;
+    int back = visible ^ 1;
+    uint16_t *fb = bsp_display_fb(back);
+    if (!fb || fb == bsp_display_fb(visible)) goto out;
+    s_fb_clean[back] = false;
+    err = render(fb, b->display_w, b->display_h, b->display_w, ctx);
+    if (err != ESP_OK) goto out;
+    /* Explicit writeback for CPU-rendered RGB565 before the scanout DMA sees it. */
+    err = esp_cache_msync(fb, (size_t)b->display_w * b->display_h * sizeof(*fb),
+                         ESP_CACHE_MSYNC_FLAG_DIR_C2M);
+    if (err == ESP_OK) err = bsp_display_show(back);
+out:
+    xSemaphoreGive(s_lock);
+    return err;
+}
+
 static uint16_t *launcher_begin(bool over_app)
 {
     if (!s_lock) return NULL;
