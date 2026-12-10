@@ -1,7 +1,7 @@
 /* R12 original autonomous combat-racing demonstrator.
  * 424-triangle closed ship, smoothed normals, analytic antialiased rails,
  * depth-tested 3D target, laser and explosion. No proprietary assets. */
-typedef struct { e3d_mesh *ship,*ring,*beam,*spark; } r11_assets;
+typedef struct { e3d_mesh *ship,*ring,*beam,*spark; } r12_assets;
 typedef struct { e3d_mesh *m; int nv,nt; } builder_t;
 static void tri(builder_t *b,int a,int c,int d,uint32_t col){
     e3d_tri *t=&b->m->tris[b->nt++];
@@ -88,12 +88,12 @@ static e3d_mesh *beam_mesh(void){
     loft(&b,s,2,6,0,0x84faff,0xefffff,0xffffff,0xffffff);
     e3d_mesh_finish(m,45.f);return m;
 }
-static bool assets_open(r11_assets *a){
+static bool assets_open(r12_assets *a){
     a->ship=ship();a->ring=ring();a->beam=beam_mesh();
     a->spark=e3d_mesh_sphere(1.f,8,4,255,190,75);
     return a->ship&&a->ring&&a->beam&&a->spark;
 }
-static void assets_close(r11_assets *a){
+static void assets_close(r12_assets *a){
     if(a->ship)e3d_mesh_free(a->ship);
     if(a->ring)e3d_mesh_free(a->ring);
     if(a->beam)e3d_mesh_free(a->beam);
@@ -137,7 +137,7 @@ static void laser(e3d_t *e,const e3d_mesh *m,const float a[3],const float b[3]){
     for(int j=0;j<3;++j)o.m.m[j][3]=a[j];
     o.flags=E3D_NO_SHADOW|E3D_UNLIT|E3D_DOUBLE_SIDED;e3d_draw(e,&o);
 }
-static void combat(e3d_t *e,const r11_assets *a,int frame,float camera_z){
+static void combat(e3d_t *e,const r12_assets *a,int frame,float camera_z){
     int phase=frame%100,cycle=frame/100;
     float tx=24.f-phase*.095f,ty=.12f,tz=1.6f*sinf(cycle*1.73f+.5f);
     float sz=camera_z+.96f*sinf(frame*.026f),sy=-1.30f;
