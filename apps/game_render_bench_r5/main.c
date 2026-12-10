@@ -2,7 +2,6 @@
  * Compare equivalent unscaled keyed RGB565 output; no change to firmware. */
 #include "papp/papp.h"
 #include "oge_papp.h"
-#include "ortho_fps_hud.h"
 #include <stdio.h>
 #include <stdint.h>
 #include <string.h>
