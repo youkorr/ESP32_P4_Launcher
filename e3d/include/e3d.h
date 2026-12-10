@@ -159,6 +159,8 @@ typedef struct {
     bool dither;                  /* ordered RGB565, opt-in */
     bool simd_raster;             /* opt-in exact 32-bit depth batches */
     bool fast_dither;             /* opt-in exact safe-span unrolled scalar dither */
+    bool cache_setup;             /* opt-in per-worker multiband triangle setup cache */
+    bool fast_fog;                /* skip exactly transparent/opaque fog blends */
     uint8_t aa;                   /* 0 off, 1 frame AA, 2 tiled AA (fallback to 1) */
 } e3d_params;
 
@@ -221,6 +223,7 @@ typedef struct {
     int t_aa_seam_us;             /* tiled seam pass wall time */
     uint32_t simd_pixels;         /* candidate pixels processed in SIMD blocks */
     uint32_t prim_chunks, prim_chunks_sram; /* used blocks in last frame */
+    uint32_t setup_hits, setup_misses, setup_workers; /* cache diagnostics */
 } e3d_stats;
 const e3d_stats *e3d_get_stats(e3d_t *e);
 
@@ -231,3 +234,6 @@ void e3d_text(uint16_t *pixels, int stride, int w, int h, int x, int y, const ch
 #ifdef __cplusplus
 }
 #endif
+
+/* Pixel-exact alternative to e3d_text: clipped horizontal glyph runs. */
+void e3d_text_fast(uint16_t *pixels,int stride,int w,int h,int x,int y,const char *s,uint16_t color,int scale);

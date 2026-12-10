@@ -74,6 +74,14 @@ typedef union {
     uint32_t u[9];
 } prim_t;
 _Static_assert(sizeof(prim_t) == 36, "prim_t size");
+/* The primitive stays 36 bytes. Only repeated band setup is cached, on the
+ * worker that consumes it. Entries are invalidated at every new frame. */
+#define SETUP_N 32
+typedef struct {
+    const prim_t *key;
+    float sl,s01,s12,ex1,ex2,ey1,ey2;
+    float dwdx,dwdy,drdx,drdy,dgdx,dgdy,dbdx,dbdy;
+} setup_t;
 
 /* A layer's primitives, in chunks taken from the thread's pool. Chunks in
  * internal SRAM come first in the pool: writing a primitive there is several
@@ -99,6 +107,8 @@ typedef struct {
     uint8_t *s;                    /* stencil: 1 floor, 2 shadowed floor */
     int y0, y1;
     uint32_t simd_pixels;
+    setup_t *setup;
+    uint32_t setup_hits, setup_misses;
 } tile_t;
 
 typedef struct {
@@ -254,6 +264,7 @@ static void tile_free(tile_t *t)
     if (t->c) free_fast(t->c);
     if (t->z) free_fast(t->z);
     if (t->s) free_fast(t->s);
+    if (t->setup) free_fast(t->setup);
     memset(t, 0, sizeof(*t));
 }
 
@@ -1784,6 +1795,26 @@ E3D_FAST static void depth_gouraud_span(tile_t *tl,uint16_t *fb,int32_t *zb,uint
 #undef P4G_ADVANCE
 }
 
+/* The cache is optional and never uses DMA reserve. Retain the scalar
+ * fallback on low-memory boards. The geometry list is immutable in raster. */
+static void setup_prepare(e3d_t *e)
+{
+    if(!e->par.cache_setup)return;
+    const size_t n=SETUP_N*sizeof(setup_t);
+    for(int k=0;k<e->threads;k++){
+        tile_t *t=&e->tile[k];
+        if(!t->setup){
+#ifdef E3D_HOST
+            t->setup=alloc_fast(n);
+#else
+            if(e3d_port_sram_free()>SRAM_RESERVE+n+1024 &&
+               e3d_port_dma_free()>DMA_RESERVE+n+1024)
+                t->setup=alloc_sram(n);
+#endif
+        }
+        if(t->setup)memset(t->setup,0,n);
+    }
+}
 E3D_FAST static void raster_tri(const e3d_t *e, const prim_t *p, tile_t *tl)
 {
     int i0 = 0, i1 = 1, i2 = 2, t;
@@ -1805,9 +1836,28 @@ E3D_FAST static void raster_tri(const e3d_t *e, const prim_t *p, tile_t *tl)
 
     /* edges in 16.16 at the first row's pixel centre, stepped per row */
     float py = (float)ys + 0.5f;
-    float sl = (x2 - x0) / (y2 - y0);
-    float s01 = y1 > y0 ? (x1 - x0) / (y1 - y0) : 0.f;
-    float s12 = y2 > y1 ? (x2 - x1) / (y2 - y1) : 0.f;
+    int mode=p->mode;
+    setup_t *sc=NULL;
+    bool hit=false;
+    /* Single-band triangles never pay the cache store cost. Texture and
+     * shadow paths retain their original setup. */
+    if(e->par.cache_setup && tl->setup &&
+       (mode==M_GOURAUD||mode==M_FLOOR||mode==M_FLAT) &&
+       (((Y0+7)>>4)<tl->y0 || ((Y2+7)>>4)>tl->y1)){
+        unsigned slot=((uintptr_t)p>>2)&(SETUP_N-1);
+        sc=&tl->setup[slot];
+        hit=sc->key==p;
+        if(hit)tl->setup_hits++;
+        else tl->setup_misses++;
+    }
+    float sl,s01,s12;
+    if(hit){sl=sc->sl;s01=sc->s01;s12=sc->s12;}
+    else{
+        sl=(x2-x0)/(y2-y0);
+        s01=y1>y0?(x1-x0)/(y1-y0):0.f;
+        s12=y2>y1?(x2-x1)/(y2-y1):0.f;
+        if(sc){sc->sl=sl;sc->s01=s01;sc->s12=s12;}
+    }
     int32_t xa = fx16(x0 + (py - y0) * sl), dxa = fx16(sl), xb, dxb;
     if (ys < ym) {
         xb = fx16(x0 + (py - y0) * s01);
@@ -1816,7 +1866,7 @@ E3D_FAST static void raster_tri(const e3d_t *e, const prim_t *p, tile_t *tl)
         xb = fx16(x1 + (py - y1) * s12);
         dxb = fx16(s12);
     }
-    int mode = p->mode, W = e->w;
+    int W = e->w;
     int row0 = (ys - tl->y0) * W;
 
     if (mode == M_SHADOW) {   /* edges only */
@@ -1839,13 +1889,24 @@ E3D_FAST static void raster_tri(const e3d_t *e, const prim_t *p, tile_t *tl)
 
     /* the gradients; the row values are kept in float (the FPU's registers
      * are free, the integer ones are not) */
-    float ia = 1.f / area;
-    float ex1 = (y2 - y0) * ia, ex2 = (y1 - y0) * ia;   /* d/dx: (a1-a0)*ex1 - (a2-a0)*ex2 */
-    float ey1 = (x2 - x0) * ia, ey2 = (x1 - x0) * ia;   /* d/dy: (a2-a0)*ey2 - (a1-a0)*ey1 */
+    float ex1,ex2,ey1,ey2;
+    if(hit){ex1=sc->ex1;ex2=sc->ex2;ey1=sc->ey1;ey2=sc->ey2;}
+    else{
+        float ia=1.f/area;
+        ex1=(y2-y0)*ia;ex2=(y1-y0)*ia;
+        ey1=(x2-x0)*ia;ey2=(x1-x0)*ia;
+        if(sc){sc->ex1=ex1;sc->ex2=ex2;sc->ey1=ey1;sc->ey2=ey2;}
+    }
 #define GRADS(A, S, a0, dx, dy) \
     float a0 = (float)A[i0] * S, dx = (float)(A[i1] - A[i0]) * S * ex1 - (float)(A[i2] - A[i0]) * S * ex2, \
           dy = (float)(A[i2] - A[i0]) * S * ey2 - (float)(A[i1] - A[i0]) * S * ey1
-    GRADS(p->w, 1.f, w0, dwdx, dwdy);
+    float w0=(float)p->w[i0],dwdx,dwdy;
+    if(hit){dwdx=sc->dwdx;dwdy=sc->dwdy;}
+    else{
+        dwdx=(float)(p->w[i1]-p->w[i0])*ex1-(float)(p->w[i2]-p->w[i0])*ex2;
+        dwdy=(float)(p->w[i2]-p->w[i0])*ey2-(float)(p->w[i1]-p->w[i0])*ey1;
+        if(sc){sc->dwdx=dwdx;sc->dwdy=dwdy;if(mode==M_FLAT)sc->key=p;}
+    }
     int32_t dw = (int32_t)dwdx;
     float wr = w0 + dwdy * (py - y0);
     if (mode == M_FLAT) {
@@ -1926,9 +1987,22 @@ E3D_FAST static void raster_tri(const e3d_t *e, const prim_t *p, tile_t *tl)
         }
         return;
     }
-    GRADS(p->r, 65536.f, r0, drdx, drdy);
-    GRADS(p->g, 65536.f, g0, dgdx, dgdy);
-    GRADS(p->b, 65536.f, b0, dbdx, dbdy);
+    float r0=(float)p->r[i0]*65536.f,g0=(float)p->g[i0]*65536.f,b0=(float)p->b[i0]*65536.f;
+    float drdx,drdy,dgdx,dgdy,dbdx,dbdy;
+    if(hit){
+        drdx=sc->drdx;drdy=sc->drdy;dgdx=sc->dgdx;dgdy=sc->dgdy;dbdx=sc->dbdx;dbdy=sc->dbdy;
+    }else{
+#define C_GRAD(A,dx,dy) do{ \
+        dx=(float)(A[i1]-A[i0])*65536.f*ex1-(float)(A[i2]-A[i0])*65536.f*ex2; \
+        dy=(float)(A[i2]-A[i0])*65536.f*ey2-(float)(A[i1]-A[i0])*65536.f*ey1; \
+    }while(0)
+        C_GRAD(p->r,drdx,drdy);C_GRAD(p->g,dgdx,dgdy);C_GRAD(p->b,dbdx,dbdy);
+#undef C_GRAD
+        if(sc){
+            sc->drdx=drdx;sc->drdy=drdy;sc->dgdx=dgdx;sc->dgdy=dgdy;sc->dbdx=dbdx;sc->dbdy=dbdy;
+            sc->key=p;
+        }
+    }
 #undef GRADS
     int32_t dr = (int32_t)drdx, dg = (int32_t)dgdx, db = (int32_t)dbdx;
     float rr = r0 + drdy * (py - y0), gr = g0 + dgdy * (py - y0), br = b0 + dbdy * (py - y0);
@@ -2094,6 +2168,10 @@ E3D_FAST static void fog_tile(const e3d_t *e, tile_t *tl)
             continue;                                   /* a painted background fogs itself */
         else
             f = 0;                                      /* background: all fog */
+        if(e->par.fast_fog){
+            if(f==32)continue;
+            if(f==0){cp[i]=e->par.fog_rgb565;continue;}
+        }
         uint32_t c = cp[i];
         c = (c | (c << 16)) & 0x07E0F81Fu;
         c = ((c * (uint32_t)f + fpart[f]) >> 5) & 0x07E0F81Fu;
@@ -2462,6 +2540,8 @@ void e3d_end(e3d_t *e)
     e->aa_local_us[0]=e->aa_local_us[1]=0;
     e->next_seam=0;
     e->tile[0].simd_pixels=e->tile[1].simd_pixels=0;
+    for(int k=0;k<e->threads;k++)e->tile[k].setup_hits=e->tile[k].setup_misses=0;
+    setup_prepare(e);
     run(e, 1);
     int64_t ta = now_us();
     if (e->aa_tiled) {
@@ -2474,6 +2554,9 @@ void e3d_end(e3d_t *e)
     e->st_frame.simd_pixels=e->tile[0].simd_pixels+e->tile[1].simd_pixels;
     for(int k=0;k<e->threads;k++){
         const geo_t *g=&e->geo[k];
+        e->st_frame.setup_hits+=e->tile[k].setup_hits;
+        e->st_frame.setup_misses+=e->tile[k].setup_misses;
+        e->st_frame.setup_workers+=e->par.cache_setup&&e->tile[k].setup!=NULL;
         e->st_frame.prim_chunks+=(uint32_t)g->pool_used;
         e->st_frame.prim_chunks_sram+=(uint32_t)(g->pool_used<g->npool_sram?g->pool_used:g->npool_sram);
     }
@@ -2538,5 +2621,40 @@ void e3d_text(uint16_t *pixels, int stride, int w, int h, int x, int y, const ch
                             pixels[py * stride + px] = color;
                     }
             }
+    }
+}
+
+/* Same font, same glyph positions and clipping; one horizontal run at a time.
+ * Pair stores use may_alias, with a scalar edge for unaligned targets. */
+typedef uint32_t p4g_text_word __attribute__((may_alias));
+void e3d_text_fast(uint16_t *pixels,int stride,int w,int h,int x,int y,const char *s,uint16_t color,int scale)
+{
+    if(scale<1)scale=1;
+    const uint32_t c2=color|((uint32_t)color<<16);
+    for(;*s;s++,x+=6*scale){
+        char ch=*s>='a'&&*s<='z'?(char)(*s-32):*s;
+        const char *f=strchr(font_chars,ch);
+        if(!f||!ch)continue;
+        const uint8_t *g=font5x7[f-font_chars];
+        for(int r=0;r<7;r++){
+            int y0=y+r*scale,y1=y0+scale;
+            if(y0<0)y0=0;if(y1>h)y1=h;
+            if(y0>=y1)continue;
+            for(int c=0;c<5;){
+                if(!(g[r]&(0x10>>c))){c++;continue;}
+                int a=c++;
+                while(c<5&&(g[r]&(0x10>>c)))c++;
+                int x0=x+a*scale,x1=x+c*scale;
+                if(x0<0)x0=0;if(x1>w)x1=w;
+                if(x0>=x1)continue;
+                for(int yy=y0;yy<y1;yy++){
+                    uint16_t *d=pixels+(size_t)yy*stride+x0;
+                    int n=x1-x0;
+                    if(((uintptr_t)d&3)&&n){*d++=color;n--;}
+                    while(n>=2){*(p4g_text_word *)(void *)d=c2;d+=2;n-=2;}
+                    if(n)*d=color;
+                }
+            }
+        }
     }
 }
