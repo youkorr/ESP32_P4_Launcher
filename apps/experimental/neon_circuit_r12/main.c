@@ -148,7 +148,7 @@ static bool init_rays(uint32_t *map){
 static inline uint16_t blend565(uint16_t a,uint16_t b,unsigned k){
     unsigned ik=256-k;
     unsigned r=(((a>>11)*ik+(b>>11)*k+128)>>8);
-    unsigned g=((((a>>5)&63)*ik+(b>>5&63)*k+128)>>8);
+    unsigned g=((((a>>5)&63)*ik+((b>>5)&63)*k+128)>>8);
     unsigned bl=(((a&31)*ik+(b&31)*k+128)>>8);
     return (uint16_t)((r<<11)|(g<<5)|bl);
 }
@@ -235,7 +235,7 @@ int main(int argc,char **argv){
 #define CSV "/sd/neon_r12_480.csv"
 #else
 #define APP_ID "youkorr.neon_r12_400"
-#define APP_NAME "Neon R12.1 COMBAT 400"
+#define APP_NAME "Neon R12 INDUSTRIAL 400"
 #define CSV "/sd/neon_r12_400.csv"
 #endif
 PAPP_MANIFEST(.id=APP_ID,.name=APP_NAME,.version=PAPP_APP_VERSION,.main_stack=16384);
