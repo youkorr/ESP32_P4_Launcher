@@ -1,7 +1,7 @@
-name: ESP32-P4 3D SDK 0.3 preview
+name: ESP32-P4 3D SDK 0.3 fast quality validation
 on:
   push:
-    branches: [sdk/esp32p4-3d-v0.3-preview]
+    branches: [experimental/sdk03-fast-present]
   workflow_dispatch:
 permissions:
   contents: read
@@ -57,6 +57,6 @@ jobs:
           git rev-parse HEAD > /tmp/dist/ESP32-P4-3D-SDK/BUILD_REVISION.txt
       - uses: actions/upload-artifact@v4
         with:
-          name: ESP32-P4-3D-SDK-v0.3-preview
+          name: ESP32-P4-3D-SDK-fast03
           path: /tmp/dist/ESP32-P4-3D-SDK/
           if-no-files-found: error

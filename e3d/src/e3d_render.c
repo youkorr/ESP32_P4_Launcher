@@ -46,6 +46,9 @@
 #if TILE_H != 4 && TILE_H != 8 && TILE_H != 16
 #error Unsupported tile height
 #endif
+#ifndef P4G_FAST_QUALITY
+#define P4G_FAST_QUALITY 1
+#endif
 #define FOG_ZN  2048               /* fog factors by 1/x: 6 mantissa bits of each power of two */
 
 enum { M_FLAT, M_GOURAUD, M_FLOOR, M_SHADOW, M_LINE, M_GLOW, M_TEXTURE, M_SDK_TEXTURE0=16 };
@@ -299,6 +302,7 @@ unsigned e3d_tile_sram_mask(const e3d_t *e)
 }
 int e3d_active_threads(const e3d_t *e){return e?e->threads:0;}
 int e3d_tile_height(void){return TILE_H;}
+const char *e3d_simd_name(void){return s_simd?s_simd->name:"scalar";}
 
 void e3d_destroy(e3d_t *e)
 {
@@ -2068,7 +2072,11 @@ E3D_FAST static void raster_band(e3d_t *e, tile_t *tl, int band)
         copy_block(e->fb + y0 * W, tl->c, sizeof(uint16_t) * (size_t)n);
     } else {
         for (int y = y0; y < y1; y++)
+#if P4G_FAST_QUALITY
+            copy_block(e->fb + y * e->stride, tl->c + (y - y0) * W, sizeof(uint16_t) * (size_t)W);
+#else
             memcpy(e->fb + y * e->stride, tl->c + (y - y0) * W, sizeof(uint16_t) * (size_t)W);
+#endif
     }
 }
 
@@ -2099,6 +2107,9 @@ E3D_FAST static void aa_row(const uint16_t *n, const uint16_t *c, const uint16_t
 {
     for (int x = 1; x < w - 1; x++) {
         int lm = l_c[x], ln = l_n[x], ls = l_s[x], lw = l_c[x - 1], le = l_c[x + 1];
+#if P4G_FAST_QUALITY
+        if (lm==ln && lm==ls && lm==lw && lm==le) continue;
+#endif
         int lo = lm < ln ? lm : ln, hi = lm < ln ? ln : lm;
         lo = ls < lo ? ls : lo;
         hi = ls > hi ? ls : hi;
@@ -2109,19 +2120,36 @@ E3D_FAST static void aa_row(const uint16_t *n, const uint16_t *c, const uint16_t
         int range = hi - lo;
         if (range < 24 || range < (hi >> 3))
             continue;
+#if P4G_FAST_QUALITY
+        int delta = ((ln + ls + lw + le) >> 2) - lm;
+        if (delta < 0) delta = -delta;
+        if (delta * 4 <= range) continue;
+#endif
         int gv = ln + ls - 2 * lm, gh = lw + le - 2 * lm;
         gv = gv < 0 ? -gv : gv;
         gh = gh < 0 ? -gh : gh;
         uint16_t across;
         if (gv >= gh) {   /* the edge runs along the row: blend with the row above or below */
             int dn = ln - lm, ds = ls - lm;
+#if P4G_FAST_QUALITY
+            across = (dn<0?-dn:dn) >= (ds<0?-ds:ds) ? n[x] : s[x];
+#else
             across = dn * dn >= ds * ds ? n[x] : s[x];
+#endif
         } else {
             int dw = lw - lm, de = le - lm;
+#if P4G_FAST_QUALITY
+            across = (dw<0?-dw:dw) >= (de<0?-de:de) ? c[x-1] : c[x+1];
+#else
             across = dw * dw >= de * de ? c[x - 1] : c[x + 1];
+#endif
         }
+#if P4G_FAST_QUALITY
+        int d=delta;
+#else
         int d = ((ln + ls + lw + le) >> 2) - lm;
         d = d < 0 ? -d : d;
+#endif
         /* d / range: 1/4 on a straight edge (one neighbour of four differs),
          * 1/2 on a 45-degree step, 3/4 on a corner that sticks out. Straight
          * edges are left exactly as they are; steps get up to 3/8 of the

@@ -186,6 +186,7 @@ void   e3d_destroy(e3d_t *e);
 unsigned e3d_tile_sram_mask(const e3d_t *e);
 int e3d_active_threads(const e3d_t *e);
 int e3d_tile_height(void);
+const char *e3d_simd_name(void);
 
 e3d_camera *e3d_cam(e3d_t *e);
 e3d_light  *e3d_light_get(e3d_t *e);
