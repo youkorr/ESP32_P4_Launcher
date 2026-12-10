@@ -1753,7 +1753,7 @@ E3D_FAST static void depth_gouraud_span(tile_t *tl,uint16_t *fb,int32_t *zb,uint
     int i=0;
     int floor=st!=NULL;
 #define P4G_SHADE(j) (bt?pack565_d(r,g,b,bt[(xs+(j))&3]):pack565(r,g,b))
-#define P4G_ADVANCE() do{w+=dw;r+=dr;g+=dg;b+=db;}while(0)
+#define P4G_ADVANCE() (w+=dw,r+=dr,g+=dg,b+=db)
     for(;i<n&&((uintptr_t)(zb+i)&15);i++,P4G_ADVANCE()){
         if(floor||w>zb[i]){zb[i]=w;if(floor)st[i]=1;fb[i]=P4G_SHADE(i);}
     }
