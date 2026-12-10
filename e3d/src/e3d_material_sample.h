@@ -23,8 +23,10 @@ static inline uint16_t p4g_material_lit(uint16_t c,unsigned l){
 static inline uint16_t p4g_material_sample(const e3d_material *m,unsigned mip,unsigned u,unsigned v){
     if(mip>=m->levels)mip=m->levels-1;
     unsigned w=m->width>>mip,h=m->height>>mip;
-    if(!w)w=1;if(!h)h=1;
-    if(u>255)u=255;if(v>255)v=255;
+    if (!w) w = 1;
+    if (!h) h = 1;
+    if (u > 255) u = 255;
+    if (v > 255) v = 255;
     unsigned x=u*(w-1),y=v*(h-1);
     const uint16_t *p=m->pixels[mip];
     if(m->filter==E3D_FILTER_NEAREST)return p[((y+127)/255)*w+(x+127)/255];
