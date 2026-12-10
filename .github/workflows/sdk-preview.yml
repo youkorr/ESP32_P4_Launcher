@@ -1,7 +1,7 @@
-name: ESP32-P4 3D SDK 0.5 vector depth validation
+name: ESP32-P4 3D SDK 0.6 direct HUD and color validation
 on:
   push:
-    branches: [sdk/esp32p4-3d-v0.5-preview]
+    branches: [sdk/esp32p4-3d-v0.6-preview]
   workflow_dispatch:
 permissions:
   contents: read
@@ -57,6 +57,6 @@ jobs:
           git rev-parse HEAD > /tmp/dist/ESP32-P4-3D-SDK/BUILD_REVISION.txt
       - uses: actions/upload-artifact@v4
         with:
-          name: ESP32-P4-3D-SDK-v0.5-preview
+          name: ESP32-P4-3D-SDK-v0.6-preview
           path: /tmp/dist/ESP32-P4-3D-SDK/
           if-no-files-found: error

@@ -30,13 +30,17 @@
 #include "e3d_mem.h"
 #include "e3d_simd.h"
 #include "e3d_material_sample.h"
+#include "e3d_dither_span.h"
 
 #define now_us     e3d_port_time_us
 #define alloc_sram e3d_port_alloc_sram
 #define alloc_fast e3d_port_alloc_any
 #define free_fast  e3d_port_free_aligned
 
-#define SRAM_CHUNKS  8             /* per thread: 8 x 6 KB */
+#ifndef E3D_SRAM_CHUNKS
+#define E3D_SRAM_CHUNKS 8
+#endif
+#define SRAM_CHUNKS E3D_SRAM_CHUNKS /* per thread; 128 x 36 bytes per chunk */
 #define SRAM_RESERVE (40 * 1024)
 #define DMA_RESERVE  (48 * 1024)   /* of that, DMA-capable: SD card transfers and Wi-Fi buffers */
 #define NEAR    2.0f               /* view-space x of the near plane */
@@ -1947,6 +1951,9 @@ E3D_FAST static void raster_tri(const e3d_t *e, const prim_t *p, tile_t *tl)
                                e->par.dither?k_bayer4[y&3]:NULL,xs);
             continue;
         }
+        if (e->par.dither && e->par.fast_dither &&
+            p4g_dither_span(fb,zb,mode==M_FLOOR?tl->s+row0+xs:NULL,n,w,dw,cr,cg,cb,sr,sg,sb2,k_bayer4[y&3],xs))
+            continue;
         if (e->par.dither) {
             const uint8_t *bt = k_bayer4[y & 3];
             if (mode == M_FLOOR) {
@@ -2465,6 +2472,11 @@ void e3d_end(e3d_t *e)
     e->st_frame.t_aa_us = e->aa_tiled ? (int)(local+t2-ta) : e->par.aa ? (int)(t2-ta) : 0;
     e->st_frame.t_aa_seam_us=e->aa_tiled?(int)(t2-ta):0;
     e->st_frame.simd_pixels=e->tile[0].simd_pixels+e->tile[1].simd_pixels;
+    for(int k=0;k<e->threads;k++){
+        const geo_t *g=&e->geo[k];
+        e->st_frame.prim_chunks+=(uint32_t)g->pool_used;
+        e->st_frame.prim_chunks_sram+=(uint32_t)(g->pool_used<g->npool_sram?g->pool_used:g->npool_sram);
+    }
     for (int k = 0; k < 2; k++) {
         e->st_frame.tris_drawn += e->geo[k].tris_drawn;
         e->st_frame.shadow_tris += e->geo[k].shadow_tris;

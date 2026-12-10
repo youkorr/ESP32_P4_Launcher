@@ -1,0 +1,8 @@
+# SDK 0.6 HD preview
+Based on 208391ab77332cc17198f8fe02041aed85147e0d. Preserve the visually approved 640x480 3D viewport, 800x480 output, FIT_ASPECT, 48x11 near hull and existing adaptive LOD, lighting and RGB565 ordered dither. AA is off, depth8 SIMD is off (measured slower); existing SIMD lighting/copy remain enabled. Short 600-race-frame benchmarks (not directly comparable to previous 2400-frame average).
+- 06 REF: same as 05 REF but 600 frames.
+- 06 COLOR: same plus opt-in exact span-bounded 4-pixel scalar unroll inspired by Claude-assisted commit a5e09cfddf1b32f992817bc7e9daad8fb56cd1e3 in youkorr/esphome_esp-video. No triangle-level heuristic or reduced precision.
+- 06 HUD: directly draws HUD in HD using logical coordinates. Text uses existing scaled font, fill and shade preserve original HD pixels; removes logical buffer and sample/expand. Translucent shading intentionally differs from old sampled-color approximation. No change to menu/touch logical coordinates.
+- 06 ALL: COLOR+HUD.
+- 06 MEM: ALL with 4-row tiles (35 KiB saved vs 8), 14 SRAM chunks/core ceiling instead of 8. Same reserve thresholds and progressive allocation, no guaranteed SRAM gain. More bands may increase geometry/bin work.
+Actual used peak primitive chunks, SRAM subset and tile_sram_mask in status. Compare 06 ALL vs REF first, COLOR and HUD isolate gains, MEM only if needed. No new firmware or compositor API needed. Host tests for exact safe-span dither and clipped 2D operations; hardware performance still unverified. Full fused SIMD shader and native DSI triple buffering remain separate future work.

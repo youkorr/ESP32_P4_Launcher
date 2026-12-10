@@ -47,3 +47,8 @@ target_include_directories(depth8_test PRIVATE e3d/include include e3d/src)
 target_compile_options(depth8_test PRIVATE -O2)
 target_link_libraries(depth8_test PRIVATE m)
 add_test(NAME depth8 COMMAND depth8_test)
+
+add_executable(fast2d_test tests/fast2d_test.c)
+target_include_directories(fast2d_test PRIVATE include e3d/src)
+target_compile_options(fast2d_test PRIVATE -O2)
+add_test(NAME fast2d COMMAND fast2d_test)

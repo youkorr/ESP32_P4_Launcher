@@ -158,6 +158,7 @@ typedef struct {
                                      colours; false (default): they get all fog */
     bool dither;                  /* ordered RGB565, opt-in */
     bool simd_raster;             /* opt-in exact 32-bit depth batches */
+    bool fast_dither;             /* opt-in exact safe-span unrolled scalar dither */
     uint8_t aa;                   /* 0 off, 1 frame AA, 2 tiled AA (fallback to 1) */
 } e3d_params;
 
@@ -219,6 +220,7 @@ typedef struct {
     int t_aa_us;                  /* included in raster; mode 2: max worker local time + seam wall time */
     int t_aa_seam_us;             /* tiled seam pass wall time */
     uint32_t simd_pixels;         /* candidate pixels processed in SIMD blocks */
+    uint32_t prim_chunks, prim_chunks_sram; /* used blocks in last frame */
 } e3d_stats;
 const e3d_stats *e3d_get_stats(e3d_t *e);
 
