@@ -2638,14 +2638,16 @@ void e3d_text_fast(uint16_t *pixels,int stride,int w,int h,int x,int y,const cha
         const uint8_t *g=font5x7[f-font_chars];
         for(int r=0;r<7;r++){
             int y0=y+r*scale,y1=y0+scale;
-            if(y0<0)y0=0;if(y1>h)y1=h;
+            if (y0 < 0) y0 = 0;
+            if (y1 > h) y1 = h;
             if(y0>=y1)continue;
             for(int c=0;c<5;){
                 if(!(g[r]&(0x10>>c))){c++;continue;}
                 int a=c++;
                 while(c<5&&(g[r]&(0x10>>c)))c++;
                 int x0=x+a*scale,x1=x+c*scale;
-                if(x0<0)x0=0;if(x1>w)x1=w;
+                if (x0 < 0) x0 = 0;
+                if (x1 > w) x1 = w;
                 if(x0>=x1)continue;
                 for(int yy=y0;yy<y1;yy++){
                     uint16_t *d=pixels+(size_t)yy*stride+x0;
