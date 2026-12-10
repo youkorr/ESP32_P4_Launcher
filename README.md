@@ -1,4 +1,4 @@
-# ESP32-P4 3D Graphics SDK — 0.1 preview
+# ESP32-P4 3D Graphics SDK — 0.2 experimental preview
 
 A neutral, source-based collaboration proposal for Gil Tal and Michael Blostien. This is a separate experimental SDK snapshot, not an official release or a replacement for the Launcher. e3d upstream revision: 208b41b2b46eb959c2e98f264c6b53ae3e537464. The engine is vendored with its upstream MIT license and notices intact. See docs/API.md, docs/BENCHMARKS.md, docs/INTEGRATION.md.
 
@@ -36,3 +36,6 @@ The sample renders into a buffer and logs a checksum; your board integration sup
 
 ## Status
 R13 reference scene was built and run on the contributor's P4 experimental Launcher. The new material API is a preview and not the same benchmarked binary. Explicit vertex UV, nearest and optional bilinear sampling, up to 4 supplied mip levels and emissive minimum lighting are implemented for the fast projected path. Near-plane/guard-band-clipped geometry currently falls back to original Gouraud. No PBR, transparency, general multi-light support or texture-specific SIMD claimed. See docs/INTEGRATION.md for validation gates. No official upstream approval implied.
+
+## 0.2 quality experiment
+See [quality API and limitations](docs/SDK02_QUALITY.md). SDK 0.1 remains a separate unchanged branch.

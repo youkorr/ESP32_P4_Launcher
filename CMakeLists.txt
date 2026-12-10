@@ -22,3 +22,7 @@ foreach(w 400 480)
     target_link_libraries(neon_r13_${w} PRIVATE p4g)
     add_test(NAME neon_r13_${w} COMMAND neon_r13_${w})
 endforeach()
+
+add_executable(quality_test tests/quality_test.c)
+target_link_libraries(quality_test PRIVATE p4g)
+add_test(NAME quality COMMAND quality_test)

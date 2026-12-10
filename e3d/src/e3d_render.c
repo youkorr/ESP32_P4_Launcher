@@ -514,7 +514,7 @@ static inline float ipow(float s, int n)
  * corner and used with any surface colour:
  *   colour = base * (ambient + kd * light) + ks * light
  * kd: diffuse (n.L), ks: Blinn-Phong highlight. */
-E3D_FAST static void light_terms(const e3d_t *e, const float p[3], const float n[3], float *kd, float *ks)
+E3D_FAST static void light_terms(const e3d_t *e, const float p[3], const float n[3], float *kd, float *ks, float specular)
 {
     /* in view space: the camera is at the origin */
     const float *lp = e->vlight;
@@ -531,7 +531,7 @@ E3D_FAST static void light_terms(const e3d_t *e, const float p[3], const float n
     norm3(H);
     float s = dot3(n, H);
     *kd = d * e->par.diffuse * (1.f / 255.f);
-    *ks = s <= 0.f ? 0.f : (e->shin_n ? ipow(s, e->shin_n) : powf(s, e->par.shininess)) * e->par.specular;
+    *ks = s <= 0.f ? 0.f : (e->shin_n ? ipow(s, e->shin_n) : powf(s, e->par.shininess)) * specular;
 }
 
 static inline void lit_color(const e3d_t *e, const float base[3], float kd, float ks, float out[3])
@@ -1159,7 +1159,7 @@ static bool light_batch_check(void (*light_batch)(const int16_t *, int16_t *, in
  * when the batch does not apply and corners are lit one by one: a scale that
  * is not uniform, or a shininess that is not a whole number */
 E3D_FAST static bool light_object(const e3d_t *e, geo_t *g, const e3d_mesh *mesh, const float nm[3][3], int16_t K[16],
-                                  bool back)
+                                  bool back, float specular)
 {
     if (!mesh->qn || !mesh->nnorm || !e->shin_n)
         return false;
@@ -1174,7 +1174,7 @@ E3D_FAST static bool light_object(const e3d_t *e, geo_t *g, const e3d_mesh *mesh
     const float lc[3] = { e->light.r, e->light.g, e->light.b };
     for (int c = 0; c < 3; c++) {
         K[9 + c] = sat16(lrintf(e->par.diffuse * (1.f / 255.f) * lc[c] * 2048.f));
-        K[12 + c] = sat16(lrintf(e->par.specular * lc[c] * 16.f));
+        K[12 + c] = sat16(lrintf(specular * lc[c] * 16.f));
     }
     K[15] = sat16(lrintf(e->par.ambient * 2048.f));
 
@@ -1286,7 +1286,8 @@ E3D_FAST static void draw_object(e3d_t *e, geo_t *g, const job_t *j)
     uint32_t tag = ++g->tag ? g->tag : ++g->tag;   /* lit-corner cache of this draw */
     int16_t K[16] __attribute__((aligned(16)));
     bool back = wire || (o->flags & E3D_DOUBLE_SIDED);   /* back faces drawn often enough to batch */
-    bool batch = !unlit && !flat && light_object(e, g, mesh, nm, K, back);
+    float specular = e->par.specular * ((o->flags & E3D_SATIN) ? 0.65f : 1.f);
+    bool batch = !unlit && !flat && light_object(e, g, mesh, nm, K, back, specular);
     int np = (mesh->nnorm + 7) & ~7;
 
     const uint8_t *cl = g->clip;
@@ -1343,7 +1344,7 @@ E3D_FAST static void draw_object(e3d_t *e, geo_t *g, const job_t *j)
             norm3(fn);
             float mid[3] = { (p0[0] + p1[0] + p2[0]) / 3.f, (p0[1] + p1[1] + p2[1]) / 3.f, (p0[2] + p1[2] + p2[2]) / 3.f };
             float kd, ks;
-            light_terms(e, mid, fn, &kd, &ks);
+            light_terms(e, mid, fn, &kd, &ks, specular);
             lit_color(e, base, kd, ks, v[0].c);
             memcpy(v[1].c, v[0].c, sizeof(v[0].c));
             memcpy(v[2].c, v[0].c, sizeof(v[0].c));
@@ -1360,7 +1361,7 @@ E3D_FAST static void draw_object(e3d_t *e, geo_t *g, const job_t *j)
                     for (int q = 0; q < 3; q++)
                         wn[q] = sign * (nm[q][0] * ln[0] + nm[q][1] * ln[1] + nm[q][2] * ln[2]);
                     norm3(wn);
-                    light_terms(e, g->vpos[mesh->nrm_vert[u]], wn, &kd, &ks);
+                    light_terms(e, g->vpos[mesh->nrm_vert[u]], wn, &kd, &ks, specular);
                     if (front) {
                         g->lt[u][0] = kd;
                         g->lt[u][1] = ks;

@@ -109,6 +109,7 @@ enum {
     E3D_FLAT         = 1u << 3,   /* one colour per triangle */
     E3D_WIRE         = 1u << 4,   /* edges only */
     E3D_HIDDEN       = 1u << 5,
+    E3D_SATIN        = 1u << 8,   /* preserve mesh RGB, soften highlights */
     E3D_TEXTURED     = 1u << 7,   /* R13 reference metal mode */
     E3D_UNLIT        = 1u << 6,   /* the triangle colours as they are */
 };
