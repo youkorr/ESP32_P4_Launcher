@@ -574,11 +574,12 @@ void lx_devlink_save_crash_report(void)
     /* Use the basename, never a path supplied by the app. Preserve earlier reports. */
     const char *base = strrchr(c.path, '/');
     base = base ? base + 1 : c.path;
+    const char *end = strrchr(base, '.');
+    if (!end || end == base) end = base + strlen(base);
     char name[49];
     size_t n = 0;
-    while (*base && n < sizeof(name) - 1) {
+    while (base < end && n < sizeof(name) - 1) {
         unsigned char ch = (unsigned char)*base++;
-        if (ch == '.') break;
         name[n++] = ((ch >= 'a' && ch <= 'z') || (ch >= 'A' && ch <= 'Z') ||
                      (ch >= '0' && ch <= '9') || ch == '-' || ch == '_') ? (char)ch : '_';
     }
