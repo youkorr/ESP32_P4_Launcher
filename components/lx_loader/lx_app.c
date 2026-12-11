@@ -93,7 +93,7 @@ static char                      s_handoff_error[192]; /* a hand-off target that
 static portMUX_TYPE              s_handoff_mux = portMUX_INITIALIZER_UNLOCKED;
 
 /* Survives a panic reboot so the next boot can say which app crashed and where. */
-#define CRASH_MAGIC 0xC0DEDEADu
+#define CRASH_MAGIC 0xC0DEDEA7u /* revised retained context layout */
 typedef struct { uint32_t magic; lx_app_crash_ctx_t ctx; } crash_rec_t;
 static __NOINIT_ATTR crash_rec_t s_crash_rec;
 static lx_app_crash_ctx_t s_last_crash;
@@ -572,12 +572,18 @@ esp_err_t lx_app_launch(const char *path, int argc, const char *const *argv,
     s_app = a;
     s_state = LX_APP_RUNNING;
 
-    s_crash_rec.magic = CRASH_MAGIC;
+    s_crash_rec.magic = 0;
     strlcpy(s_crash_rec.ctx.path, a->path, sizeof(s_crash_rec.ctx.path));
     s_crash_rec.ctx.exec_base = (uint32_t)(uintptr_t)a->exec;
     s_crash_rec.ctx.image_size = a->hdr.image_size + a->hdr.bss_size;
     s_crash_rec.ctx.fast_base = (uint32_t)(uintptr_t)a->fast_exec;
     s_crash_rec.ctx.fast_size = a->hdr.fast_image_size + a->hdr.fast_bss_size;
+    s_crash_rec.ctx.launch_internal = heap_caps_get_free_size(MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT);
+    s_crash_rec.ctx.launch_psram = heap_caps_get_free_size(MALLOC_CAP_SPIRAM);
+    s_crash_rec.ctx.launch_dma = heap_caps_get_free_size(MALLOC_CAP_INTERNAL | MALLOC_CAP_DMA);
+    s_crash_rec.ctx.graphics_on = graphics_on;
+    strlcpy(s_crash_rec.ctx.backend, backend, sizeof(s_crash_rec.ctx.backend));
+    s_crash_rec.magic = CRASH_MAGIC;
 
     watch_idle(false);
     a->task = xTaskCreateStaticPinnedToCore(app_task, "papp_main", stack / sizeof(StackType_t),
@@ -736,6 +742,7 @@ esp_err_t lx_app_init(lx_app_log_sink_t log_sink, lx_app_exit_cb_t exit_cb)
         (rr == ESP_RST_PANIC || rr == ESP_RST_INT_WDT || rr == ESP_RST_TASK_WDT || rr == ESP_RST_WDT)) {
         s_last_crash = s_crash_rec.ctx;
         s_last_crash.path[sizeof(s_last_crash.path) - 1] = 0;
+        s_last_crash.backend[sizeof(s_last_crash.backend) - 1] = 0;
         s_has_last_crash = true;
         ESP_LOGW(TAG, "previous reset: crash in %s (exec base 0x%08lx)", s_last_crash.path,
                  (unsigned long)s_last_crash.exec_base);

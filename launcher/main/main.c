@@ -109,6 +109,7 @@ static void sd_retry_task(void *arg)
         ESP_LOGW(TAG, "SD card still not mounted: %s", esp_err_to_name(err));
     }
     ESP_LOGI(TAG, "SD card mounted");
+    lx_devlink_save_crash_report();
     vTaskDelete(NULL);
 }
 
@@ -152,12 +153,12 @@ void app_main(void)
     if (bsp_audio_init() != ESP_OK)
         ESP_LOGW(TAG, "no audio");
 
-    if (bsp_sdcard_mount("/sd") != ESP_OK) {
-        ESP_LOGE(TAG, "no SD card — DevLink file commands will fail");
-        xTaskCreate(sd_retry_task, "sd_retry", 4096, NULL, 2, NULL);
-    }
+    bool sd_mounted = bsp_sdcard_mount("/sd") == ESP_OK;
+    if (!sd_mounted) ESP_LOGE(TAG, "no SD card — DevLink file commands will fail");
 
     ESP_ERROR_CHECK(lx_app_init(lx_devlink_app_log, on_app_exit));
+    if (sd_mounted) lx_devlink_save_crash_report();
+    else xTaskCreate(sd_retry_task, "sd_retry", 4096, NULL, 2, NULL);
     if (lx_input_init(on_system_input) != ESP_OK)
         ESP_LOGE(TAG, "input init failed — DevLink injection only");
     if (lx_net_init() != ESP_OK) ESP_LOGE(TAG, "network init failed");

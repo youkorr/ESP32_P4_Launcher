@@ -558,6 +558,105 @@ static void h_status(uint16_t seq)
     reply(DL_STATUS, seq, j.buf, j.len);
 }
 
+/* Only called after boot-time SD mount, never from a panic handler.
+ * Keep DevLink's existing crash command and flash dump untouched. */
+void lx_devlink_save_crash_report(void)
+{
+    static bool saved;
+    lx_app_crash_ctx_t c;
+    if (saved || !lx_app_last_crash(&c)) return;
+    const char *dir = "/sd/crash_reports";
+    if (mkdir(dir, 0775) != 0 && errno != EEXIST) {
+        ESP_LOGW(TAG, "crash report mkdir failed: %d", errno);
+        return;
+    }
+
+    /* Use the basename, never a path supplied by the app. Preserve earlier reports. */
+    const char *base = strrchr(c.path, '/');
+    base = base ? base + 1 : c.path;
+    char name[49];
+    size_t n = 0;
+    while (*base && n < sizeof(name) - 1) {
+        unsigned char ch = (unsigned char)*base++;
+        if (ch == '.') break;
+        name[n++] = ((ch >= 'a' && ch <= 'z') || (ch >= 'A' && ch <= 'Z') ||
+                     (ch >= '0' && ch <= '9') || ch == '-' || ch == '_') ? (char)ch : '_';
+    }
+    name[n] = 0;
+    if (!n) strcpy(name, "app");
+
+    char path[128], tmp[128];
+    struct stat st;
+    bool available = false;
+    for (unsigned i = 1; i <= 999; ++i) {
+        snprintf(path, sizeof(path), "%s/%s_crash_%03u.txt", dir, name, i);
+        if (stat(path, &st) != 0) {
+            if (errno == ENOENT) available = true;
+            break;
+        }
+    }
+    if (!available) {
+        ESP_LOGW(TAG, "no available crash report filename");
+        return;
+    }
+    snprintf(tmp, sizeof(tmp), "%s/.report.tmp", dir);
+    FILE *f = fopen(tmp, "w");
+    if (!f) {
+        ESP_LOGW(TAG, "crash report open failed: %d", errno);
+        return;
+    }
+
+    const esp_app_desc_t *desc = esp_app_get_description();
+    esp_reset_reason_t rr = esp_reset_reason();
+    const char *reason = rr == ESP_RST_PANIC ? "panic" :
+                         rr == ESP_RST_INT_WDT ? "interrupt watchdog" :
+                         rr == ESP_RST_TASK_WDT ? "task watchdog" : "watchdog";
+    fprintf(f, "Launcher app crash report\nFirmware: %s\nIDF: %s\nBoard: %s\n",
+            desc->version, esp_get_idf_version(), bsp_info()->name);
+    fprintf(f, "App: %s\nReset: %s (%d)\nGame Graphics: %s\nBackend: %s\n",
+            c.path, reason, (int)rr, c.graphics_on ? "ON" : "OFF", c.backend);
+    fprintf(f, "Memory at app launch (bytes; NOT at crash):\n"
+            "SRAM: %lu\nPSRAM: %lu\nInternal DMA: %lu\n",
+            (unsigned long)c.launch_internal, (unsigned long)c.launch_psram,
+            (unsigned long)c.launch_dma);
+    fprintf(f, "Image: 0x%08lx size %lu\nFAST: 0x%08lx size %lu\n",
+            (unsigned long)c.exec_base, (unsigned long)c.image_size,
+            (unsigned long)c.fast_base, (unsigned long)c.fast_size);
+#if CONFIG_ESP_COREDUMP_ENABLE_TO_FLASH
+    esp_core_dump_summary_t *sum = heap_caps_malloc(sizeof(*sum), MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+    if (!sum) sum = malloc(sizeof(*sum));
+    if (sum && esp_core_dump_image_check() == ESP_OK && esp_core_dump_get_summary(sum) == ESP_OK) {
+        fprintf(f, "Flash core dump (may predate this reset if no new dump was written):\n"
+                "Task: %.16s\nPC: 0x%08lx\nRA: 0x%08lx\nSP: 0x%08lx\n"
+                "mcause: 0x%08lx\nmtval: 0x%08lx\nStack words:",
+                sum->exc_task, (unsigned long)sum->exc_pc, (unsigned long)sum->ex_info.ra,
+                (unsigned long)sum->ex_info.sp, (unsigned long)sum->ex_info.mcause,
+                (unsigned long)sum->ex_info.mtval);
+        uint32_t words = sum->exc_bt_info.dump_size / 4;
+        for (uint32_t i = 0; i < words && i < 64; ++i) {
+            uint32_t w;
+            memcpy(&w, sum->exc_bt_info.stackdump + i * 4, 4);
+            fprintf(f, " %08lx", (unsigned long)w);
+        }
+        fputc('\n', f);
+    } else {
+        fprintf(f, "Flash core dump: unavailable\n");
+    }
+    free(sum);
+#else
+    fprintf(f, "Flash core dump: disabled in firmware\n");
+#endif
+    bool ok = !ferror(f);
+    if (fclose(f) != 0) ok = false;
+    if (ok && rename(tmp, path) == 0) {
+        saved = true;
+        ESP_LOGI(TAG, "saved crash report: %s", path);
+    } else {
+        unlink(tmp);
+        ESP_LOGW(TAG, "crash report write/rename failed");
+    }
+}
+
 static void h_crash(uint16_t seq)
 {
     jbuf_t j = { .buf = s_tx, .cap = DL_MAX_PAYLOAD };

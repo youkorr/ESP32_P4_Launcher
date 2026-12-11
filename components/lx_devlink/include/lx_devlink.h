@@ -18,6 +18,8 @@ extern "C" {
 /* First thing in app_main: keep the boot log for DL_BOOTLOG */
 void lx_devlink_early_init(void);
 esp_err_t lx_devlink_start(void);
+/* Once after lx_app_init and successful SD mount (also on delayed mount). */
+void lx_devlink_save_crash_report(void);
 /* Stops (true) and restarts (false) DevLink while an app has USB-C as a device of its own (lx_usbd). */
 void lx_devlink_pause(bool pause);
 /* DevLink over the network (TCP, CONFIG_LX_DEVLINK_TCP): switched on and off in Settings -> Wi-Fi,
