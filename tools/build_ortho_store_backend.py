@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Build the exact-version Store backend embedded in Ortho V5 firmware."""
+"""Build the exact-version Store backend embedded in Game Graphics firmware."""
 import argparse
 import importlib.util
 import os
@@ -28,7 +28,6 @@ def main():
     p = argparse.ArgumentParser()
     for arg in ("engine", "sdk", "launcher", "out"):
         p.add_argument("--"+arg, required=True, type=Path)
-    p.add_argument("--profile",choices=["standard","mid","hd"],default="standard")
     a = p.parse_args()
     engine, sdk, launcher, out = [getattr(a, k).resolve() for k in ("engine", "sdk", "launcher", "out")]
     verify(engine, ENGINE_REV)
@@ -50,9 +49,6 @@ def main():
         recipe.rounded(game, 16)
         recipe.lighting(game, 0.58, 0.80)
         recipe.quality(game, True)
-        from ortho_kart_resolution import patch
-        width,height={"standard":(400,240),"mid":(600,360),"hd":(800,480)}[a.profile]
-        patch(game,width,height,replace_once)
         m = game / "main.c"
         assert '.id = "giltal.spacekarting", .name = "Space Karting"' in m.read_text()
         # Isolate experimental records/settings; preserve installed Store data.
@@ -61,8 +57,7 @@ def main():
         replace_once(m, '        int64_t t4 = papp_time_us();', '        if (!g_icon) e3d_text(px, W, W, H, 5, H-9, "ORTHO SDK 09", 0x07E0, 1);\n        int64_t t4 = papp_time_us();')
         subprocess.run([sys.executable, str(game / "build.py")], env=env, check=True)
         result = work / "build/spacekarting/spacekarting.papp"
-        suffix="" if a.profile=="standard" else "_"+a.profile
-        target = out / ("ortho_store_karting"+suffix+".papp")
+        target = out / "ortho_store_karting.papp"
         shutil.copy2(result, target)
         assert 0 < target.stat().st_size < 1024 * 1024
         print("Built-in giltal.spacekarting 0.2.1", target.stat().st_size,

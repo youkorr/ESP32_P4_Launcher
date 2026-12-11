@@ -1,7 +1,7 @@
-name: Waveshare Ortho Graphics Control V5 - IDF 5.5.6
+name: Waveshare Game Graphics V6 - IDF 5.5.6
 on:
   push:
-    branches: [experimental/ortho-graphics-control-v5]
+    branches: [experimental/game-graphics-v6]
   workflow_dispatch:
 permissions:
   contents: read
@@ -44,9 +44,7 @@ jobs:
         shell: bash
         run: |
           . /opt/esp/idf/export.sh
-          for profile in standard mid hd; do
-            python tools/build_ortho_store_backend.py --engine /tmp/e3d --sdk /tmp/sdk09 --launcher "$GITHUB_WORKSPACE" --out "$GITHUB_WORKSPACE/components/lx_loader" --profile "$profile"
-          done
+          python tools/build_ortho_store_backend.py --engine /tmp/e3d --sdk /tmp/sdk09 --launcher "$GITHUB_WORKSPACE" --out "$GITHUB_WORKSPACE/components/lx_loader"
       - name: Prepare official Launcher with pinned Ortho V6
         shell: bash
         run: |
@@ -73,7 +71,7 @@ jobs:
           idf.py -B build_ortho size
           cd build_ortho
           mkdir -p ../../dist
-          python -m esptool --chip esp32p4 merge_bin -o ../../dist/launcher_${{ matrix.board }}_042_ortho_graphics_v5_full.bin @flash_args
+          python -m esptool --chip esp32p4 merge_bin -o ../../dist/launcher_${{ matrix.board }}_042_game_graphics_v6_full.bin @flash_args
           cp launcher_${{ matrix.board }}.bin launcher_${{ matrix.board }}.elf launcher_${{ matrix.board }}.map flasher_args.json ../../dist/
           cp ../sdkconfig.${{ matrix.board }} ../../dist/
           cd ../..
@@ -82,6 +80,6 @@ jobs:
           cp build/ortho_rtl/*.bin build/ortho_rtl/LICENCE.rtlwifi_firmware.txt build/ortho_rtl/README.md dist/realtek-firmware/
       - uses: actions/upload-artifact@v4
         with:
-          name: waveshare-ortho-graphics-control-v5
+          name: waveshare-game-graphics-v6
           path: dist/
           if-no-files-found: error

@@ -45,8 +45,7 @@ typedef struct {
 } lx_graphics_result_t;
 esp_err_t lx_comp_graphics_set(bool enabled,int filter);
 bool lx_comp_graphics_enabled(void);
-esp_err_t lx_comp_graphics_options(int resolution,bool fps,bool stats);
-int lx_comp_graphics_resolution(void);
+esp_err_t lx_comp_graphics_fps_set(bool fps);
 void lx_comp_graphics_result(bool enabled,lx_graphics_result_t *out);
 
 

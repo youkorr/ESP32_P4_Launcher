@@ -384,12 +384,12 @@ static lv_obj_t *make_icon(lv_obj_t *parent, const app_entry_t *e, int size)
 
 /* The Store's tile: first on the main page, not an app on the card */
 static app_entry_t s_store_tile = { .path = "store", .icon = "S:" STORE_ICON, .name = "Store", .id = "launcher.store" };
-static app_entry_t s_graphics_tile = {.path="ortho-graphics",.name="Ortho Graphics",.id="launcher.ortho.graphics"};
+static app_entry_t s_graphics_tile = {.path="game-graphics",.name="Game Graphics",.id="launcher.game.graphics"};
 static lv_obj_t *s_graphics_screen,*s_graphics_back,*s_graphics_mode,*s_graphics_filter_btn,*s_graphics_state,*s_graphics_summary,*s_graphics_filter_label;
 static bool s_graphics_enabled=true;
-static int s_graphics_filter=0,s_graphics_resolution=0;
-static bool s_graphics_fps=true,s_graphics_stats=true;
-static lv_obj_t *s_graphics_res_btn,*s_graphics_fps_btn,*s_graphics_stats_btn;
+static int s_graphics_filter=0;
+static bool s_graphics_fps=true;
+static lv_obj_t *s_graphics_fps_btn;
 static void graphics_open(void);
 static lv_obj_t *s_store_badge;         /* updates waiting, on the tile */
 static int s_badge_shown;
@@ -752,12 +752,7 @@ static void graphics_refresh(void)
     lv_label_set_text(s_graphics_state,s_graphics_enabled?"ON - Auto 3D for supported games":"OFF - Original game / Gil");
     lv_obj_set_style_text_color(s_graphics_state,s_graphics_enabled?C_GREEN:C_DIM,0);
     lv_label_set_text(s_graphics_filter_label,filters[s_graphics_filter]);
-    const char *res[]={"400x240","600x360","800x480"};
-    lv_label_set_text(lv_obj_get_child(s_graphics_res_btn,0),res[s_graphics_resolution]);
     lv_label_set_text(lv_obj_get_child(s_graphics_fps_btn,0),s_graphics_fps?"FPS ON":"FPS OFF");
-    lv_label_set_text(lv_obj_get_child(s_graphics_stats_btn,0),s_graphics_stats?"STATS ON":"STATS OFF");
-    if(s_graphics_enabled)lv_obj_remove_state(s_graphics_res_btn,LV_STATE_DISABLED);
-    else lv_obj_add_state(s_graphics_res_btn,LV_STATE_DISABLED);
     if(s_graphics_enabled)lv_obj_remove_state(s_graphics_filter_btn,LV_STATE_DISABLED);
     else lv_obj_add_state(s_graphics_filter_btn,LV_STATE_DISABLED);
     char summary[512];size_t used=0;summary[0]=0;
@@ -792,20 +787,18 @@ static void graphics_save(bool enabled,int filter)
 }
 static void graphics_toggle(lv_event_t *ev){(void)ev;graphics_save(!s_graphics_enabled,s_graphics_filter);}
 static void graphics_filter(lv_event_t *ev){(void)ev;if(s_graphics_enabled)graphics_save(true,(s_graphics_filter+1)%3);}
-static void graphics_options_save(int resolution,bool fps,bool stats)
+static void graphics_fps(lv_event_t *ev)
 {
-    if(lx_comp_graphics_options(resolution,fps,stats)!=ESP_OK)return;
-    s_graphics_resolution=resolution;s_graphics_fps=fps;s_graphics_stats=stats;
+    (void)ev;
+    bool enabled=!s_graphics_fps;
+    if(lx_comp_graphics_fps_set(enabled)!=ESP_OK)return;
+    s_graphics_fps=enabled;
     nvs_handle_t h;
     if(nvs_open("launcher",NVS_READWRITE,&h)==ESP_OK){
-        nvs_set_u8(h,"ortho_res5",resolution);nvs_set_u8(h,"ortho_fps5",fps);nvs_set_u8(h,"ortho_stats5",stats);
-        nvs_commit(h);nvs_close(h);
+        nvs_set_u8(h,"ortho_fps5",enabled);nvs_commit(h);nvs_close(h);
     }
     graphics_refresh();
 }
-static void graphics_res(lv_event_t *ev){(void)ev;if(s_graphics_enabled)graphics_options_save((s_graphics_resolution+1)%3,s_graphics_fps,s_graphics_stats);}
-static void graphics_fps(lv_event_t *ev){(void)ev;graphics_options_save(s_graphics_resolution,!s_graphics_fps,s_graphics_stats);}
-static void graphics_stats(lv_event_t *ev){(void)ev;graphics_options_save(s_graphics_resolution,s_graphics_fps,!s_graphics_stats);}
 static void graphics_close(lv_event_t *ev){(void)ev;show_home();}
 static void graphics_open(void)
 {
@@ -814,7 +807,7 @@ static void graphics_open(void)
     if(s_focused)lv_obj_remove_state(s_focused,LV_STATE_FOCUSED);
     lv_screen_load(s_graphics_screen);
     focus_clear_list();focus_add(s_graphics_back);focus_add(s_graphics_mode);focus_add(s_graphics_filter_btn);
-    focus_add(s_graphics_res_btn);focus_add(s_graphics_fps_btn);focus_add(s_graphics_stats_btn);
+    focus_add(s_graphics_fps_btn);
     focus_set(s_graphics_mode);
 }
 static lv_obj_t *graphics_button(lv_obj_t *parent,int x,int y,int w,int h,const char *name,lv_event_cb_t cb)
@@ -832,22 +825,20 @@ static void graphics_build(void)
     lv_obj_set_style_bg_grad_color(s_graphics_screen,C_BG_BOTTOM,0);
     lv_obj_set_style_bg_grad_dir(s_graphics_screen,LV_GRAD_DIR_VER,0);
     s_graphics_back=graphics_button(s_graphics_screen,16,14,56,56,LV_SYMBOL_LEFT,graphics_close);
-    lv_obj_set_pos(label(s_graphics_screen,&lv_font_montserrat_28,C_TEXT,"ORTHO GRAPHICS V5 - 3D"),92,22);
+    lv_obj_set_pos(label(s_graphics_screen,&lv_font_montserrat_28,C_TEXT,"GAME GRAPHICS"),92,22);
     lv_obj_t *p=panel(s_graphics_screen,24,84,752+s_dx,180,14);
     s_graphics_state=label(p,&lv_font_montserrat_24,C_TEXT,"");lv_obj_set_pos(s_graphics_state,16,12);
     s_graphics_mode=graphics_button(p,16,56,330+s_dx/2,52,"Switch ON / OFF",graphics_toggle);
     s_graphics_filter_btn=graphics_button(p,360+s_dx/2,56,350+s_dx/2,52,"Auto 3D (recommended)",graphics_filter);
     s_graphics_filter_label=lv_obj_get_child(s_graphics_filter_btn,0);
-    s_graphics_res_btn=graphics_button(p,16,112,220+s_dx/3,48,"400x240",graphics_res);
-    s_graphics_fps_btn=graphics_button(p,248+s_dx/3,112,220+s_dx/3,48,"FPS ON",graphics_fps);
-    s_graphics_stats_btn=graphics_button(p,480+2*s_dx/3,112,230+s_dx/3,48,"STATS ON",graphics_stats);
+    s_graphics_fps_btn=graphics_button(p,16,112,710+s_dx,48,"FPS ON",graphics_fps);
     lv_obj_t *q=panel(s_graphics_screen,24,276,752+s_dx,142+s_dy,14);
     lv_obj_set_pos(label(q,&lv_font_montserrat_20,C_ACCENT,"Last game sessions (panel submissions)"),16,10);
     s_graphics_summary=label(q,&lv_font_montserrat_14,C_TEXT,"");lv_obj_set_pos(s_graphics_summary,16,36);
     lv_obj_t *note=label(s_graphics_screen,&lv_font_montserrat_14,C_DIM,
-        "Store Karting 0.2.1: 3D resolution applies when ON.\n"
-        "Select + Y: BMP screenshot. CSV: /sd/ortho_v5_on/off_fN_WxH.csv.\n"
-        "Other games retain original resolution; overlay uses panel FPS.");
+        "Store Karting 0.2.1: ON = SDK 0.9, OFF = original.\n"
+        "Select + Y: BMP screenshot. CSV: /sd/game_graphics_v6_on/off_fN_WxH.csv.\n"
+        "Native game resolution preserved. FPS overlay independent.");
     lv_obj_set_pos(note,24,422+s_dy);lv_obj_set_style_text_line_space(note,4,0);
 }
 static void refresh_home(void)
@@ -3728,14 +3719,12 @@ esp_err_t home_start(void)
         if (nvs_get_u8(h, "devapps", &v) == ESP_OK) s_show_dev = v;
         if(nvs_get_u8(h,"ortho_on",&v)==ESP_OK)s_graphics_enabled=v!=0;
         if(nvs_get_u8(h,"ortho_fx5",&v)==ESP_OK&&v<=2)s_graphics_filter=v;
-        if(nvs_get_u8(h,"ortho_res5",&v)==ESP_OK&&v<=2)s_graphics_resolution=v;
         if(nvs_get_u8(h,"ortho_fps5",&v)==ESP_OK)s_graphics_fps=v!=0;
-        if(nvs_get_u8(h,"ortho_stats5",&v)==ESP_OK)s_graphics_stats=v!=0;
         nvs_close(h);
     }
 
     (void)lx_comp_graphics_set(s_graphics_enabled,s_graphics_filter);
-    (void)lx_comp_graphics_options(s_graphics_resolution,s_graphics_fps,s_graphics_stats);
+    (void)lx_comp_graphics_fps_set(s_graphics_fps);
     temperature_sensor_config_t tc = TEMPERATURE_SENSOR_CONFIG_DEFAULT(10, 80);
     if (temperature_sensor_install(&tc, &s_tsens) == ESP_OK) temperature_sensor_enable(s_tsens);
     else s_tsens = NULL;
