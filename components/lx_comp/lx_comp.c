@@ -10,8 +10,6 @@
 #include "ortho_graphics_ab.h"
 #include "ortho_fx.h"
 #include "ortho_overlay.h"
-#include "freertos/task.h"
-#include "freertos/idf_additions.h"
 
 #include <stdio.h>
 #include <stdlib.h>
@@ -24,6 +22,8 @@
 #include "esp_log.h"
 #include "esp_timer.h"
 #include "freertos/FreeRTOS.h"
+#include "freertos/task.h"
+#include "freertos/idf_additions.h"
 #include "freertos/semphr.h"
 
 static const char *TAG = "lx_comp";
