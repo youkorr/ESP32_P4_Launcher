@@ -1,7 +1,7 @@
-name: Waveshare Ortho Graphics Control V2 - IDF 5.5.6
+name: Waveshare Ortho Graphics Control V3 - IDF 5.5.6
 on:
   push:
-    branches: [experimental/ortho-graphics-control-v2]
+    branches: [experimental/ortho-graphics-control-v3]
   workflow_dispatch:
 permissions:
   contents: read
@@ -23,6 +23,8 @@ jobs:
         run: |
           cc -std=c11 -O2 -Wall -Wextra -Werror -Icomponents/lx_comp tools/test_ortho_graphics_ab.c -o /tmp/test_graphics
           /tmp/test_graphics
+          cc -std=c11 -O2 -Wall -Wextra -Werror -Icomponents/lx_loader tools/test_ortho_backend.c -o /tmp/test_backend
+          /tmp/test_backend
       - name: Prepare official Launcher with pinned Ortho V6
         shell: bash
         run: |
@@ -49,7 +51,7 @@ jobs:
           idf.py -B build_ortho size
           cd build_ortho
           mkdir -p ../../dist
-          python -m esptool --chip esp32p4 merge_bin -o ../../dist/launcher_${{ matrix.board }}_042_ortho_graphics_v2_full.bin @flash_args
+          python -m esptool --chip esp32p4 merge_bin -o ../../dist/launcher_${{ matrix.board }}_042_ortho_graphics_v3_full.bin @flash_args
           cp launcher_${{ matrix.board }}.bin launcher_${{ matrix.board }}.elf launcher_${{ matrix.board }}.map flasher_args.json ../../dist/
           cp ../sdkconfig.${{ matrix.board }} ../../dist/
           cd ../..
@@ -58,6 +60,34 @@ jobs:
           cp build/ortho_rtl/*.bin build/ortho_rtl/LICENCE.rtlwifi_firmware.txt build/ortho_rtl/README.md dist/realtek-firmware/
       - uses: actions/upload-artifact@v4
         with:
-          name: waveshare-ortho-graphics-control-v2
+          name: waveshare-ortho-graphics-control-v3
           path: dist/
+          if-no-files-found: error
+  karting-ab:
+    runs-on: ubuntu-latest
+    container:
+      image: espressif/idf:v5.5.6
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v4
+      - name: Fetch exact 3D source and SDK revisions
+        shell: bash
+        run: |
+          git config --global --add safe.directory "$GITHUB_WORKSPACE"
+          git init /tmp/e3d
+          git -C /tmp/e3d fetch --depth=1 https://github.com/giltal/ESP32_P4_3D_Engine.git 208b41b2b46eb959c2e98f264c6b53ae3e537464
+          git -C /tmp/e3d checkout --detach FETCH_HEAD
+          git -C /tmp/e3d submodule update --init --recursive
+          git init /tmp/sdk09
+          git -C /tmp/sdk09 fetch --depth=1 https://github.com/youkorr/esphome_esp-video.git ec099bdf9523aa03a29b72deead5ef8f5ae300e2
+          git -C /tmp/sdk09 checkout --detach FETCH_HEAD
+      - name: Build original and Ortho renderer pair
+        shell: bash
+        run: |
+          . /opt/esp/idf/export.sh
+          python tools/build_ortho_karting_ab.py --engine /tmp/e3d --sdk /tmp/sdk09 --launcher "$GITHUB_WORKSPACE" --out "$GITHUB_WORKSPACE/dist-ab"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: spacekarting-ortho-ab-SDcard
+          path: dist-ab/
           if-no-files-found: error

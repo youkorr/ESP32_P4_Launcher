@@ -43,6 +43,7 @@ typedef struct {
     uint32_t fx_frames,fx_skips;
 } lx_graphics_result_t;
 esp_err_t lx_comp_graphics_set(bool enabled,int filter);
+bool lx_comp_graphics_enabled(void);
 void lx_comp_graphics_result(bool enabled,lx_graphics_result_t *out);
 
 

@@ -15,6 +15,8 @@
  * wherever the alias lands instead of assuming 0x4A000000.
  */
 #include "lx_app.h"
+#include "lx_comp.h"
+#include "ortho_backend.h"
 #include "lx_services.h"
 #include "lx_common.h"
 #include "papp_abi.h"
@@ -498,8 +500,28 @@ esp_err_t lx_app_launch(const char *path, int argc, const char *const *argv,
     if (!a) return fail(err, err_len, ESP_ERR_NO_MEM, "out of memory");
     strlcpy(a->path, path, sizeof(a->path));
 
-    FILE *f = fopen(path, "rb");
-    if (!f) { free(a); return fail(err, err_len, ESP_ERR_NOT_FOUND, "cannot open %s", path); }
+    /* Optional paired backend: only an explicit sibling .papp.ortho file
+     * qualifies. Store titles with no companion continue untouched. Keep
+     * logical argv[0], app path, saves and crash recovery unchanged. */
+    char alternate[180];
+    const char *image=path;
+    if(lx_comp_graphics_enabled()&&ortho_backend_path(path,alternate,sizeof(alternate))){
+        FILE *probe=fopen(alternate,"rb");
+        if(probe){
+            fclose(probe);
+            papp_manifest_t original,paired;
+            if(lx_app_read_manifest(path,&original)!=ESP_OK||
+               lx_app_read_manifest(alternate,&paired)!=ESP_OK||
+               !ortho_backend_match(original.id,original.version,paired.id,paired.version)){
+                free(a);
+                return fail(err,err_len,ESP_ERR_INVALID_ARG,"Ortho backend manifest mismatch; switch OFF");
+            }
+            image=alternate;
+            ESP_LOGI(TAG,"Ortho 3D backend: %s",image);
+        }else ESP_LOGI(TAG,"Ortho enabled: no paired 3D backend for %s",path);
+    }
+    FILE *f = fopen(image, "rb");
+    if (!f) { free(a); return fail(err, err_len, ESP_ERR_NOT_FOUND, "cannot open %s", image); }
     void *iobuf = lx_file_fast_io(f);
     esp_err_t e = load_image(a, f, err, err_len);
     fclose(f);

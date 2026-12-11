@@ -104,7 +104,7 @@ static bool strip_init(void)
 }
 static lx_surface_t *s_surface;           /* v1: one surface at a time */
 static bool s_graphics_on=true;
-static int s_graphics_filter=1;
+static int s_graphics_filter=0;
 static lx_graphics_result_t s_graphics_last[2];
 #define PANEL_MAX_FBS 3
 static bool s_fb_clean[PANEL_MAX_FBS];    /* black outside surface rect */
@@ -200,6 +200,14 @@ esp_err_t lx_comp_graphics_set(bool enabled,int filter)
     if(!s_surface){s_graphics_on=enabled;s_graphics_filter=filter;err=ESP_OK;}
     xSemaphoreGive(s_lock);
     return err;
+}
+bool lx_comp_graphics_enabled(void)
+{
+    if(!s_lock)return false;
+    xSemaphoreTake(s_lock,portMAX_DELAY);
+    bool enabled=s_graphics_on;
+    xSemaphoreGive(s_lock);
+    return enabled;
 }
 void lx_comp_graphics_result(bool enabled,lx_graphics_result_t *out)
 {
@@ -309,7 +317,7 @@ static void game60_save(lx_surface_t *s)
 {
     if (!s->report || !s->report_count || !bsp_sdcard_mounted()) return;
     char path[80];
-    snprintf(path,sizeof(path),"/sd/ortho_v2_%s_f%d_%dx%d.csv",s->ortho?"on":"off",s->filter,s->w,s->h);
+    snprintf(path,sizeof(path),"/sd/ortho_v3_%s_f%d_%dx%d.csv",s->ortho?"on":"off",s->filter,s->w,s->h);
     FILE *f=fopen(path,"w");
     if(!f){ ESP_LOGW(TAG,"Game60 cannot write %s",path); return; }
     fprintf(f,"elapsed_ms,interval_us,submitted,errors,fps,ppa_us,wait_us,copy_us,submit_us,internal_bytes,largest_bytes,psram_bytes,filter_us,dma_bytes,fx_frames,fx_skips,fx_changed_pixels\n");
@@ -1112,7 +1120,7 @@ esp_err_t lx_comp_screenshot(char *path, size_t len)
     struct stat st;
     mkdir("/sd/screenshots", 0775);
     for (int i = 1; i < 1000; i++) {
-        snprintf(name, sizeof(name), "/sd/screenshots/v2_%s_f%d_%03d.bmp", s_graphics_on?"on":"off", s_graphics_on?s_graphics_filter:0, i);
+        snprintf(name, sizeof(name), "/sd/screenshots/v3_%s_f%d_%03d.bmp", s_graphics_on?"on":"off", s_graphics_on?s_graphics_filter:0, i);
         if (stat(name, &st) != 0) break;
     }
     uint16_t *row = heap_caps_calloc(1, stride, MALLOC_CAP_SPIRAM);
