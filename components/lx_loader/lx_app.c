@@ -17,6 +17,11 @@
 #include "lx_app.h"
 #include "lx_comp.h"
 #include "ortho_backend.h"
+#include "ortho_store.h"
+extern const uint8_t ortho_kart_start[] asm("_binary_ortho_store_karting_papp_start");
+extern const uint8_t ortho_kart_end[] asm("_binary_ortho_store_karting_papp_end");
+static char s_graphics_backend[2][80];
+const char *lx_app_graphics_backend(bool enabled){return s_graphics_backend[enabled?1:0];}
 #include "lx_services.h"
 #include "lx_common.h"
 #include "papp_abi.h"
@@ -225,11 +230,11 @@ static void app_free(app_t *a)
     free(a);
 }
 
-static esp_err_t load_image(app_t *a, FILE *f, char *err, size_t err_len)
+static esp_err_t load_image(app_t *a, ortho_image_reader_t *reader, char *err, size_t err_len)
 {
     papp2_header_t *h = &a->hdr;
 
-    if (fread(h, 1, sizeof(*h), f) != sizeof(*h))
+    if (ortho_image_read(reader,h,sizeof(*h)) != sizeof(*h))
         return fail(err, err_len, ESP_ERR_INVALID_SIZE, "file too short");
     if (h->magic != PAPP2_MAGIC)
         return fail(err, err_len, ESP_ERR_INVALID_ARG, "not a PAPP v2 image (magic %08lx)",
@@ -261,8 +266,8 @@ static esp_err_t load_image(app_t *a, FILE *f, char *err, size_t err_len)
     a->fast_buf = a->fast_sram ? a->fast_sram : a->buf + slow_total;
 
     int64_t t0 = esp_timer_get_time();
-    if (fread(a->buf, 1, h->image_size, f) != h->image_size ||
-        fread(a->fast_buf, 1, h->fast_image_size, f) != h->fast_image_size)
+    if (ortho_image_read(reader,a->buf,h->image_size) != h->image_size ||
+        ortho_image_read(reader,a->fast_buf,h->fast_image_size) != h->fast_image_size)
         return fail(err, err_len, ESP_ERR_INVALID_SIZE, "short read on image");
     memset(a->buf + h->image_size, 0, slow_total - h->image_size);
     if (fast_total) memset(a->fast_buf + h->fast_image_size, 0, fast_total - h->fast_image_size);
@@ -308,7 +313,7 @@ static esp_err_t load_image(app_t *a, FILE *f, char *err, size_t err_len)
     for (uint32_t done = 0; done < h->relocs_count;) {
         uint32_t n = h->relocs_count - done;
         if (n > BATCH) n = BATCH;
-        if (fread(batch, sizeof(papp2_reloc_t), n, f) != n) {
+        if (ortho_image_read(reader,batch,sizeof(papp2_reloc_t)*n) != sizeof(papp2_reloc_t)*n) {
             free(batch);
             return fail(err, err_len, ESP_ERR_INVALID_SIZE, "short read on relocations");
         }
@@ -380,7 +385,8 @@ static void module_load_task(void *p)
         if (!f) j->e = fail(j->err, j->err_len, ESP_ERR_NOT_FOUND, "cannot open %s", j->path);
         else {
             void *iobuf = lx_file_fast_io(f);
-            j->e = load_image(a, f, j->err, j->err_len);
+            ortho_image_reader_t reader = {.file=f};
+            j->e = load_image(a, &reader, j->err, j->err_len);
             fclose(f);
             heap_caps_free(iobuf);
         }
@@ -500,35 +506,50 @@ esp_err_t lx_app_launch(const char *path, int argc, const char *const *argv,
     if (!a) return fail(err, err_len, ESP_ERR_NO_MEM, "out of memory");
     strlcpy(a->path, path, sizeof(a->path));
 
-    /* Optional paired backend: only an explicit sibling .papp.ortho file
-     * qualifies. Store titles with no companion continue untouched. Keep
-     * logical argv[0], app path, saves and crash recovery unchanged. */
+    /* Firmware-bundled exact-version backend; never write the Store PAPP. */
+    bool graphics_on=lx_comp_graphics_enabled();
+    papp_manifest_t original;
+    bool known=lx_app_read_manifest(path,&original)==ESP_OK;
+    bool builtin=known&&ortho_store_karting(graphics_on,original.id,original.version);
+    const char *backend=graphics_on?"original (no 3D match)":"original";
     char alternate[180];
     const char *image=path;
-    if(lx_comp_graphics_enabled()&&ortho_backend_path(path,alternate,sizeof(alternate))){
+    if(builtin){
+        backend="SDK 0.9 built-in";
+        ESP_LOGI(TAG,"Ortho built-in 3D: %s v%s",original.id,original.version);
+    }else if(graphics_on&&ortho_backend_path(path,alternate,sizeof(alternate))){
         FILE *probe=fopen(alternate,"rb");
         if(probe){
             fclose(probe);
-            papp_manifest_t original,paired;
-            if(lx_app_read_manifest(path,&original)!=ESP_OK||
-               lx_app_read_manifest(alternate,&paired)!=ESP_OK||
-               !ortho_backend_match(original.id,original.version,paired.id,paired.version)){
-                free(a);
-                return fail(err,err_len,ESP_ERR_INVALID_ARG,"Ortho backend manifest mismatch; switch OFF");
-            }
-            image=alternate;
-            ESP_LOGI(TAG,"Ortho 3D backend: %s",image);
-        }else ESP_LOGI(TAG,"Ortho enabled: no paired 3D backend for %s",path);
+            papp_manifest_t paired;
+            if(known&&lx_app_read_manifest(alternate,&paired)==ESP_OK&&
+                ortho_backend_match(original.id,original.version,paired.id,paired.version)){
+                image=alternate;backend="paired 3D";
+            }else ESP_LOGW(TAG,"Ortho companion mismatch; using original");
+        }
     }
-    FILE *f = fopen(image, "rb");
-    if (!f) { free(a); return fail(err, err_len, ESP_ERR_NOT_FOUND, "cannot open %s", image); }
-    void *iobuf = lx_file_fast_io(f);
-    esp_err_t e = load_image(a, f, err, err_len);
-    fclose(f);
+    FILE *f=NULL;
+    void *iobuf=NULL;
+    ortho_image_reader_t reader={0};
+    if(builtin){
+        reader.data=ortho_kart_start;
+        reader.size=(size_t)((uintptr_t)ortho_kart_end-(uintptr_t)ortho_kart_start);
+    }else{
+        f=fopen(image,"rb");
+        if(!f){free(a);return fail(err,err_len,ESP_ERR_NOT_FOUND,"cannot open %s",image);}
+        iobuf=lx_file_fast_io(f);reader.file=f;
+    }
+    esp_err_t e=load_image(a,&reader,err,err_len);
+    if(f)fclose(f);
     heap_caps_free(iobuf);
-    if (e != ESP_OK) { app_free(a); return e; }
+    if(e!=ESP_OK){app_free(a);return e;}
 
     const papp_manifest_t *mf = app_manifest(a);
+    if(builtin&&(!mf||!memchr(mf->id,0,sizeof(mf->id))||
+        !memchr(mf->version,0,sizeof(mf->version))||
+        !ortho_backend_match(original.id,original.version,mf->id,mf->version))){
+        app_free(a);return fail(err,err_len,ESP_ERR_INVALID_ARG,"Built-in Ortho identity mismatch; switch OFF");
+    }
     uint32_t stack = (mf && mf->main_stack) ? mf->main_stack : DEFAULT_STACK;
     bool psram_stack = stack > MAX_INTERNAL_STACK || (mf && (mf->flags & PAPP_MF_STACK_PSRAM));
     if (mf) ESP_LOGI(TAG, "app '%s' (%s) v%s, stack %lu (%s)", mf->name, mf->id, mf->version,
@@ -542,6 +563,9 @@ esp_err_t lx_app_launch(const char *path, int argc, const char *const *argv,
         return fail(err, err_len, ESP_ERR_NO_MEM, "no memory for app stack (%lu bytes)", (unsigned long)stack);
     }
 
+    snprintf(s_graphics_backend[graphics_on?1:0],sizeof(s_graphics_backend[0]),
+             "%.32s: %s",known?original.name:"App",backend);
+    ESP_LOGI(TAG,"Graphics backend: %s",backend);
     lx_svc_begin_run();
     s_run++;
     snprintf(s_cur_path, sizeof(s_cur_path), "%s", a->path);

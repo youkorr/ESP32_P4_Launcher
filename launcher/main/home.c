@@ -746,8 +746,8 @@ static void build_home(void)
 
 static void graphics_refresh(void)
 {
-    const char *filters[]={"3D only (recommended)","2D edge AA (slow)","2D quality (slow)"};
-    lv_label_set_text(s_graphics_state,s_graphics_enabled?"ON - 3D backend if installed":"OFF - Original game / Gil");
+    const char *filters[]={"Auto 3D (recommended)","2D edge AA (slow)","2D quality (slow)"};
+    lv_label_set_text(s_graphics_state,s_graphics_enabled?"ON - Auto 3D for supported games":"OFF - Original game / Gil");
     lv_obj_set_style_text_color(s_graphics_state,s_graphics_enabled?C_GREEN:C_DIM,0);
     lv_label_set_text(s_graphics_filter_label,filters[s_graphics_filter]);
     if(s_graphics_enabled)lv_obj_remove_state(s_graphics_filter_btn,LV_STATE_DISABLED);
@@ -758,11 +758,11 @@ static void graphics_refresh(void)
         int n;
         if(!r.valid)n=snprintf(summary+used,sizeof(summary)-used,"%s: no session yet\n",i?"ON":"OFF");
         else n=snprintf(summary+used,sizeof(summary)-used,
-             "%s %dx%d (filter %d): %.2f fps, %lu errors\n"
+             "%s %dx%d (F%d): %.2f fps, %lu errors | %s\n"
              "  SRAM %lu KB | DMA %lu KB | PSRAM %.1f MB | FX %.2f ms\n"
              "  FX frames %lu | skips %lu | changed %.1f%%\n",
              i?"ON":"OFF",r.w,r.h,r.filter,r.elapsed_us&&r.frames>1?(double)(r.frames-1)*1000000.0/r.elapsed_us:0.0,
-             (unsigned long)r.errors,(unsigned long)(r.internal/1024),(unsigned long)(r.dma/1024),
+             (unsigned long)r.errors,lx_app_graphics_backend(i!=0),(unsigned long)(r.internal/1024),(unsigned long)(r.dma/1024),
              r.psram/1048576.0,r.frames?(double)r.filter_us/r.frames/1000.0:0.0,
              (unsigned long)r.fx_frames,(unsigned long)r.fx_skips,
              r.fx_frames&&r.w&&r.h?100.0*r.fx_changed/((double)r.fx_frames*r.w*r.h):0.0);
@@ -778,7 +778,7 @@ static void graphics_save(bool enabled,int filter)
     nvs_handle_t h;
     if(nvs_open("launcher",NVS_READWRITE,&h)==ESP_OK){
         nvs_set_u8(h,"ortho_on",enabled);
-        nvs_set_u8(h,"ortho_fx3",(uint8_t)filter);
+        nvs_set_u8(h,"ortho_fx4",(uint8_t)filter);
         nvs_commit(h);nvs_close(h);
     }
     graphics_refresh();
@@ -810,19 +810,19 @@ static void graphics_build(void)
     lv_obj_set_style_bg_grad_color(s_graphics_screen,C_BG_BOTTOM,0);
     lv_obj_set_style_bg_grad_dir(s_graphics_screen,LV_GRAD_DIR_VER,0);
     s_graphics_back=graphics_button(s_graphics_screen,16,14,56,56,LV_SYMBOL_LEFT,graphics_close);
-    lv_obj_set_pos(label(s_graphics_screen,&lv_font_montserrat_28,C_TEXT,"ORTHO GRAPHICS V3 - 3D"),92,22);
+    lv_obj_set_pos(label(s_graphics_screen,&lv_font_montserrat_28,C_TEXT,"ORTHO GRAPHICS V4 - 3D"),92,22);
     lv_obj_t *p=panel(s_graphics_screen,24,84,752+s_dx,142,14);
     s_graphics_state=label(p,&lv_font_montserrat_24,C_TEXT,"");lv_obj_set_pos(s_graphics_state,16,12);
     s_graphics_mode=graphics_button(p,16,56,330+s_dx/2,52,"Switch ON / OFF",graphics_toggle);
-    s_graphics_filter_btn=graphics_button(p,360+s_dx/2,56,350+s_dx/2,52,"3D only (recommended)",graphics_filter);
+    s_graphics_filter_btn=graphics_button(p,360+s_dx/2,56,350+s_dx/2,52,"Auto 3D (recommended)",graphics_filter);
     s_graphics_filter_label=lv_obj_get_child(s_graphics_filter_btn,0);
     lv_obj_t *q=panel(s_graphics_screen,24,238,752+s_dx,150+s_dy,14);
     lv_obj_set_pos(label(q,&lv_font_montserrat_20,C_ACCENT,"Last game sessions (panel submissions)"),16,10);
     s_graphics_summary=label(q,&lv_font_montserrat_14,C_TEXT,"");lv_obj_set_pos(s_graphics_summary,16,36);
     lv_obj_t *note=label(s_graphics_screen,&lv_font_montserrat_14,C_DIM,
-        "Test Space Karting A/B: OFF = Gil, ON = SDK 0.9. Keep 3D only.\n"
-        "Select + Y: BMP screenshot. CSV: /sd/ortho_v3_on/off_fN_WxH.csv.\n"
-        "Other games need an installed compatible backend. RX and BT unchanged.");
+        "Store Karting v0.2.1: OFF = Gil, ON = built-in SDK 0.9.\n"
+        "Select + Y: BMP screenshot. CSV: /sd/ortho_v4_on/off_fN_WxH.csv.\n"
+        "Unmatched games retain original 3D. Optional 2D FX. RX and BT unchanged.");
     lv_obj_set_pos(note,24,396+s_dy);lv_obj_set_style_text_line_space(note,4,0);
 }
 static void refresh_home(void)
@@ -3702,7 +3702,7 @@ esp_err_t home_start(void)
         if (nvs_get_u8(h, "bright", &v) == ESP_OK) s_brightness = v;
         if (nvs_get_u8(h, "devapps", &v) == ESP_OK) s_show_dev = v;
         if(nvs_get_u8(h,"ortho_on",&v)==ESP_OK)s_graphics_enabled=v!=0;
-        if(nvs_get_u8(h,"ortho_fx3",&v)==ESP_OK&&v<=2)s_graphics_filter=v;
+        if(nvs_get_u8(h,"ortho_fx4",&v)==ESP_OK&&v<=2)s_graphics_filter=v;
         nvs_close(h);
     }
 

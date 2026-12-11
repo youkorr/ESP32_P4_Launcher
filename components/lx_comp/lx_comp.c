@@ -317,7 +317,7 @@ static void game60_save(lx_surface_t *s)
 {
     if (!s->report || !s->report_count || !bsp_sdcard_mounted()) return;
     char path[80];
-    snprintf(path,sizeof(path),"/sd/ortho_v3_%s_f%d_%dx%d.csv",s->ortho?"on":"off",s->filter,s->w,s->h);
+    snprintf(path,sizeof(path),"/sd/ortho_v4_%s_f%d_%dx%d.csv",s->ortho?"on":"off",s->filter,s->w,s->h);
     FILE *f=fopen(path,"w");
     if(!f){ ESP_LOGW(TAG,"Game60 cannot write %s",path); return; }
     fprintf(f,"elapsed_ms,interval_us,submitted,errors,fps,ppa_us,wait_us,copy_us,submit_us,internal_bytes,largest_bytes,psram_bytes,filter_us,dma_bytes,fx_frames,fx_skips,fx_changed_pixels\n");
@@ -1120,7 +1120,7 @@ esp_err_t lx_comp_screenshot(char *path, size_t len)
     struct stat st;
     mkdir("/sd/screenshots", 0775);
     for (int i = 1; i < 1000; i++) {
-        snprintf(name, sizeof(name), "/sd/screenshots/v3_%s_f%d_%03d.bmp", s_graphics_on?"on":"off", s_graphics_on?s_graphics_filter:0, i);
+        snprintf(name, sizeof(name), "/sd/screenshots/v4_%s_f%d_%03d.bmp", s_graphics_on?"on":"off", s_graphics_on?s_graphics_filter:0, i);
         if (stat(name, &st) != 0) break;
     }
     uint16_t *row = heap_caps_calloc(1, stride, MALLOC_CAP_SPIRAM);

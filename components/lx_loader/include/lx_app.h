@@ -75,6 +75,8 @@ typedef struct lx_module lx_module_t;
 esp_err_t lx_module_load(const char *path, lx_module_t **out, papp_start_fn_t *entry, char *err, size_t err_len);
 void      lx_module_unload(lx_module_t *m);
 
+/* Last successfully launched backend per switch state; read in idle UI. */
+const char *lx_app_graphics_backend(bool enabled);
 lx_app_state_t lx_app_state(void);
 const char    *lx_app_path(void);          /* "" when idle */
 uint32_t       lx_app_exec_base(void);     /* 0 when idle  */
