@@ -1,7 +1,7 @@
-name: Waveshare Ortho Game60 - IDF 5.5.6
+name: Waveshare Ortho Graphics Control V1 - IDF 5.5.6
 on:
   push:
-    branches: [experimental/waveshare-game60]
+    branches: [experimental/ortho-graphics-control-v1]
   workflow_dispatch:
 permissions:
   contents: read
@@ -18,6 +18,11 @@ jobs:
       - uses: actions/checkout@v4
         with:
           submodules: recursive
+      - name: Test framebuffer selector and RGB565 filter
+        shell: bash
+        run: |
+          cc -std=c11 -O2 -Wall -Wextra -Werror -Icomponents/lx_comp tools/test_ortho_graphics_ab.c -o /tmp/test_graphics
+          /tmp/test_graphics
       - name: Prepare official Launcher with pinned Ortho V6
         shell: bash
         run: |
@@ -44,30 +49,15 @@ jobs:
           idf.py -B build_ortho size
           cd build_ortho
           mkdir -p ../../dist
-          python -m esptool --chip esp32p4 merge_bin -o ../../dist/launcher_${{ matrix.board }}_042_ortho_game60_full.bin @flash_args
+          python -m esptool --chip esp32p4 merge_bin -o ../../dist/launcher_${{ matrix.board }}_042_ortho_graphics_v1_full.bin @flash_args
           cp launcher_${{ matrix.board }}.bin launcher_${{ matrix.board }}.elf launcher_${{ matrix.board }}.map flasher_args.json ../../dist/
           cp ../sdkconfig.${{ matrix.board }} ../../dist/
           cd ../..
-          cp docs/ORTHO_LAUNCHER_042_IDF55.md tools/ortho_launcher_042.defaults tools/papp_dev.py dist/
+          cp docs/ORTHO_LAUNCHER_042_IDF55.md docs/ORTHO_GRAPHICS_CONTROL.md tools/ortho_launcher_042.defaults tools/papp_dev.py dist/
           mkdir -p dist/realtek-firmware
           cp build/ortho_rtl/*.bin build/ortho_rtl/LICENCE.rtlwifi_firmware.txt build/ortho_rtl/README.md dist/realtek-firmware/
-      - name: Build Doom Ortho and prepare SD card overlay
-        shell: bash
-        run: |
-          . /opt/esp/idf/export.sh
-          ORTHO_DOOM_GAME60=1 python apps/doom/build.py
-          ORTHO_QUAKE_GAME60=1 python apps/quake/build.py
-          mkdir -p dist/SDcard/apps/doom_ortho dist/SDcard/roms/doom dist/SDcard/saves/doom
-          cp build/apps/doom_ortho/doom_ortho.papp build/apps/doom_ortho/icon.png dist/SDcard/apps/doom_ortho/
-          cp SDcard/roms/doom/doom1.wad dist/SDcard/roms/doom/
-          printf 'uncapped_framerate 1\n' > dist/SDcard/saves/doom/prboom-ortho.cfg
-          cp build/apps/doom_ortho/doom_ortho.elf build/apps/doom_ortho/doom_ortho.map dist/
-          mkdir -p dist/SDcard/apps/quake_ortho dist/SDcard/roms/quake/id1 dist/SDcard/saves/quake dist/SDcard/config/quake
-          cp build/apps/quake_ortho/quake_ortho.papp build/apps/quake_ortho/icon.png dist/SDcard/apps/quake_ortho/
-          cp SDcard/roms/quake/id1/pak0.pak dist/SDcard/roms/quake/id1/
-          cp build/apps/quake_ortho/quake_ortho.elf build/apps/quake_ortho/quake_ortho.map dist/
       - uses: actions/upload-artifact@v4
         with:
-          name: waveshare-game60-portall-bt-fps
+          name: waveshare-ortho-graphics-control-v1
           path: dist/
           if-no-files-found: error

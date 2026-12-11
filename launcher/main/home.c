@@ -384,6 +384,11 @@ static lv_obj_t *make_icon(lv_obj_t *parent, const app_entry_t *e, int size)
 
 /* The Store's tile: first on the main page, not an app on the card */
 static app_entry_t s_store_tile = { .path = "store", .icon = "S:" STORE_ICON, .name = "Store", .id = "launcher.store" };
+static app_entry_t s_graphics_tile = {.path="ortho-graphics",.name="Ortho Graphics",.id="launcher.ortho.graphics"};
+static lv_obj_t *s_graphics_screen,*s_graphics_back,*s_graphics_mode,*s_graphics_filter_btn,*s_graphics_state,*s_graphics_summary,*s_graphics_filter_label;
+static bool s_graphics_enabled=true;
+static int s_graphics_filter;
+static void graphics_open(void);
 static lv_obj_t *s_store_badge;         /* updates waiting, on the tile */
 static int s_badge_shown;
 
@@ -402,6 +407,7 @@ static void on_tile_click(lv_event_t *ev)
     if (s_long_press) s_long_press = false;
     else if (s_find_pick) autostart_pick(e->path);
     else if (e == &s_store_tile) store_open(NULL);
+    else if (e == &s_graphics_tile) graphics_open();
     else if (e->is_folder) folder_enter(e->name);
     else snprintf(s_launch, sizeof(s_launch), "%s", e->path);
 }
@@ -506,7 +512,7 @@ static lv_obj_t *app_tile(lv_obj_t *parent, app_entry_t *e, bool menu)
     lv_obj_align(l, LV_ALIGN_BOTTOM_MID, 0, -6);
     lv_obj_set_user_data(t, e);
     lv_obj_add_event_cb(t, on_tile_click, LV_EVENT_CLICKED, e);
-    if (menu) lv_obj_add_event_cb(t, on_tile_long, LV_EVENT_LONG_PRESSED, e);
+    if (menu && e!=&s_graphics_tile) lv_obj_add_event_cb(t, on_tile_long, LV_EVENT_LONG_PRESSED, e);
     return t;
 }
 
@@ -533,6 +539,7 @@ static void build_grid(void)
             badge_update();
         }
     }
+    if(!s_folder[0]) app_tile(s_grid,&s_graphics_tile,false);
     if (!shown) {
         lv_obj_t *l = label(s_grid, &lv_font_montserrat_16, C_DIM, s_folder[0] ?
                             "This folder is empty. To add an app, hold it or press X on the main page." :
@@ -737,6 +744,84 @@ static void build_home(void)
     s_sys_state = label(bar, &lv_font_montserrat_14, C_GREEN, LV_SYMBOL_OK " System ready");
 }
 
+static void graphics_refresh(void)
+{
+    const char *filters[]={"Original","Soft horizontal","Sharp horizontal"};
+    lv_label_set_text(s_graphics_state,s_graphics_enabled?"ON - Game60 overlap":"OFF - Gil reference scheduling");
+    lv_obj_set_style_text_color(s_graphics_state,s_graphics_enabled?C_GREEN:C_DIM,0);
+    lv_label_set_text(s_graphics_filter_label,filters[s_graphics_filter]);
+    if(s_graphics_enabled)lv_obj_remove_state(s_graphics_filter_btn,LV_STATE_DISABLED);
+    else lv_obj_add_state(s_graphics_filter_btn,LV_STATE_DISABLED);
+    char summary[512];size_t used=0;summary[0]=0;
+    for(int i=0;i<2;i++){
+        lx_graphics_result_t r;lx_comp_graphics_result(i!=0,&r);
+        int n;
+        if(!r.valid)n=snprintf(summary+used,sizeof(summary)-used,"%s: no session yet\n",i?"ON":"OFF");
+        else n=snprintf(summary+used,sizeof(summary)-used,
+             "%s %dx%d (filter %d): %.2f fps, %lu errors\n"
+             "  SRAM %lu KB | DMA %lu KB | PSRAM %.1f MB | filter %.2f ms\n",
+             i?"ON":"OFF",r.w,r.h,r.filter,r.elapsed_us&&r.frames>1?(double)(r.frames-1)*1000000.0/r.elapsed_us:0.0,
+             (unsigned long)r.errors,(unsigned long)(r.internal/1024),(unsigned long)(r.dma/1024),
+             r.psram/1048576.0,r.frames?(double)r.filter_us/r.frames/1000.0:0.0);
+        if(n<0||(size_t)n>=sizeof(summary)-used)break;
+        used+=(size_t)n;
+    }
+    lv_label_set_text(s_graphics_summary,summary);
+}
+static void graphics_save(bool enabled,int filter)
+{
+    if(lx_comp_graphics_set(enabled,filter)!=ESP_OK)return;
+    s_graphics_enabled=enabled;s_graphics_filter=filter;
+    nvs_handle_t h;
+    if(nvs_open("launcher",NVS_READWRITE,&h)==ESP_OK){
+        nvs_set_u8(h,"ortho_on",enabled);
+        nvs_set_u8(h,"ortho_filter",(uint8_t)filter);
+        nvs_commit(h);nvs_close(h);
+    }
+    graphics_refresh();
+}
+static void graphics_toggle(lv_event_t *ev){(void)ev;graphics_save(!s_graphics_enabled,s_graphics_filter);}
+static void graphics_filter(lv_event_t *ev){(void)ev;if(s_graphics_enabled)graphics_save(true,(s_graphics_filter+1)%3);}
+static void graphics_close(lv_event_t *ev){(void)ev;show_home();}
+static void graphics_open(void)
+{
+    if(!s_graphics_screen)return;
+    graphics_refresh();
+    if(s_focused)lv_obj_remove_state(s_focused,LV_STATE_FOCUSED);
+    lv_screen_load(s_graphics_screen);
+    focus_clear_list();focus_add(s_graphics_back);focus_add(s_graphics_mode);focus_add(s_graphics_filter_btn);
+    focus_set(s_graphics_mode);
+}
+static lv_obj_t *graphics_button(lv_obj_t *parent,int x,int y,int w,int h,const char *name,lv_event_cb_t cb)
+{
+    lv_obj_t *b=lv_button_create(parent);lv_obj_set_pos(b,x,y);lv_obj_set_size(b,w,h);
+    lv_obj_set_style_bg_color(b,C_BLUE,0);focus_style(b,12);
+    lv_obj_center(label(b,&lv_font_montserrat_20,C_TEXT,name));
+    lv_obj_add_event_cb(b,cb,LV_EVENT_CLICKED,NULL);return b;
+}
+static void graphics_build(void)
+{
+    s_graphics_screen=lv_obj_create(NULL);
+    lv_obj_remove_flag(s_graphics_screen,LV_OBJ_FLAG_SCROLLABLE);
+    lv_obj_set_style_bg_color(s_graphics_screen,C_BG_TOP,0);
+    lv_obj_set_style_bg_grad_color(s_graphics_screen,C_BG_BOTTOM,0);
+    lv_obj_set_style_bg_grad_dir(s_graphics_screen,LV_GRAD_DIR_VER,0);
+    s_graphics_back=graphics_button(s_graphics_screen,16,14,56,56,LV_SYMBOL_LEFT,graphics_close);
+    lv_obj_set_pos(label(s_graphics_screen,&lv_font_montserrat_28,C_TEXT,"ORTHO GRAPHICS CONTROL"),92,22);
+    lv_obj_t *p=panel(s_graphics_screen,24,84,752+s_dx,142,14);
+    s_graphics_state=label(p,&lv_font_montserrat_24,C_TEXT,"");lv_obj_set_pos(s_graphics_state,16,12);
+    s_graphics_mode=graphics_button(p,16,56,330+s_dx/2,52,"Switch ON / OFF",graphics_toggle);
+    s_graphics_filter_btn=graphics_button(p,360+s_dx/2,56,350+s_dx/2,52,"Original",graphics_filter);
+    s_graphics_filter_label=lv_obj_get_child(s_graphics_filter_btn,0);
+    lv_obj_t *q=panel(s_graphics_screen,24,238,752+s_dx,150+s_dy,14);
+    lv_obj_set_pos(label(q,&lv_font_montserrat_20,C_ACCENT,"Last game sessions (panel submissions)"),16,10);
+    s_graphics_summary=label(q,&lv_font_montserrat_16,C_TEXT,"");lv_obj_set_pos(s_graphics_summary,16,44);
+    lv_obj_t *note=label(s_graphics_screen,&lv_font_montserrat_14,C_DIM,
+        "Exit game, switch mode, relaunch same scene. Original = fair A/B.\n"
+        "Select + Y: BMP screenshot. CSV: /sd/ortho_on/off_fN_WxH.csv.\n"
+        "Ortho RX and Bluetooth unchanged. Internal 3D engine unchanged.");
+    lv_obj_set_pos(note,24,396+s_dy);lv_obj_set_style_text_line_space(note,4,0);
+}
 static void refresh_home(void)
 {
     scan_apps();
@@ -2304,7 +2389,7 @@ static void folder_name_done(const char *text)
 
 static void tile_menu(const app_entry_t *e)
 {
-    if (!e || e == &s_store_tile) return;
+    if (!e || e == &s_store_tile || e == &s_graphics_tile) return;
     snprintf(s_target, sizeof(s_target), "%s", e->path);
     snprintf(s_target_name, sizeof(s_target_name), "%s", e->name);
     snprintf(s_target_id, sizeof(s_target_id), "%s", e->id);
@@ -3184,6 +3269,8 @@ static void poll_keys(void)
             folder_leave();
         } else if (back && s_find_scr && lv_screen_active() == s_find_scr) {
             find_close();
+        } else if (back && lv_screen_active() == s_graphics_screen) {
+            show_home();
         } else if (back && lv_screen_active() == s_settings) {
             show_home();
         } else if (back && s_clk_scr && lv_screen_active() == s_clk_scr) {
@@ -3611,9 +3698,12 @@ esp_err_t home_start(void)
         if (nvs_get_u8(h, "volume", &v) == ESP_OK) s_volume = v;
         if (nvs_get_u8(h, "bright", &v) == ESP_OK) s_brightness = v;
         if (nvs_get_u8(h, "devapps", &v) == ESP_OK) s_show_dev = v;
+        if(nvs_get_u8(h,"ortho_on",&v)==ESP_OK)s_graphics_enabled=v!=0;
+        if(nvs_get_u8(h,"ortho_filter",&v)==ESP_OK&&v<=2)s_graphics_filter=v;
         nvs_close(h);
     }
 
+    (void)lx_comp_graphics_set(s_graphics_enabled,s_graphics_filter);
     temperature_sensor_config_t tc = TEMPERATURE_SENSOR_CONFIG_DEFAULT(10, 80);
     if (temperature_sensor_install(&tc, &s_tsens) == ESP_OK) temperature_sensor_enable(s_tsens);
     else s_tsens = NULL;
@@ -3640,6 +3730,7 @@ esp_err_t home_start(void)
     autostart_load();                   /* Settings shows it */
     build_home();
     build_settings();
+    graphics_build();
     store_build();
     if (s_clk_area) build_clock_screen();
     refresh_home();

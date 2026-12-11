@@ -7,6 +7,7 @@
  * PPA rotates the pixels on the way.
  */
 #include "lx_comp.h"
+#include "ortho_graphics_ab.h"
 
 #include <stdio.h>
 #include <stdlib.h>
@@ -34,6 +35,7 @@ static const char *TAG = "lx_comp";
 typedef struct {
     uint32_t elapsed_ms, interval_us, frames, errors;
     uint32_t ppa_us, wait_us, copy_us, submit_us, internal, largest, psram;
+    uint32_t filter_us,dma;
 } game60_sample_t;
 
 struct lx_surface {
@@ -50,6 +52,9 @@ struct lx_surface {
     game60_sample_t *report;
     uint32_t report_count, report_errors;
     int64_t report_start, report_last;
+    bool ortho;
+    int filter;
+    uint64_t filter_total,stat_filter;
 
 };
 
@@ -93,6 +98,9 @@ static bool strip_init(void)
     return s_strip[0] && s_strip[1];
 }
 static lx_surface_t *s_surface;           /* v1: one surface at a time */
+static bool s_graphics_on=true;
+static int s_graphics_filter;
+static lx_graphics_result_t s_graphics_last[2];
 #define PANEL_MAX_FBS 3
 static bool s_fb_clean[PANEL_MAX_FBS];    /* black outside surface rect */
 static int s_panel_fbs;
@@ -141,7 +149,7 @@ static void present_worker(void *arg)
         /* the flip first, without s_lock: a vsync wait under it held the app's blit_yuv / blit / fill
          * (their CPU work included) for up to a frame. present_job waits again under the lock: at once,
          * unless another flip came in between */
-        if (s_panel_fbs < 3) bsp_display_wait_flip(FLIP_WAIT_MS);
+        if (s_panel_fbs < 3 || (s_job.s && !s_job.s->ortho)) bsp_display_wait_flip(FLIP_WAIT_MS);
         xSemaphoreTake(s_lock, portMAX_DELAY);
         if (s_job.s && s_job.s == s_surface) present_job(s_job.s, s_job.src);
         s_job.s = NULL;
@@ -178,6 +186,25 @@ esp_err_t lx_comp_init(void)
     return ESP_OK;
 }
 
+esp_err_t lx_comp_graphics_set(bool enabled,int filter)
+{
+    if(!s_lock||filter<0||filter>2)return ESP_ERR_INVALID_ARG;
+    wait_idle();
+    xSemaphoreTake(s_lock,portMAX_DELAY);
+    esp_err_t err=ESP_ERR_INVALID_STATE;
+    if(!s_surface){s_graphics_on=enabled;s_graphics_filter=filter;err=ESP_OK;}
+    xSemaphoreGive(s_lock);
+    return err;
+}
+void lx_comp_graphics_result(bool enabled,lx_graphics_result_t *out)
+{
+    if(!out)return;
+    memset(out,0,sizeof(*out));
+    if(!s_lock)return;
+    xSemaphoreTake(s_lock,portMAX_DELAY);
+    *out=s_graphics_last[enabled?1:0];
+    xSemaphoreGive(s_lock);
+}
 void lx_comp_display_size(int *w, int *h)
 {
     *w = s_dw;
@@ -244,6 +271,8 @@ lx_surface_t *lx_comp_surface_create(int w, int h, lx_scale_t scale, int buffers
     s = heap_caps_calloc(1, sizeof(*s), MALLOC_CAP_INTERNAL);
     if (!s) goto out;
     s->w = w; s->h = h; s->scale = scale; s->nbuf = buffers;
+    s->ortho=s_graphics_on;s->filter=s_graphics_on?s_graphics_filter:0;
+    ESP_LOGI(TAG,"graphics %s filter=%d",s->ortho?"ON":"REF",s->filter);
     size_t bytes = ((size_t)w * h * 2 + 63) & ~(size_t)63;
     for (int i = 0; i < buffers; i++) {
         s->buf[i] = heap_caps_aligned_calloc(64, 1, bytes, MALLOC_CAP_SPIRAM | MALLOC_CAP_DMA);
@@ -270,19 +299,19 @@ static void game60_save(lx_surface_t *s)
 {
     if (!s->report || !s->report_count || !bsp_sdcard_mounted()) return;
     char path[80];
-    snprintf(path,sizeof(path),"/sd/game60_%dx%d.csv",s->w,s->h);
+    snprintf(path,sizeof(path),"/sd/ortho_%s_f%d_%dx%d.csv",s->ortho?"on":"off",s->filter,s->w,s->h);
     FILE *f=fopen(path,"w");
     if(!f){ ESP_LOGW(TAG,"Game60 cannot write %s",path); return; }
-    fprintf(f,"elapsed_ms,interval_us,submitted,errors,fps,ppa_us,wait_us,copy_us,submit_us,internal_bytes,largest_bytes,psram_bytes\n");
+    fprintf(f,"elapsed_ms,interval_us,submitted,errors,fps,ppa_us,wait_us,copy_us,submit_us,internal_bytes,largest_bytes,psram_bytes,filter_us,dma_bytes\n");
     uint32_t first=s->report_count>GAME60_SAMPLES?s->report_count-GAME60_SAMPLES:0;
     for(uint32_t i=first;i<s->report_count;i++){
         const game60_sample_t *r=&s->report[i%GAME60_SAMPLES];
-        fprintf(f,"%lu,%lu,%lu,%lu,%.2f,%lu,%lu,%lu,%lu,%lu,%lu,%lu\n",
+        fprintf(f,"%lu,%lu,%lu,%lu,%.2f,%lu,%lu,%lu,%lu,%lu,%lu,%lu,%lu,%lu\n",
             (unsigned long)r->elapsed_ms,(unsigned long)r->interval_us,
             (unsigned long)r->frames,(unsigned long)r->errors,
             r->interval_us ? (double)r->frames*1000000.0/r->interval_us:0.0,
             (unsigned long)r->ppa_us,(unsigned long)r->wait_us,(unsigned long)r->copy_us,
-            (unsigned long)r->submit_us,(unsigned long)r->internal,(unsigned long)r->largest,(unsigned long)r->psram);
+            (unsigned long)r->submit_us,(unsigned long)r->internal,(unsigned long)r->largest,(unsigned long)r->psram,(unsigned long)r->filter_us,(unsigned long)r->dma);
     }
     int rc=fclose(f);
     int64_t duration=s->report_last-s->report_start;
@@ -308,6 +337,16 @@ static void destroy_locked(lx_surface_t *s)
         ESP_LOGI(TAG, "surface %dx%d: %lu frames, %.1f fps, PPA %.2f + flip wait %.2f ms/frame", s->w, s->h,
                  (unsigned long)s->frames, (s->frames - 1) * 1e6 / (dt ? dt : 1),
                  s->t_ppa / 1000.0 / s->frames, s->t_wait / 1000.0 / s->frames);
+    }
+    if(s->frames||s->report_errors){
+        s_graphics_last[s->ortho?1:0]=(lx_graphics_result_t){
+            .valid=true,.w=s->w,.h=s->h,.filter=s->filter,.frames=s->frames,.errors=s->report_errors,
+            .elapsed_us=s->report_last>s->report_start?(uint64_t)(s->report_last-s->report_start):0,
+            .filter_us=s->filter_total,
+            .internal=heap_caps_get_free_size(MALLOC_CAP_INTERNAL|MALLOC_CAP_8BIT),
+            .psram=heap_caps_get_free_size(MALLOC_CAP_SPIRAM),
+            .dma=heap_caps_get_free_size(MALLOC_CAP_INTERNAL|MALLOC_CAP_DMA)
+        };
     }
     game60_save(s);
     heap_caps_free(s->report);
@@ -799,12 +838,14 @@ static void game60_stats(lx_surface_t *s, bool ok)
             .submit_us=n?(uint32_t)(s->stat_submit/n):0,
             .internal=(uint32_t)heap_caps_get_free_size(MALLOC_CAP_INTERNAL|MALLOC_CAP_8BIT),
             .largest=(uint32_t)heap_caps_get_largest_free_block(MALLOC_CAP_INTERNAL|MALLOC_CAP_8BIT),
-            .psram=(uint32_t)heap_caps_get_free_size(MALLOC_CAP_SPIRAM)
+            .psram=(uint32_t)heap_caps_get_free_size(MALLOC_CAP_SPIRAM),
+            .filter_us=n?(uint32_t)(s->stat_filter/n):0,
+            .dma=(uint32_t)heap_caps_get_free_size(MALLOC_CAP_INTERNAL|MALLOC_CAP_DMA)
         };
     }
     s->stat_start = now;
     s->stat_frames = s->stat_errors = s->stat_copy_count = 0;
-    s->stat_ppa = s->stat_wait = s->stat_copy = s->stat_submit = 0;
+    s->stat_ppa = s->stat_wait = s->stat_copy = s->stat_submit = s->stat_filter = 0;
 }
 
 /* With three panel buffers, render into the unused third while the previous
@@ -813,7 +854,7 @@ static void game60_stats(lx_surface_t *s, bool ok)
 static esp_err_t present_job(lx_surface_t *s, const void *src)
 {
     const bsp_info_t *b = bsp_info();
-    bool overlap = s_panel_fbs >= 3;
+    bool overlap = s->ortho && s_panel_fbs >= 3;
     int64_t t_w = esp_timer_get_time();
     if (!overlap && !bsp_display_wait_flip(FLIP_WAIT_MS)) {
         s->stat_wait += esp_timer_get_time() - t_w;
@@ -822,7 +863,8 @@ static esp_err_t present_job(lx_surface_t *s, const void *src)
     }
     int64_t wait = esp_timer_get_time() - t_w;
     s->t_wait += wait; s->stat_wait += wait;
-    int back = panel_free_fb(overlap);
+    /* Reference reproduces Gil's two-buffer scheduling, even if the UI last used buffer 2. */
+    int back = ortho_pick_fb(s_panel_fbs,bsp_display_visible(),s_retired_fb,overlap);
     if (back < 0) { game60_stats(s, false); return ESP_ERR_INVALID_STATE; }
     uint16_t *fb = bsp_display_fb(back);
     if (!fb) { game60_stats(s, false); return ESP_ERR_INVALID_STATE; }
@@ -862,6 +904,21 @@ static esp_err_t present_job(lx_surface_t *s, const void *src)
     esp_err_t err = ppa_do_scale_rotate_mirror(s_srm, &op);
     int64_t t1 = esp_timer_get_time();
     s->stat_ppa += t1 - t0;
+    /* Optional horizontal final-image filter, not an internal 3D AA. PPA has
+     * finished writing the hidden buffer. Never mutate the app's RGB565 surface. */
+    if(err==ESP_OK&&s->filter){
+        int64_t ft=esp_timer_get_time();
+        bool turn=b->display_rot==90||b->display_rot==270;
+        int rw=turn?s->dst.h:s->dst.w,rh=turn?s->dst.w:s->dst.h;
+        if(px>=0&&py>=0&&rw>0&&rh>0&&px+rw<=b->display_w&&py+rh<=b->display_h){
+            err=esp_cache_msync(fb,fb_bytes,ESP_CACHE_MSYNC_FLAG_DIR_M2C);
+            if(err==ESP_OK){
+                for(int y=0;y<rh;y++)ortho_filter_row(fb+(py+y)*b->display_w+px,rw,s->filter);
+                err=esp_cache_msync(fb,fb_bytes,ESP_CACHE_MSYNC_FLAG_DIR_C2M);
+            }
+        }
+        uint64_t dur=esp_timer_get_time()-ft;s->filter_total+=dur;s->stat_filter+=dur;
+    }
     if (err == ESP_OK && overlap) {
         t_w = esp_timer_get_time();
         bool ready = bsp_display_wait_flip(FLIP_WAIT_MS);
@@ -1043,7 +1100,7 @@ esp_err_t lx_comp_screenshot(char *path, size_t len)
     struct stat st;
     mkdir("/sd/screenshots", 0775);
     for (int i = 1; i < 1000; i++) {
-        snprintf(name, sizeof(name), "/sd/screenshots/shot_%03d.bmp", i);
+        snprintf(name, sizeof(name), "/sd/screenshots/shot_%s_%03d.bmp", s_graphics_on?"on":"off", i);
         if (stat(name, &st) != 0) break;
     }
     uint16_t *row = heap_caps_calloc(1, stride, MALLOC_CAP_SPIRAM);
@@ -1070,7 +1127,7 @@ esp_err_t lx_comp_screenshot(char *path, size_t len)
     const uint16_t *px = bsp_display_fb(bsp_display_visible());
     for (int y = h - 1; y >= 0; y--) {
         for (int x = 0; x < w; x++) {
-            row[x] = rot == 270 ? px[x * pw + (h - 1 - y)] : rot == 90 ? px[(w - 1 - x) * pw + y] : px[y * pw + x];
+            row[x] = rot == 270 ? px[x * pw + (h - 1 - y)] : rot == 90 ? px[(w - 1 - x) * pw + y] : rot == 180 ? px[(h-1-y)*pw+w-1-x] : px[y * pw + x];
         }
         fwrite(row, 1, stride, f);
     }

@@ -34,6 +34,16 @@ typedef struct {
 } lx_rect_t;
 
 esp_err_t lx_comp_init(void);
+/* Settings are changed only with no active app surface. No new PAPP ABI. */
+typedef struct {
+    bool valid;
+    int w,h,filter;
+    uint32_t frames,errors,internal,psram,dma;
+    uint64_t elapsed_us,filter_us;
+} lx_graphics_result_t;
+esp_err_t lx_comp_graphics_set(bool enabled,int filter);
+void lx_comp_graphics_result(bool enabled,lx_graphics_result_t *out);
+
 
 /* Display size as seen by apps (landscape, rotation already applied). */
 void lx_comp_display_size(int *w, int *h);
