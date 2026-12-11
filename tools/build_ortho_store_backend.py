@@ -53,8 +53,7 @@ def main():
         assert '.id = "giltal.spacekarting", .name = "Space Karting"' in m.read_text()
         # Isolate experimental records/settings; preserve installed Store data.
         replace_once(m, '#define DATA_DIR "/sd/data/spacekarting"', '#define DATA_DIR "/sd/data/spacekarting_ortho"')
-        replace_once(m, 'int main(int argc, char **argv)\n{', 'int main(int argc, char **argv)\n{\n    papp_log("graphics backend: ORTHO SDK 09 (built-in)\\n");')
-        replace_once(m, '        int64_t t4 = papp_time_us();', '        if (!g_icon) e3d_text(px, W, W, H, 5, H-9, "ORTHO SDK 09", 0x07E0, 1);\n        int64_t t4 = papp_time_us();')
+        replace_once(m, 'int main(int argc, char **argv)\n{', 'int main(int argc, char **argv)\n{\n    papp_log("graphics backend: Game Graphics SDK 0.9 (built-in)\\n");')
         subprocess.run([sys.executable, str(game / "build.py")], env=env, check=True)
         result = work / "build/spacekarting/spacekarting.papp"
         target = out / "ortho_store_karting.papp"
