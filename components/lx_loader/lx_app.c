@@ -20,6 +20,10 @@
 #include "ortho_store.h"
 extern const uint8_t ortho_kart_start[] asm("_binary_ortho_store_karting_papp_start");
 extern const uint8_t ortho_kart_end[] asm("_binary_ortho_store_karting_papp_end");
+extern const uint8_t ortho_kart_mid_start[] asm("_binary_ortho_store_karting_mid_papp_start");
+extern const uint8_t ortho_kart_mid_end[] asm("_binary_ortho_store_karting_mid_papp_end");
+extern const uint8_t ortho_kart_hd_start[] asm("_binary_ortho_store_karting_hd_papp_start");
+extern const uint8_t ortho_kart_hd_end[] asm("_binary_ortho_store_karting_hd_papp_end");
 static char s_graphics_backend[2][80];
 const char *lx_app_graphics_backend(bool enabled){return s_graphics_backend[enabled?1:0];}
 #include "lx_services.h"
@@ -511,11 +515,12 @@ esp_err_t lx_app_launch(const char *path, int argc, const char *const *argv,
     papp_manifest_t original;
     bool known=lx_app_read_manifest(path,&original)==ESP_OK;
     bool builtin=known&&ortho_store_karting(graphics_on,original.id,original.version);
+    int resolution=lx_comp_graphics_resolution();
     const char *backend=graphics_on?"original (no 3D match)":"original";
     char alternate[180];
     const char *image=path;
     if(builtin){
-        backend="SDK 0.9 built-in";
+        backend=resolution==2?"SDK09 HD":resolution==1?"SDK09 Enhanced":"SDK09 Standard";
         ESP_LOGI(TAG,"Ortho built-in 3D: %s v%s",original.id,original.version);
     }else if(graphics_on&&ortho_backend_path(path,alternate,sizeof(alternate))){
         FILE *probe=fopen(alternate,"rb");
@@ -532,8 +537,9 @@ esp_err_t lx_app_launch(const char *path, int argc, const char *const *argv,
     void *iobuf=NULL;
     ortho_image_reader_t reader={0};
     if(builtin){
-        reader.data=ortho_kart_start;
-        reader.size=(size_t)((uintptr_t)ortho_kart_end-(uintptr_t)ortho_kart_start);
+        const uint8_t *start=resolution==2?ortho_kart_hd_start:resolution==1?ortho_kart_mid_start:ortho_kart_start;
+        const uint8_t *end=resolution==2?ortho_kart_hd_end:resolution==1?ortho_kart_mid_end:ortho_kart_end;
+        reader.data=start;reader.size=(size_t)((uintptr_t)end-(uintptr_t)start);
     }else{
         f=fopen(image,"rb");
         if(!f){free(a);return fail(err,err_len,ESP_ERR_NOT_FOUND,"cannot open %s",image);}

@@ -40,10 +40,13 @@ typedef struct {
     int w,h,filter;
     uint32_t frames,errors,internal,psram,dma;
     uint64_t elapsed_us,filter_us,fx_changed;
-    uint32_t fx_frames,fx_skips;
+    uint32_t fx_frames,fx_skips,overlay_skips;
+    int cpu;
 } lx_graphics_result_t;
 esp_err_t lx_comp_graphics_set(bool enabled,int filter);
 bool lx_comp_graphics_enabled(void);
+esp_err_t lx_comp_graphics_options(int resolution,bool fps,bool stats);
+int lx_comp_graphics_resolution(void);
 void lx_comp_graphics_result(bool enabled,lx_graphics_result_t *out);
 
 

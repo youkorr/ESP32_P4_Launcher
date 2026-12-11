@@ -103,3 +103,7 @@ CONFIG_ETH_DMA_TX_BUFFER_NUM=6
 # DNS servers per interface: a board that loses its Ethernet cable goes back to the Wi-Fi's DNS servers
 # (otherwise the router behind the cable stays the first one)
 CONFIG_ESP_NETIF_SET_DNS_PER_DEFAULT_NETIF=y
+
+# Ortho V5 dual-core CPU busy time, ESP timer microsecond runtime counters
+CONFIG_FREERTOS_GENERATE_RUN_TIME_STATS=y
+CONFIG_FREERTOS_RUN_TIME_STATS_USING_ESP_TIMER=y

@@ -1,7 +1,7 @@
-name: Waveshare Ortho Graphics Control V4 - IDF 5.5.6
+name: Waveshare Ortho Graphics Control V5 - IDF 5.5.6
 on:
   push:
-    branches: [experimental/ortho-graphics-control-v4]
+    branches: [experimental/ortho-graphics-control-v5]
   workflow_dispatch:
 permissions:
   contents: read
@@ -27,6 +27,8 @@ jobs:
           /tmp/test_backend
           cc -std=c11 -O2 -Wall -Wextra -Werror -Icomponents/lx_loader tools/test_ortho_store.c -o /tmp/test_store
           /tmp/test_store
+          cc -std=c11 -O2 -Wall -Wextra -Werror -Icomponents/lx_comp tools/test_ortho_overlay.c -o /tmp/test_overlay
+          /tmp/test_overlay
       - name: Fetch exact 3D source and SDK revisions
         shell: bash
         run: |
@@ -42,7 +44,9 @@ jobs:
         shell: bash
         run: |
           . /opt/esp/idf/export.sh
-          python tools/build_ortho_store_backend.py --engine /tmp/e3d --sdk /tmp/sdk09 --launcher "$GITHUB_WORKSPACE" --out "$GITHUB_WORKSPACE/components/lx_loader"
+          for profile in standard mid hd; do
+            python tools/build_ortho_store_backend.py --engine /tmp/e3d --sdk /tmp/sdk09 --launcher "$GITHUB_WORKSPACE" --out "$GITHUB_WORKSPACE/components/lx_loader" --profile "$profile"
+          done
       - name: Prepare official Launcher with pinned Ortho V6
         shell: bash
         run: |
@@ -69,7 +73,7 @@ jobs:
           idf.py -B build_ortho size
           cd build_ortho
           mkdir -p ../../dist
-          python -m esptool --chip esp32p4 merge_bin -o ../../dist/launcher_${{ matrix.board }}_042_ortho_graphics_v4_full.bin @flash_args
+          python -m esptool --chip esp32p4 merge_bin -o ../../dist/launcher_${{ matrix.board }}_042_ortho_graphics_v5_full.bin @flash_args
           cp launcher_${{ matrix.board }}.bin launcher_${{ matrix.board }}.elf launcher_${{ matrix.board }}.map flasher_args.json ../../dist/
           cp ../sdkconfig.${{ matrix.board }} ../../dist/
           cd ../..
@@ -78,6 +82,6 @@ jobs:
           cp build/ortho_rtl/*.bin build/ortho_rtl/LICENCE.rtlwifi_firmware.txt build/ortho_rtl/README.md dist/realtek-firmware/
       - uses: actions/upload-artifact@v4
         with:
-          name: waveshare-ortho-graphics-control-v4
+          name: waveshare-ortho-graphics-control-v5
           path: dist/
           if-no-files-found: error
