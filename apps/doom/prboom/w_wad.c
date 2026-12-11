@@ -156,8 +156,13 @@ static void W_AddFile(wadfile_info_t *wadfile)
   {
     // It's a proper WAD file
     size_t wadlumps = LONG(header.numlumps);
+    if (wadlumps > 32767 || numlumps > 32767 - wadlumps) {
+      I_Error("WAD %.80s invalid lump count %lu", wadfile->name, (unsigned long)wadlumps);
+      return;
+    }
     size_t length = wadlumps * sizeof(filelump_t);
     lumpindex = malloc(length);
+    if (!lumpindex && length) { I_Error("WAD directory allocation failed"); return; }
     W_Read(lumpindex, length, LONG(header.infotableofs), wadfile);
     numlumps += wadlumps;
   }
@@ -172,6 +177,11 @@ static void W_AddFile(wadfile_info_t *wadfile)
     lump_p->wadfile = wadfile;                    //  killough 4/25/98
     lump_p->position = LONG(fileinfo->filepos);
     lump_p->size = LONG(fileinfo->size);
+    if (lump_p->position > wadfile->size || lump_p->size > wadfile->size - lump_p->position) {
+      I_Error("WAD lump %.8s outside file offset=%lu size=%lu", fileinfo->name,
+              (unsigned long)lump_p->position, (unsigned long)lump_p->size);
+      return;
+    }
     lump_p->li_namespace = ns_global;              // killough 4/17/98
     lump_p->locks = 0;
     lump_p->ptr = NULL;
@@ -393,21 +403,21 @@ void W_Init(void)
 //
 int W_Read(void *dest, size_t size, size_t offset, wadfile_info_t *wad)
 {
-  if (offset >= wad->size)
-  {
-    lprintf(LO_WARN, "W_Read: offset %d > %d\n", offset, wad->size);
+  if (offset > wad->size || size > wad->size - offset || size > 0x7fffffffu) {
+    I_Error("WAD %.80s invalid read offset=%lu size=%lu file=%lu", wad->name,
+            (unsigned long)offset, (unsigned long)size, (unsigned long)wad->size);
+    return -1;
   }
-  else if (wad->data)
-  {
-    memcpy(dest, wad->data + offset, size);
-    return size;
+  if (!size) return 0;
+  if (wad->data) {
+    memcpy(dest, (const unsigned char *)wad->data + offset, size);
+    return (int)size;
   }
-  else if (wad->handle)
-  {
-    fseek(wad->handle, offset, SEEK_SET);
-    fread(dest, size, 1, wad->handle);
-    return size;
-  }
+  if (wad->handle && fseek(wad->handle, offset, SEEK_SET) == 0 &&
+      fread(dest, 1, size, wad->handle) == size)
+    return (int)size;
+  I_Error("WAD %.80s short/failed read offset=%lu size=%lu", wad->name,
+          (unsigned long)offset, (unsigned long)size);
   return -1;
 }
 

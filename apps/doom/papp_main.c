@@ -43,8 +43,17 @@ void app_return_to_launcher(void)
 /* Called by RG_PANIC macro in rg_system.h stub */
 void papp_panic(const char *msg)
 {
-    if (_papp_svc)
+    if (_papp_svc) {
         _papp_svc->log_printf("DOOM PANIC: %s\n", msg);
+        /* A controlled engine error can persist a message before returning
+         * to the launcher. Never write from a CPU panic handler. */
+        void *fp = _papp_svc->file_open("/sd/doom_diagnostic.txt", "wb");
+        if (fp) {
+            _papp_svc->file_write(msg, 1, strlen(msg), fp);
+            _papp_svc->file_write("\n", 1, 1, fp);
+            _papp_svc->file_close(fp);
+        }
+    }
     app_return_to_launcher();
 }
 

@@ -41,6 +41,8 @@
 #include "lprintf.h"
 #include "r_patch.h"
 #include <assert.h>
+#include "doom_patch_check.h"
+#include <stdlib.h>
 
 // posts are runs of non masked source pixels
 typedef struct
@@ -73,6 +75,23 @@ typedef struct
 //---------------------------------------------------------------------------
 static rpatch_t *patches = 0;
 static rpatch_t *texture_composites = 0;
+
+static const patch_t *checked_patch(int id, int strict_y)
+{
+  if (id < 0 || (size_t)id >= numlumps) {
+    I_Error("Doom patch index %d out of bounds", id);
+    abort();
+  }
+  const void *data = W_CacheLumpNum(id);
+  doom_patch_error_t e;
+  if (!doom_patch_check(data, lumpinfo[id].size, strict_y, &e)) {
+    I_Error("Doom patch %.8s id=%d size=%lu column=%u offset=%lu: %s",
+            lumpinfo[id].name, id, (unsigned long)lumpinfo[id].size,
+            e.column, (unsigned long)e.offset, e.reason);
+    abort();
+  }
+  return (const patch_t *)data;
+}
 
 //---------------------------------------------------------------------------
 void R_InitPatches(void)
@@ -156,7 +175,7 @@ static int getColumnEdgeSlope(const column_t *prevcolumn, const column_t *nextco
 static void createPatch(int id) {
   rpatch_t *patch;
   const int patchNum = id;
-  const patch_t *oldPatch = (const patch_t*)W_CacheLumpNum(patchNum);
+  const patch_t *oldPatch = checked_patch(patchNum, 1);
   const column_t *oldColumn, *oldPrevColumn, *oldNextColumn;
   int x, y;
   int pixelDataSize;
@@ -398,7 +417,7 @@ static void createTextureCompositePatch(int id) {
   for (i=0; i<texture->patchcount; i++) {
     texpatch = &texture->patches[i];
     patchNum = texpatch->patch;
-    oldPatch = (const patch_t*)W_CacheLumpNum(patchNum);
+    oldPatch = checked_patch(patchNum, 0);
 
     for (x=0; x<SHORT(oldPatch->width); x++) {
       int tx = texpatch->originx + x;
@@ -450,7 +469,7 @@ static void createTextureCompositePatch(int id) {
   for (i=0; i<texture->patchcount; i++) {
     texpatch = &texture->patches[i];
     patchNum = texpatch->patch;
-    oldPatch = (const patch_t*)W_CacheLumpNum(patchNum);
+    oldPatch = checked_patch(patchNum, 0);
 
     for (x=0; x<SHORT(oldPatch->width); x++) {
       int tx = texpatch->originx + x;
@@ -628,8 +647,10 @@ static void createTextureCompositePatch(int id) {
 const rpatch_t *R_CachePatchNum(int id) {
   const int locks = 1;
 
-  if (!patches)
-    I_Error("R_CachePatchNum: Patches not initialized");
+  if (!patches || id < 0 || (size_t)id >= numlumps) {
+    I_Error("R_CachePatchNum: invalid patch %d", id);
+    abort();
+  }
 
 #ifdef RANGECHECK
   if (id >= numlumps)
