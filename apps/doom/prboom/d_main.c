@@ -720,6 +720,14 @@ static void D_DoomMainSetup(void)
 
   lprintf(LO_INFO, "M_LoadDefaults: Load system defaults.\n");
   M_LoadDefaults(); // load before initing other systems
+#ifdef GAME_GRAPHICS_DOOM
+  /* PrBoom's own texture sampler; the E3D mesh API is not a Doom renderer.
+   * In indexed mode LINEAR uses palette-preserving dithered sampling.
+   * Keep sprite, HUD, light-depth filters and the palette unchanged. */
+  drawvars.filterwall = RDRAW_FILTER_LINEAR;
+  drawvars.filterfloor = RDRAW_FILTER_LINEAR;
+  lprintf(LO_INFO, "Game Graphics: Doom native wall/floor texture filtering ON\n");
+#endif
 #ifdef ORTHO_DOOM_GAME60
   movement_smooth = 1;   /* redraw between original 35 Hz logic ticks */
 #endif

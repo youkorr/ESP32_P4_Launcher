@@ -101,6 +101,9 @@ int app_entry(const app_services_t *svc)
     papp_exit_requested = 0;
 
     svc->log_printf("=== Doom PSRAM App Starting ===\n");
+#ifdef GAME_GRAPHICS_DOOM
+    svc->log_printf("Game Graphics: Doom paired quality backend\n");
+#endif
 
     /* Scale 1:1 — papp_i_video uses display_write_frame_custom with 2.4f */
     svc->display_set_scale(1.0f, 1.0f);
@@ -119,6 +122,8 @@ int app_entry(const app_services_t *svc)
         "-iwad", "/sd/roms/doom/doom.wad",
 #ifdef ORTHO_DOOM_GAME60
         "-config", "/sd/saves/doom/prboom-ortho.cfg",
+#elif defined(GAME_GRAPHICS_DOOM)
+        "-config", "/sd/saves/doom/prboom-game-graphics.cfg",
 #endif
         NULL
     };

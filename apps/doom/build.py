@@ -24,9 +24,15 @@ GLUE = ["papp_main.c", "papp_i_video.c", "papp_i_sound.c", "papp_i_system.c", "p
 
 srcs = [os.path.join(ENGINE, f) for f in GAME] + [os.path.join(HERE, f) for f in GLUE]
 experimental = os.environ.get("ORTHO_DOOM_GAME60") == "1"
+graphics = os.environ.get("GAME_GRAPHICS_DOOM") == "1"
+if experimental and graphics:
+    raise SystemExit("Select only one experimental backend")
+root = os.path.abspath(os.path.join(HERE, "..", ".."))
 v1build.build("doom_ortho" if experimental else "doom", srcs,
-              includes=[os.path.join(HERE, "compat"), ENGINE],
+              includes=[os.path.join(HERE, "compat"), ENGINE] +
+                       ([os.path.join(root, "components", "lx_comp")] if graphics else []),
               defines=["-DRETRO_GO=1", "-DHAVE_CONFIG_H=1", "-DIRAM_ATTR=", "-fno-common", "-O2"]
-                      + (["-DORTHO_DOOM_GAME60=1"] if experimental else []),
+                      + (["-DORTHO_DOOM_GAME60=1"] if experimental else [])
+                      + (["-DGAME_GRAPHICS_DOOM=1"] if graphics else []),
               menu_button="PAPP_BTN_X", volume_button="0", rename_main=True, icon_dir=HERE,
               title="Doom Ortho" if experimental else "Doom")

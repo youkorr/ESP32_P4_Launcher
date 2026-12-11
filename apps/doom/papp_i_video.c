@@ -17,6 +17,12 @@
 #include <v_video.h>
 #include <st_stuff.h>
 #include <r_fps.h>
+#ifdef GAME_GRAPHICS_DOOM
+#include <doomstat.h>
+#include <r_main.h>
+#include "ortho_fx.h"
+static uint16_t *s_graphics_rgb;
+#endif
 
 extern const app_services_t *_papp_svc;
 extern volatile int papp_exit_requested;
@@ -137,7 +143,32 @@ void I_FinishUpdate(void)
         __builtin_memset(s_conv_buf + h * 320, 0, (240 - h) * 320 * sizeof(uint16_t));
 
     /* Submit: 320×200 input, scale 2.4, rotate 270° via PPA */
-    _papp_svc->display_write_frame_custom(s_conv_buf, 320, h, 2.4f, false);
+    const uint16_t *output = s_conv_buf;
+#ifdef GAME_GRAPHICS_DOOM
+    /* Reuse Game Graphics' source-resolution adaptive corner AA.
+     * Filter only an active 3D view, restore pixels outside that view.
+     * No extra SRAM, no frame allocation and no filter on menus/automap. */
+    if (s_graphics_rgb && w == 320 && h == 200 &&
+        gamestate == GS_LEVEL && !menuactive && !paused &&
+        !(automapmode & am_active) && viewwindowx >= 0 && viewwindowy >= 0 &&
+        viewwidth > 0 && viewheight > 0 &&
+        viewwidth <= w - viewwindowx && viewheight <= h - viewwindowy) {
+        ortho_fx_apply(s_conv_buf, s_graphics_rgb, w, h, 1);
+        for (int y = 0; y < h; ++y) {
+            uint16_t *dst = s_graphics_rgb + y*w;
+            const uint16_t *src = s_conv_buf + y*w;
+            if (y < viewwindowy || y >= viewwindowy + viewheight) {
+                memcpy(dst, src, (size_t)w * 2);
+            } else {
+                memcpy(dst, src, (size_t)viewwindowx * 2);
+                int right = viewwindowx + viewwidth;
+                memcpy(dst+right, src+right, (size_t)(w-right)*2);
+            }
+        }
+        output = s_graphics_rgb;
+    }
+#endif
+    _papp_svc->display_write_frame_custom(output, 320, h, 2.4f, false);
 #endif
 }
 
@@ -184,6 +215,12 @@ void I_InitGraphics(void)
     }
 
     #endif
+#ifdef GAME_GRAPHICS_DOOM
+    s_graphics_rgb = (uint16_t *)_papp_svc->mem_caps_alloc(
+        320 * 200 * sizeof(uint16_t), PAPP_MEM_CAP_SPIRAM);
+    _papp_svc->log_printf("Game Graphics: Doom adaptive RGB565 AA %s\n",
+                         s_graphics_rgb ? "ON" : "unavailable (PSRAM)");
+#endif
     /* Set up rg_surface (used by stubs) */
     s_surface.width = SCREENWIDTH;
     s_surface.height = SCREENHEIGHT;
