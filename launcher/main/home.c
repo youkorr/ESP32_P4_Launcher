@@ -387,7 +387,7 @@ static app_entry_t s_store_tile = { .path = "store", .icon = "S:" STORE_ICON, .n
 static app_entry_t s_graphics_tile = {.path="ortho-graphics",.name="Ortho Graphics",.id="launcher.ortho.graphics"};
 static lv_obj_t *s_graphics_screen,*s_graphics_back,*s_graphics_mode,*s_graphics_filter_btn,*s_graphics_state,*s_graphics_summary,*s_graphics_filter_label;
 static bool s_graphics_enabled=true;
-static int s_graphics_filter;
+static int s_graphics_filter=1;
 static void graphics_open(void);
 static lv_obj_t *s_store_badge;         /* updates waiting, on the tile */
 static int s_badge_shown;
@@ -746,8 +746,8 @@ static void build_home(void)
 
 static void graphics_refresh(void)
 {
-    const char *filters[]={"Original","Soft horizontal","Sharp horizontal"};
-    lv_label_set_text(s_graphics_state,s_graphics_enabled?"ON - Game60 overlap":"OFF - Gil reference scheduling");
+    const char *filters[]={"Performance (original)","Balanced (edge AA)","Quality (AA + detail)"};
+    lv_label_set_text(s_graphics_state,s_graphics_enabled?"ON - Ortho FX + Game60":"OFF - Gil reference scheduling");
     lv_obj_set_style_text_color(s_graphics_state,s_graphics_enabled?C_GREEN:C_DIM,0);
     lv_label_set_text(s_graphics_filter_label,filters[s_graphics_filter]);
     if(s_graphics_enabled)lv_obj_remove_state(s_graphics_filter_btn,LV_STATE_DISABLED);
@@ -759,10 +759,13 @@ static void graphics_refresh(void)
         if(!r.valid)n=snprintf(summary+used,sizeof(summary)-used,"%s: no session yet\n",i?"ON":"OFF");
         else n=snprintf(summary+used,sizeof(summary)-used,
              "%s %dx%d (filter %d): %.2f fps, %lu errors\n"
-             "  SRAM %lu KB | DMA %lu KB | PSRAM %.1f MB | filter %.2f ms\n",
+             "  SRAM %lu KB | DMA %lu KB | PSRAM %.1f MB | FX %.2f ms\n"
+             "  FX frames %lu | skips %lu | changed %.1f%%\n",
              i?"ON":"OFF",r.w,r.h,r.filter,r.elapsed_us&&r.frames>1?(double)(r.frames-1)*1000000.0/r.elapsed_us:0.0,
              (unsigned long)r.errors,(unsigned long)(r.internal/1024),(unsigned long)(r.dma/1024),
-             r.psram/1048576.0,r.frames?(double)r.filter_us/r.frames/1000.0:0.0);
+             r.psram/1048576.0,r.frames?(double)r.filter_us/r.frames/1000.0:0.0,
+             (unsigned long)r.fx_frames,(unsigned long)r.fx_skips,
+             r.fx_frames&&r.w&&r.h?100.0*r.fx_changed/((double)r.fx_frames*r.w*r.h):0.0);
         if(n<0||(size_t)n>=sizeof(summary)-used)break;
         used+=(size_t)n;
     }
@@ -775,7 +778,7 @@ static void graphics_save(bool enabled,int filter)
     nvs_handle_t h;
     if(nvs_open("launcher",NVS_READWRITE,&h)==ESP_OK){
         nvs_set_u8(h,"ortho_on",enabled);
-        nvs_set_u8(h,"ortho_filter",(uint8_t)filter);
+        nvs_set_u8(h,"ortho_fx2",(uint8_t)filter);
         nvs_commit(h);nvs_close(h);
     }
     graphics_refresh();
@@ -807,18 +810,18 @@ static void graphics_build(void)
     lv_obj_set_style_bg_grad_color(s_graphics_screen,C_BG_BOTTOM,0);
     lv_obj_set_style_bg_grad_dir(s_graphics_screen,LV_GRAD_DIR_VER,0);
     s_graphics_back=graphics_button(s_graphics_screen,16,14,56,56,LV_SYMBOL_LEFT,graphics_close);
-    lv_obj_set_pos(label(s_graphics_screen,&lv_font_montserrat_28,C_TEXT,"ORTHO GRAPHICS CONTROL"),92,22);
+    lv_obj_set_pos(label(s_graphics_screen,&lv_font_montserrat_28,C_TEXT,"ORTHO GRAPHICS V2"),92,22);
     lv_obj_t *p=panel(s_graphics_screen,24,84,752+s_dx,142,14);
     s_graphics_state=label(p,&lv_font_montserrat_24,C_TEXT,"");lv_obj_set_pos(s_graphics_state,16,12);
     s_graphics_mode=graphics_button(p,16,56,330+s_dx/2,52,"Switch ON / OFF",graphics_toggle);
-    s_graphics_filter_btn=graphics_button(p,360+s_dx/2,56,350+s_dx/2,52,"Original",graphics_filter);
+    s_graphics_filter_btn=graphics_button(p,360+s_dx/2,56,350+s_dx/2,52,"Balanced (edge AA)",graphics_filter);
     s_graphics_filter_label=lv_obj_get_child(s_graphics_filter_btn,0);
     lv_obj_t *q=panel(s_graphics_screen,24,238,752+s_dx,150+s_dy,14);
     lv_obj_set_pos(label(q,&lv_font_montserrat_20,C_ACCENT,"Last game sessions (panel submissions)"),16,10);
-    s_graphics_summary=label(q,&lv_font_montserrat_16,C_TEXT,"");lv_obj_set_pos(s_graphics_summary,16,44);
+    s_graphics_summary=label(q,&lv_font_montserrat_14,C_TEXT,"");lv_obj_set_pos(s_graphics_summary,16,36);
     lv_obj_t *note=label(s_graphics_screen,&lv_font_montserrat_14,C_DIM,
-        "Exit game, switch mode, relaunch same scene. Original = fair A/B.\n"
-        "Select + Y: BMP screenshot. CSV: /sd/ortho_on/off_fN_WxH.csv.\n"
+        "Exit game, switch mode, relaunch. Try Balanced or Quality for visual A/B.\n"
+        "Select + Y: BMP screenshot. CSV: /sd/ortho_v2_on/off_fN_WxH.csv.\n"
         "Ortho RX and Bluetooth unchanged. Internal 3D engine unchanged.");
     lv_obj_set_pos(note,24,396+s_dy);lv_obj_set_style_text_line_space(note,4,0);
 }
@@ -3699,7 +3702,7 @@ esp_err_t home_start(void)
         if (nvs_get_u8(h, "bright", &v) == ESP_OK) s_brightness = v;
         if (nvs_get_u8(h, "devapps", &v) == ESP_OK) s_show_dev = v;
         if(nvs_get_u8(h,"ortho_on",&v)==ESP_OK)s_graphics_enabled=v!=0;
-        if(nvs_get_u8(h,"ortho_filter",&v)==ESP_OK&&v<=2)s_graphics_filter=v;
+        if(nvs_get_u8(h,"ortho_fx2",&v)==ESP_OK&&v<=2)s_graphics_filter=v;
         nvs_close(h);
     }
 

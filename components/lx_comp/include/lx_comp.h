@@ -39,7 +39,8 @@ typedef struct {
     bool valid;
     int w,h,filter;
     uint32_t frames,errors,internal,psram,dma;
-    uint64_t elapsed_us,filter_us;
+    uint64_t elapsed_us,filter_us,fx_changed;
+    uint32_t fx_frames,fx_skips;
 } lx_graphics_result_t;
 esp_err_t lx_comp_graphics_set(bool enabled,int filter);
 void lx_comp_graphics_result(bool enabled,lx_graphics_result_t *out);

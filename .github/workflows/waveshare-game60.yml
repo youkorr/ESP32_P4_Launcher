@@ -1,7 +1,7 @@
-name: Waveshare Ortho Graphics Control V1 - IDF 5.5.6
+name: Waveshare Ortho Graphics Control V2 - IDF 5.5.6
 on:
   push:
-    branches: [experimental/ortho-graphics-control-v1]
+    branches: [experimental/ortho-graphics-control-v2]
   workflow_dispatch:
 permissions:
   contents: read
@@ -49,7 +49,7 @@ jobs:
           idf.py -B build_ortho size
           cd build_ortho
           mkdir -p ../../dist
-          python -m esptool --chip esp32p4 merge_bin -o ../../dist/launcher_${{ matrix.board }}_042_ortho_graphics_v1_full.bin @flash_args
+          python -m esptool --chip esp32p4 merge_bin -o ../../dist/launcher_${{ matrix.board }}_042_ortho_graphics_v2_full.bin @flash_args
           cp launcher_${{ matrix.board }}.bin launcher_${{ matrix.board }}.elf launcher_${{ matrix.board }}.map flasher_args.json ../../dist/
           cp ../sdkconfig.${{ matrix.board }} ../../dist/
           cd ../..
@@ -58,6 +58,6 @@ jobs:
           cp build/ortho_rtl/*.bin build/ortho_rtl/LICENCE.rtlwifi_firmware.txt build/ortho_rtl/README.md dist/realtek-firmware/
       - uses: actions/upload-artifact@v4
         with:
-          name: waveshare-ortho-graphics-control-v1
+          name: waveshare-ortho-graphics-control-v2
           path: dist/
           if-no-files-found: error

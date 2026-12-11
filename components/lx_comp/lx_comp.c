@@ -8,6 +8,7 @@
  */
 #include "lx_comp.h"
 #include "ortho_graphics_ab.h"
+#include "ortho_fx.h"
 
 #include <stdio.h>
 #include <stdlib.h>
@@ -35,7 +36,7 @@ static const char *TAG = "lx_comp";
 typedef struct {
     uint32_t elapsed_ms, interval_us, frames, errors;
     uint32_t ppa_us, wait_us, copy_us, submit_us, internal, largest, psram;
-    uint32_t filter_us,dma;
+    uint32_t filter_us,dma,fx_frames,fx_skips,fx_changed;
 } game60_sample_t;
 
 struct lx_surface {
@@ -55,6 +56,10 @@ struct lx_surface {
     bool ortho;
     int filter;
     uint64_t filter_total,stat_filter;
+    uint16_t *fx;
+    size_t fx_bytes;
+    uint64_t fx_changed;
+    uint32_t fx_frames,fx_skips,stat_fx_frames,stat_fx_skips,stat_fx_changed;
 
 };
 
@@ -99,7 +104,7 @@ static bool strip_init(void)
 }
 static lx_surface_t *s_surface;           /* v1: one surface at a time */
 static bool s_graphics_on=true;
-static int s_graphics_filter;
+static int s_graphics_filter=1;
 static lx_graphics_result_t s_graphics_last[2];
 #define PANEL_MAX_FBS 3
 static bool s_fb_clean[PANEL_MAX_FBS];    /* black outside surface rect */
@@ -283,6 +288,11 @@ lx_surface_t *lx_comp_surface_create(int w, int h, lx_scale_t scale, int buffers
             goto out;
         }
     }
+    if(s->filter){
+        s->fx=heap_caps_aligned_alloc(64,bytes,MALLOC_CAP_SPIRAM|MALLOC_CAP_DMA);
+        if(s->fx){s->fx_bytes=bytes;memset(s->fx,0,bytes);}
+        else ESP_LOGW(TAG,"Ortho FX scratch unavailable (%u bytes); original pixels",(unsigned)bytes);
+    }
     s->report = heap_caps_calloc(GAME60_SAMPLES, sizeof(*s->report), MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
     layout(s);
     memset(s_fb_clean, 0, sizeof(s_fb_clean));
@@ -299,19 +309,20 @@ static void game60_save(lx_surface_t *s)
 {
     if (!s->report || !s->report_count || !bsp_sdcard_mounted()) return;
     char path[80];
-    snprintf(path,sizeof(path),"/sd/ortho_%s_f%d_%dx%d.csv",s->ortho?"on":"off",s->filter,s->w,s->h);
+    snprintf(path,sizeof(path),"/sd/ortho_v2_%s_f%d_%dx%d.csv",s->ortho?"on":"off",s->filter,s->w,s->h);
     FILE *f=fopen(path,"w");
     if(!f){ ESP_LOGW(TAG,"Game60 cannot write %s",path); return; }
-    fprintf(f,"elapsed_ms,interval_us,submitted,errors,fps,ppa_us,wait_us,copy_us,submit_us,internal_bytes,largest_bytes,psram_bytes,filter_us,dma_bytes\n");
+    fprintf(f,"elapsed_ms,interval_us,submitted,errors,fps,ppa_us,wait_us,copy_us,submit_us,internal_bytes,largest_bytes,psram_bytes,filter_us,dma_bytes,fx_frames,fx_skips,fx_changed_pixels\n");
     uint32_t first=s->report_count>GAME60_SAMPLES?s->report_count-GAME60_SAMPLES:0;
     for(uint32_t i=first;i<s->report_count;i++){
         const game60_sample_t *r=&s->report[i%GAME60_SAMPLES];
-        fprintf(f,"%lu,%lu,%lu,%lu,%.2f,%lu,%lu,%lu,%lu,%lu,%lu,%lu,%lu,%lu\n",
+        fprintf(f,"%lu,%lu,%lu,%lu,%.2f,%lu,%lu,%lu,%lu,%lu,%lu,%lu,%lu,%lu,%lu,%lu,%lu\n",
             (unsigned long)r->elapsed_ms,(unsigned long)r->interval_us,
             (unsigned long)r->frames,(unsigned long)r->errors,
             r->interval_us ? (double)r->frames*1000000.0/r->interval_us:0.0,
             (unsigned long)r->ppa_us,(unsigned long)r->wait_us,(unsigned long)r->copy_us,
-            (unsigned long)r->submit_us,(unsigned long)r->internal,(unsigned long)r->largest,(unsigned long)r->psram,(unsigned long)r->filter_us,(unsigned long)r->dma);
+            (unsigned long)r->submit_us,(unsigned long)r->internal,(unsigned long)r->largest,(unsigned long)r->psram,(unsigned long)r->filter_us,(unsigned long)r->dma,
+            (unsigned long)r->fx_frames,(unsigned long)r->fx_skips,(unsigned long)r->fx_changed);
     }
     int rc=fclose(f);
     int64_t duration=s->report_last-s->report_start;
@@ -342,7 +353,7 @@ static void destroy_locked(lx_surface_t *s)
         s_graphics_last[s->ortho?1:0]=(lx_graphics_result_t){
             .valid=true,.w=s->w,.h=s->h,.filter=s->filter,.frames=s->frames,.errors=s->report_errors,
             .elapsed_us=s->report_last>s->report_start?(uint64_t)(s->report_last-s->report_start):0,
-            .filter_us=s->filter_total,
+            .filter_us=s->filter_total,.fx_frames=s->fx_frames,.fx_skips=s->fx_skips,.fx_changed=s->fx_changed,
             .internal=heap_caps_get_free_size(MALLOC_CAP_INTERNAL|MALLOC_CAP_8BIT),
             .psram=heap_caps_get_free_size(MALLOC_CAP_SPIRAM),
             .dma=heap_caps_get_free_size(MALLOC_CAP_INTERNAL|MALLOC_CAP_DMA)
@@ -350,6 +361,7 @@ static void destroy_locked(lx_surface_t *s)
     }
     game60_save(s);
     heap_caps_free(s->report);
+    heap_caps_free(s->fx);
     for (int i = 0; i < s->nbuf; i++) heap_caps_free(s->buf[i]);
     heap_caps_free(s);
     if (s == s_surface) s_surface = NULL;
@@ -840,12 +852,14 @@ static void game60_stats(lx_surface_t *s, bool ok)
             .largest=(uint32_t)heap_caps_get_largest_free_block(MALLOC_CAP_INTERNAL|MALLOC_CAP_8BIT),
             .psram=(uint32_t)heap_caps_get_free_size(MALLOC_CAP_SPIRAM),
             .filter_us=n?(uint32_t)(s->stat_filter/n):0,
-            .dma=(uint32_t)heap_caps_get_free_size(MALLOC_CAP_INTERNAL|MALLOC_CAP_DMA)
+            .dma=(uint32_t)heap_caps_get_free_size(MALLOC_CAP_INTERNAL|MALLOC_CAP_DMA),
+            .fx_frames=s->stat_fx_frames,.fx_skips=s->stat_fx_skips,.fx_changed=s->stat_fx_changed
         };
     }
     s->stat_start = now;
     s->stat_frames = s->stat_errors = s->stat_copy_count = 0;
     s->stat_ppa = s->stat_wait = s->stat_copy = s->stat_submit = s->stat_filter = 0;
+    s->stat_fx_frames=s->stat_fx_skips=s->stat_fx_changed=0;
 }
 
 /* With three panel buffers, render into the unused third while the previous
@@ -881,6 +895,19 @@ static esp_err_t present_job(lx_surface_t *s, const void *src)
                                      b->display_rot == 180 ? PPA_SRM_ROTATION_ANGLE_180 :
                                      b->display_rot == 270 ? PPA_SRM_ROTATION_ANGLE_270 :
                                                              PPA_SRM_ROTATION_ANGLE_0;
+    /* Immutable app source, private PSRAM scratch, PPA reads only after sync. */
+    if(s->filter){
+        int64_t ft=esp_timer_get_time();
+        if(s->fx){
+            uint32_t changed=ortho_fx_apply(src,s->fx,s->w,s->h,s->filter);
+            esp_err_t sync=esp_cache_msync(s->fx,s->fx_bytes,ESP_CACHE_MSYNC_FLAG_DIR_C2M);
+            if(sync==ESP_OK){
+                src=s->fx;s->fx_frames++;s->stat_fx_frames++;
+                s->fx_changed+=changed;s->stat_fx_changed+=changed;
+            }else{s->fx_skips++;s->stat_fx_skips++;}
+        }else{s->fx_skips++;s->stat_fx_skips++;}
+        uint64_t dur=esp_timer_get_time()-ft;s->filter_total+=dur;s->stat_filter+=dur;
+    }
     ppa_srm_oper_config_t op = {
         .in = {
             .buffer = src,
@@ -904,21 +931,6 @@ static esp_err_t present_job(lx_surface_t *s, const void *src)
     esp_err_t err = ppa_do_scale_rotate_mirror(s_srm, &op);
     int64_t t1 = esp_timer_get_time();
     s->stat_ppa += t1 - t0;
-    /* Optional horizontal final-image filter, not an internal 3D AA. PPA has
-     * finished writing the hidden buffer. Never mutate the app's RGB565 surface. */
-    if(err==ESP_OK&&s->filter){
-        int64_t ft=esp_timer_get_time();
-        bool turn=b->display_rot==90||b->display_rot==270;
-        int rw=turn?s->dst.h:s->dst.w,rh=turn?s->dst.w:s->dst.h;
-        if(px>=0&&py>=0&&rw>0&&rh>0&&px+rw<=b->display_w&&py+rh<=b->display_h){
-            err=esp_cache_msync(fb,fb_bytes,ESP_CACHE_MSYNC_FLAG_DIR_M2C);
-            if(err==ESP_OK){
-                for(int y=0;y<rh;y++)ortho_filter_row(fb+(py+y)*b->display_w+px,rw,s->filter);
-                err=esp_cache_msync(fb,fb_bytes,ESP_CACHE_MSYNC_FLAG_DIR_C2M);
-            }
-        }
-        uint64_t dur=esp_timer_get_time()-ft;s->filter_total+=dur;s->stat_filter+=dur;
-    }
     if (err == ESP_OK && overlap) {
         t_w = esp_timer_get_time();
         bool ready = bsp_display_wait_flip(FLIP_WAIT_MS);
@@ -1100,7 +1112,7 @@ esp_err_t lx_comp_screenshot(char *path, size_t len)
     struct stat st;
     mkdir("/sd/screenshots", 0775);
     for (int i = 1; i < 1000; i++) {
-        snprintf(name, sizeof(name), "/sd/screenshots/shot_%s_%03d.bmp", s_graphics_on?"on":"off", i);
+        snprintf(name, sizeof(name), "/sd/screenshots/v2_%s_f%d_%03d.bmp", s_graphics_on?"on":"off", s_graphics_on?s_graphics_filter:0, i);
         if (stat(name, &st) != 0) break;
     }
     uint16_t *row = heap_caps_calloc(1, stride, MALLOC_CAP_SPIRAM);
