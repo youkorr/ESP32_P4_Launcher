@@ -708,11 +708,33 @@ E3D_FAST static void light_terms(const e3d_t *e, const float p[3], const float n
     *ks = s <= 0.f ? 0.f : (e->shin_n ? ipow(s, e->shin_n) : powf(s, e->par.shininess)) * specular;
 }
 
+static inline bool extra_light_on(const e3d_t *e)
+{
+    return e->par.sky_light > 0.f || e->par.ground_light > 0.f || e->par.fill_light > 0.f;
+}
+
+/* the sky, ground and fill lights for view-space normal n (unit), in the units of kd */
+static inline float extra_light(const e3d_t *e, const float n[3])
+{
+    const float up[3] = { e->view.m[0][1], e->view.m[1][1], e->view.m[2][1] };   /* world y in view space */
+    float t = dot3(n, up), f = n[2] > 0.f ? n[2] : 0.f;                            /* the camera looks down -z */
+    return (e->par.sky_light * (1.f + t) * 0.5f + e->par.ground_light * (1.f - t) * 0.5f + e->par.fill_light * f) *
+           (1.f / 255.f);
+}
+
 static inline void lit_color(const e3d_t *e, const float base[3], float kd, float ks, float out[3])
 {
     out[0] = clampc(base[0] * (e->par.ambient + kd * e->light.r) + ks * e->light.r);
     out[1] = clampc(base[1] * (e->par.ambient + kd * e->light.g) + ks * e->light.g);
     out[2] = clampc(base[2] * (e->par.ambient + kd * e->light.b) + ks * e->light.b);
+}
+
+/* lit_color with the extra lights of view-space normal n */
+static inline void lit_color_n(const e3d_t *e, const float base[3], float kd, float ks, const float n[3], float out[3])
+{
+    if (extra_light_on(e))
+        kd += extra_light(e, n);
+    lit_color(e, base, kd, ks, out);
 }
 
 static inline float clampxy(float v) { return v < -1e6f ? -1e6f : v > 1e6f ? 1e6f : v; }
@@ -1327,6 +1349,37 @@ static bool light_batch_check(void (*light_batch)(const int16_t *, int16_t *, in
 }
 
 
+/* The sky, ground and fill lights added to the colour factors F (Q11) the batch made: per normal, its
+ * view-space direction again (K times the mesh normal), then extra_light in integers. sign -1 for the
+ * back faces' batch, whose normals point the other way. */
+static void extra_light_batch(const e3d_t *e, const e3d_mesh *mesh, const int16_t *K, int nn, int np, int16_t *nl,
+                              int sign)
+{
+    const float upf[3] = { e->view.m[0][1], e->view.m[1][1], e->view.m[2][1] };
+    int32_t up[3], q[3][3];                     /* Q14 */
+    for (int c = 0; c < 3; c++)
+        up[c] = (int32_t)lrintf(upf[c] * 16384.f);
+    const float lc[3] = { e->light.r, e->light.g, e->light.b };
+    for (int c = 0; c < 3; c++) {               /* Q11 per unit of each term, light colour in */
+        float k = lc[c] * (1.f / 255.f) * 2048.f;
+        q[c][0] = (int32_t)lrintf(e->par.sky_light * 0.5f * k);
+        q[c][1] = (int32_t)lrintf(e->par.ground_light * 0.5f * k);
+        q[c][2] = (int32_t)lrintf(e->par.fill_light * k);
+    }
+    const int16_t *qn = mesh->qn;
+    for (int u = 0; u < nn; u++) {
+        int32_t n0 = qn[u], n1 = qn[np + u], n2 = qn[2 * np + u], w[3];
+        for (int r = 0; r < 3; r++)
+            w[r] = sign * ((K[3 * r] * n0 + K[3 * r + 1] * n1 + K[3 * r + 2] * n2) >> 14);
+        int32_t t = (w[0] * up[0] + w[1] * up[1] + w[2] * up[2]) >> 14;    /* -16384 .. 16384 */
+        int32_t f = w[2] > 0 ? w[2] : 0;
+        for (int c = 0; c < 3; c++) {
+            int32_t add = (q[c][0] * (16384 + t) + q[c][1] * (16384 - t) + q[c][2] * f) >> 14;
+            nl[c * np + u] = sat16(nl[c * np + u] + add);
+        }
+    }
+}
+
 /* the colour factors of the object's normals into g->nl (see above), and
  * with back into g->nlb for back faces too (the batch again, with the normal
  * matrix negated); false
@@ -1393,11 +1446,16 @@ E3D_FAST static bool light_object(const e3d_t *e, geo_t *g, const e3d_mesh *mesh
         s_simd->light(mesh->qn, nl, np, K, e->shin_n);
         if (back)
             s_simd->light(mesh->qn, g->nlb, np, Kb, e->shin_n);
-        return true;
+    } else {
+        light_batch_c(mesh->qn, nl, np, K, e->shin_n);
+        if (back)
+            light_batch_c(mesh->qn, g->nlb, np, Kb, e->shin_n);
     }
-    light_batch_c(mesh->qn, nl, np, K, e->shin_n);
-    if (back)
-        light_batch_c(mesh->qn, g->nlb, np, Kb, e->shin_n);
+    if (extra_light_on(e)) {
+        extra_light_batch(e, mesh, K, nn, np, nl, 1);
+        if (back)
+            extra_light_batch(e, mesh, K, nn, np, g->nlb, -1);
+    }
     return true;
 }
 
@@ -1526,7 +1584,7 @@ E3D_FAST static void draw_object(e3d_t *e, geo_t *g, const job_t *j)
             float mid[3] = { (p0[0] + p1[0] + p2[0]) / 3.f, (p0[1] + p1[1] + p2[1]) / 3.f, (p0[2] + p1[2] + p2[2]) / 3.f };
             float kd, ks;
             light_terms(e, mid, fn, &kd, &ks, specular);
-            lit_color(e, base, kd, ks, v[0].c);
+            lit_color_n(e, base, kd, ks, fn, v[0].c);
             memcpy(v[1].c, v[0].c, sizeof(v[0].c));
             memcpy(v[2].c, v[0].c, sizeof(v[0].c));
         } else {
@@ -1543,6 +1601,8 @@ E3D_FAST static void draw_object(e3d_t *e, geo_t *g, const job_t *j)
                         wn[q] = sign * (nm[q][0] * ln[0] + nm[q][1] * ln[1] + nm[q][2] * ln[2]);
                     norm3(wn);
                     light_terms(e, g->vpos[mesh->nrm_vert[u]], wn, &kd, &ks, specular);
+                    if (extra_light_on(e))
+                        kd += extra_light(e, wn);
                     if (front) {
                         g->lt[u][0] = kd;
                         g->lt[u][1] = ks;

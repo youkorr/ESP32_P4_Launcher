@@ -156,6 +156,10 @@ typedef struct {
     bool  shadows;
     bool  fog_keep_bg;            /* true: pixels nothing was drawn on (a painted sky) keep their
                                      colours; false (default): they get all fog */
+    /* Extra light, all off (0) by default, each scaled by the light's colour like the diffuse term:
+     * sky_light lights faces turning up, ground_light faces turning down (light bounced off the
+     * floor), fill_light faces turning to the camera, so a side away from the light is never flat. */
+    float sky_light, ground_light, fill_light;
     bool  dither;                 /* true: smooth shading keeps its in-between shades in RGB565
                                      through a fixed 4x4 pattern instead of bands; false (default) */
     bool simd_raster;             /* opt-in exact 32-bit depth batches */
