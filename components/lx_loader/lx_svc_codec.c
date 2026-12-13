@@ -133,7 +133,7 @@ static int codc_jpeg_decode(const void *jpg, size_t len, uint16_t *out, int stri
      * is exactly what it writes, because it drops the cache over all of it before it starts, and a
      * rectangle drawn by the CPU just below would otherwise lose what it had not yet written back. */
     size_t need = (size_t)pw * ph * 2, visible = 0;
-    size_t room = ((uintptr_t)out & 63) == 0 && stride == pw ? lx_comp_buffer_room(out, &visible) : 0;
+    size_t room = ((uintptr_t)out & 63) == 0 && stride == w && w == pw ? lx_comp_buffer_room(out, &visible) : 0;
     bool direct = room >= need && (ph == h || visible <= (size_t)stride * h * 2) && (need & 63) == 0;
     if (e == ESP_OK && !direct && !grow(&s_out, &s_out_size, need, false, false)) e = ESP_ERR_NO_MEM;
     if (e == ESP_OK) {
