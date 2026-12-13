@@ -33,6 +33,7 @@
 
 #include <stdint.h>
 #include <stdbool.h>
+#include <stddef.h>
 
 #ifdef __cplusplus
 extern "C" {
@@ -109,6 +110,8 @@ enum {
     E3D_FLAT         = 1u << 3,   /* one colour per triangle */
     E3D_WIRE         = 1u << 4,   /* edges only */
     E3D_HIDDEN       = 1u << 5,
+    E3D_SATIN        = 1u << 8,   /* preserve mesh RGB, soften highlights */
+    E3D_TEXTURED     = 1u << 7,   /* R13 reference metal mode */
     E3D_UNLIT        = 1u << 6,   /* the triangle colours as they are */
 };
 
@@ -117,6 +120,8 @@ typedef struct {
     e3d_mat  m;                   /* model -> world */
     uint32_t flags;               /* E3D_* */
     int32_t  color;               /* 0xRRGGBB for the whole object, -1 = mesh colours */
+    const uint8_t (*material_uv)[2]; /* one pair per vertex, borrowed through e3d_end */
+    uint8_t material_slot;          /* internal: slot + 1; zero = disabled */
 } e3d_object;
 
 void e3d_object_init(e3d_object *o, const e3d_mesh *mesh);
@@ -153,13 +158,46 @@ typedef struct {
                                      colours; false (default): they get all fog */
     bool  dither;                 /* true: smooth shading keeps its in-between shades in RGB565
                                      through a fixed 4x4 pattern instead of bands; false (default) */
+    bool simd_raster;             /* opt-in exact 32-bit depth batches */
+    bool fast_dither;             /* opt-in exact safe-span unrolled scalar dither */
+    bool cache_setup;             /* opt-in per-worker multiband triangle setup cache */
+    bool fast_fog;                /* skip exactly transparent/opaque fog blends */
+    bool precompute_setup;        /* bounded per-geometry-worker triangle setup arena */
+    bool constant_spans;          /* exact constant RGB span path */
+    uint8_t aa;                   /* 0 off, 1 frame AA, 2 tiled AA (fallback to 1) */
 } e3d_params;
 
 typedef struct e3d e3d_t;
 
+/* ESP32-P4 3D SDK v0.1 preview. Texture buffers are immutable, borrowed RGB565
+ * arrays. Level 0 is width*height; next levels halve each dimension, min 1.
+ * UV uses 0..255 on both axes with clamp addressing. Duplicate vertices for
+ * UV seams. Use white mesh colours for neutral lighting. */
+#define E3D_MATERIAL_SLOTS 8
+#define E3D_MATERIAL_LEVELS 4
+enum { E3D_FILTER_NEAREST=0, E3D_FILTER_BILINEAR=1 };
+typedef struct {
+    const uint16_t *pixels[E3D_MATERIAL_LEVELS];
+    uint16_t width,height;
+    uint8_t levels,filter,emission; /* emission: minimum light, 0..255 */
+} e3d_material;
+/* Between frames only. NULL clears slot. Descriptor copied; pixel data borrowed. */
+bool e3d_material_set(e3d_t *e,unsigned slot,const e3d_material *m);
+/* Exactly one UV pair per mesh vertex. NULL uv disables material. */
+bool e3d_object_set_material(e3d_object *o,unsigned slot,const uint8_t (*uv)[2],int count);
+
+
 /* width x height target. threads: 1, or 2 to rasterise half the rows on core 1. */
 e3d_t *e3d_create(int width, int height, int threads);
 void   e3d_destroy(e3d_t *e);
+/* Diagnostic mask: colour/depth/stencil bits 0/1/2 for core 0, 3/4/5 for core 1. */
+unsigned e3d_tile_sram_mask(const e3d_t *e);
+int e3d_active_threads(const e3d_t *e);
+int e3d_tile_height(void);
+const char *e3d_simd_name(void);
+const char *e3d_raster_kernel(const e3d_t *e);
+int e3d_aa_mode(const e3d_t *e); /* actual last frame mode */
+size_t e3d_aa_seam_bytes(const e3d_t *e);
 
 e3d_camera *e3d_cam(e3d_t *e);
 e3d_light  *e3d_light_get(e3d_t *e);
@@ -210,12 +248,20 @@ typedef struct {
      * and of it the planar shadows, transforming the vertices and lighting them; the rest
      * is building and clipping the triangles */
     int t_geo_work_us, t_geo_shadow_us, t_geo_xform_us, t_geo_light_us;
+    int t_aa_us;                  /* included in raster; mode 2: max worker local time + seam wall time */
+    int t_aa_seam_us;             /* tiled seam pass wall time */
+    uint32_t simd_pixels;         /* candidate pixels processed in SIMD blocks */
+    uint32_t setup_hits, setup_misses, setup_workers; /* cache diagnostics */
+    uint32_t prepared_tris, prepared_uses, constant_pixels;
 } e3d_stats;
 const e3d_stats *e3d_get_stats(e3d_t *e);
 
 /* 5x7 text for overlays: A-Z 0-9 and . : - / % + space. scale >= 1. */
 void e3d_text(uint16_t *pixels, int stride, int w, int h, int x, int y, const char *s,
               uint16_t color, int scale);
+
+/* Pixel-exact alternative to e3d_text: clipped horizontal glyph runs. */
+void e3d_text_fast(uint16_t *pixels,int stride,int w,int h,int x,int y,const char *s,uint16_t color,int scale);
 
 #ifdef __cplusplus
 }

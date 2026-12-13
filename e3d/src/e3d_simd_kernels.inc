@@ -157,4 +157,37 @@ E3D_FAST static void simd_copy64(void *dst, const void *src, size_t n)
                          : "+r"(src), "+r"(dst) : : "memory");
 }
 
-static const e3d_simd_t simd_table = { E3D_SIMD_NAME, simd_light, simd_fill64, simd_copy64 };
+/* 8 pixels, two vectors of 4 signed 32-bit lanes. All inputs aligned.
+ * Strict > selects color; vmax updates depth (ties retain same depth).
+ * Floor bypasses the depth test, as in the original renderer. */
+E3D_FAST static void simd_depth8(int32_t *z,const int32_t *candidate,uint32_t *mask,int floor)
+{
+    if(floor) {
+        __asm__ volatile(
+            "esp.vld.128.ip q0, %[w], 16\n\t"
+            "esp.vld.128.ip q1, %[w], 0\n\t"
+            "esp.vst.128.ip q0, %[z], 16\n\t"
+            "esp.vst.128.ip q1, %[z], 0"
+            : [w] "+&r"(candidate), [z] "+&r"(z) : : "memory");
+        for(int i=0;i<8;i++)mask[i]=UINT32_MAX;
+        return;
+    }
+    int32_t *old=z;
+    __asm__ volatile(
+        "esp.vld.128.ip q0, %[w], 16\n\t"
+        "esp.vld.128.ip q1, %[w], 0\n\t"
+        "esp.vld.128.ip q2, %[old], 16\n\t"
+        "esp.vld.128.ip q3, %[old], 0\n\t"
+        "esp.vcmp.gt.s32 q4, q0, q2\n\t"
+        "esp.vcmp.gt.s32 q5, q1, q3\n\t"
+        "esp.vmax.s32 q2, q0, q2\n\t"
+        "esp.vmax.s32 q3, q1, q3\n\t"
+        "esp.vst.128.ip q4, %[m], 16\n\t"
+        "esp.vst.128.ip q5, %[m], 0\n\t"
+        "esp.vst.128.ip q2, %[z], 16\n\t"
+        "esp.vst.128.ip q3, %[z], 0"
+        : [w] "+&r"(candidate), [old] "+&r"(old), [m] "+&r"(mask), [z] "+&r"(z)
+        : : "memory");
+}
+
+static const e3d_simd_t simd_table = { E3D_SIMD_NAME, simd_light, simd_fill64, simd_copy64, simd_depth8 };

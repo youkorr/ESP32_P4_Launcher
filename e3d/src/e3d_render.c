@@ -29,20 +29,33 @@
 #include "e3d_port.h"
 #include "e3d_mem.h"
 #include "e3d_simd.h"
+#include "e3d_material_sample.h"
+#include "e3d_dither_span.h"
 
 #define now_us     e3d_port_time_us
 #define alloc_sram e3d_port_alloc_sram
 #define alloc_fast e3d_port_alloc_any
 #define free_fast  e3d_port_free_aligned
 
-#define SRAM_CHUNKS  8             /* per thread: 8 x 6 KB */
+#ifndef E3D_SRAM_CHUNKS
+#define E3D_SRAM_CHUNKS 8
+#endif
+#define SRAM_CHUNKS E3D_SRAM_CHUNKS /* per thread; 128 x 36 bytes per chunk */
 #define SRAM_RESERVE (40 * 1024)
 #define DMA_RESERVE  (48 * 1024)   /* of that, DMA-capable: SD card transfers and Wi-Fi buffers */
 #define NEAR    2.0f               /* view-space x of the near plane */
+#ifndef TILE_H
 #define TILE_H  16
+#endif
+#if TILE_H != 4 && TILE_H != 8 && TILE_H != 16
+#error Unsupported tile height
+#endif
+#ifndef P4G_FAST_QUALITY
+#define P4G_FAST_QUALITY 1
+#endif
 #define FOG_ZN  2048               /* fog factors by 1/x: 6 mantissa bits of each power of two */
 
-enum { M_FLAT, M_GOURAUD, M_FLOOR, M_SHADOW, M_LINE, M_GLOW };
+enum { M_FLAT, M_GOURAUD, M_FLOOR, M_SHADOW, M_LINE, M_GLOW, M_TEXTURE, M_SDK_TEXTURE0=16 };
 enum { L_FLOOR, L_SHADOW, L_OPAQUE, L_FX, NLAYERS };
 
 /* A primitive in fixed point, 36 bytes, written as 9 words: thousands are
@@ -63,6 +76,15 @@ typedef union {
     uint32_t u[9];
 } prim_t;
 _Static_assert(sizeof(prim_t) == 36, "prim_t size");
+/* The primitive stays 36 bytes. Only repeated band setup is cached, on the
+ * worker that consumes it. Entries are invalidated at every new frame. */
+#define SETUP_N 32
+#define PREP_N 1024 /* per geometry worker; bounded PSRAM arena */
+typedef struct {
+    const prim_t *key;
+    float sl,s01,s12,ex1,ex2,ey1,ey2;
+    float dwdx,dwdy,drdx,drdy,dgdx,dgdy,dbdx,dbdy;
+} setup_t;
 
 /* A layer's primitives, in chunks taken from the thread's pool. Chunks in
  * internal SRAM come first in the pool: writing a primitive there is several
@@ -89,6 +111,10 @@ typedef struct {
     uint16_t *line;                /* render scale: one row stretched to the target width */
     int y0, y1;
     int in_psram;                  /* buffers that went to PSRAM, for e3d_stats */
+    uint32_t simd_pixels;
+    setup_t *setup;
+    uint32_t setup_hits, setup_misses;
+    uint32_t prepared_uses, constant_pixels;
 } tile_t;
 
 typedef struct {
@@ -112,6 +138,8 @@ typedef struct {
     plist_t list[NLAYERS];
     prim_t **pool;                 /* chunks: npool_sram in SRAM, then PSRAM ones */
     int npool, npool_sram, pool_cap, pool_used;
+    setup_t *prepared;
+    unsigned nprepared;
     bin_t *bins;
     void *scratch;                 /* holds the arrays below */
     void *lscratch;                /* holds nl */
@@ -161,6 +189,12 @@ struct e3d {
     int njobs, jobs_cap;
     int next_job;                  /* the next job to take, shared by the threads */
     int next_band;                 /* and the next band to draw */
+    int next_seam;
+    bool aa_tiled;
+    uint16_t *aa_seams;
+    void *aa_seams_alloc;
+    size_t aa_pitch;
+    int64_t aa_local_us[2];
     int task;                      /* what the worker does on go: 0 geometry, 1 raster */
     int nbands;                    /* bands drawn this frame */
     int nbands0;                   /* bands the bins were made for (the target's height) */
@@ -176,11 +210,16 @@ struct e3d {
     e3d_port_sem go, done;
 #endif
     volatile bool quit;
+    bool material_frame_active;
+    e3d_material materials[E3D_MATERIAL_SLOTS];
 };
 
 /* ── Setup ───────────────────────────────────────────────────────────────── */
 
 static void raster(e3d_t *e, int tid);
+static void aa_part(e3d_t *e, int tid);
+static void aa_seams_run(e3d_t *e, int tid);
+static void aa_tile_finish(e3d_t *e, tile_t *tl, int band);
 static void geo_run(e3d_t *e, int tid);
 static bool light_batch_check(void (*light_batch)(const int16_t *, int16_t *, int, const int16_t *, int));
 
@@ -188,6 +227,7 @@ static bool light_batch_check(void (*light_batch)(const int16_t *, int16_t *, in
  * choice per run, made by the first e3d_create */
 static const e3d_simd_t *s_simd;
 static bool s_simd_picked;
+static p4g_depth8_fn s_depth8;
 
 #if E3D_PORT_THREADS
 static int worker_main(void *arg)
@@ -200,7 +240,11 @@ static int worker_main(void *arg)
             continue;
         if (e->quit)
             break;
-        if (e->task)
+        if (e->task == 3)
+            aa_seams_run(e, 1);
+        else if (e->task == 2)
+            aa_part(e, 1);
+        else if (e->task)
             raster(e, 1);
         else
             geo_run(e, 1);
@@ -240,6 +284,7 @@ static void tile_free(tile_t *t)
     if (t->z) free_fast(t->z);
     if (t->s) free_fast(t->s);
     if (t->line) free_fast(t->line);
+    if (t->setup) free_fast(t->setup);
     memset(t, 0, sizeof(*t));
 }
 
@@ -277,6 +322,11 @@ e3d_t *e3d_create(int width, int height, int threads)
         s_simd_picked = true;
         const e3d_simd_t *simd = e3d_simd_pick();
         s_simd = simd && light_batch_check(simd->light) ? simd : NULL;
+        s_depth8 = s_simd && p4g_depth8_check(s_simd->depth8) ? s_simd->depth8 : NULL;
+#if defined(E3D_HOST) && defined(P4G_TEST_DEPTH8)
+        s_depth8=p4g_depth8_c;
+#endif
+        E3D_LOG("Raster depth8: %s",s_depth8?"validated":"scalar fallback");
         E3D_LOG("SIMD: %s", s_simd ? s_simd->name : "none, plain C");
     }
 #if E3D_PORT_THREADS
@@ -292,6 +342,33 @@ e3d_t *e3d_create(int width, int height, int threads)
     (void)threads;
 #endif
     return e;
+}
+
+/* Query actual placement, not the requested allocator flags. */
+unsigned e3d_tile_sram_mask(const e3d_t *e)
+{
+    if(!e)return 0;
+    unsigned mask=0;
+    size_t n=(size_t)e->w*TILE_H;
+    for(int k=0;k<e->threads;++k){
+        const tile_t *t=&e->tile[k];
+        if(e3d_port_is_hp_sram(t->c,n*2))mask|=1u<<(3*k);
+        if(e3d_port_is_hp_sram(t->z,n*4))mask|=2u<<(3*k);
+        if(e3d_port_is_hp_sram(t->s,n))mask|=4u<<(3*k);
+    }
+    return mask;
+}
+int e3d_active_threads(const e3d_t *e){return e?e->threads:0;}
+int e3d_tile_height(void){return TILE_H;}
+const char *e3d_simd_name(void){return s_simd?s_simd->name:"scalar";}
+const char *e3d_raster_kernel(const e3d_t *e)
+{
+    return e&&e->par.simd_raster&&s_depth8?"simd-depth8":"scalar";
+}
+int e3d_aa_mode(const e3d_t *e){return !e||!e->par.aa?0:e->aa_tiled?2:1;}
+size_t e3d_aa_seam_bytes(const e3d_t *e)
+{
+    return e&&e->aa_seams_alloc ? (size_t)(e->nbands-1)*4*e->aa_pitch*sizeof(uint16_t)+63 : 0;
 }
 
 void e3d_destroy(e3d_t *e)
@@ -316,6 +393,7 @@ void e3d_destroy(e3d_t *e)
                 free(g->pool[i]);
         }
         free(g->pool);
+        if(g->prepared)e3d_port_ext_free(g->prepared);
         if (g->bins)
             for (int i = 0; i < e->nbands0 * NLAYERS; i++)
                 if (g->bins[i].i)
@@ -325,6 +403,7 @@ void e3d_destroy(e3d_t *e)
         free(g->lscratch);
     }
     free(e->jobs);
+    if (e->aa_seams_alloc) e3d_port_ext_free(e->aa_seams_alloc);
     tile_free(&e->tile[0]);
     tile_free(&e->tile[1]);
     free(e->xmap);
@@ -334,6 +413,22 @@ void e3d_destroy(e3d_t *e)
 e3d_camera *e3d_cam(e3d_t *e) { return &e->cam; }
 e3d_light *e3d_light_get(e3d_t *e) { return &e->light; }
 e3d_params *e3d_params_get(e3d_t *e) { return &e->par; }
+bool e3d_material_set(e3d_t *e,unsigned slot,const e3d_material *m)
+{
+    if(!e||slot>=E3D_MATERIAL_SLOTS||e->material_frame_active)return false;
+    if(!m){memset(&e->materials[slot],0,sizeof(e3d_material));return true;}
+    if(!p4g_material_valid(m))return false;
+    e->materials[slot]=*m;
+    return true;
+}
+bool e3d_object_set_material(e3d_object *o,unsigned slot,const uint8_t (*uv)[2],int count)
+{
+    if(!o||!o->mesh)return false;
+    if(!uv){o->material_slot=0;o->material_uv=NULL;return true;}
+    if(slot>=E3D_MATERIAL_SLOTS||count!=o->mesh->nverts)return false;
+    o->material_slot=(uint8_t)(slot+1);o->material_uv=uv;
+    return true;
+}
 void e3d_set_focal(e3d_t *e, float f)
 {
     e->focal0 = f;
@@ -446,7 +541,43 @@ static bool bin_grow(bin_t *bin)
 
 /* p (the last one pushed to the layer) into the bins of the bands that rows
  * [y0, y1) touch (0 <= y0, y1 <= h) */
-static inline void bin_prim(const e3d_t *e, geo_t *g, int layer, const prim_t *p, int y0, int y1)
+/* Same floating point expressions as raster_tri; row origin remains
+ * band-local, preserving edge/depth/color rounding. Upper 16 bits of
+ * prim_write's final word are unused, so the primitive remains 36 bytes.
+ * Only triangles spanning >=3 bands amortize the extra PSRAM record. */
+E3D_FAST static void prepare_prim(geo_t *g,prim_t *p)
+{
+    if(!g->prepared||g->nprepared>=PREP_N)return;
+    if(p->mode!=M_FLAT&&p->mode!=M_GOURAUD&&p->mode!=M_FLOOR)return;
+    int i0=0,i1=1,i2=2,t;
+    if(p->y[i1]<p->y[i0]){t=i0;i0=i1;i1=t;}
+    if(p->y[i2]<p->y[i0]){t=i0;i0=i2;i2=t;}
+    if(p->y[i2]<p->y[i1]){t=i1;i1=i2;i2=t;}
+    const float k4=1.f/SUB;
+    float x0=p->x[i0]*k4,x1=p->x[i1]*k4,x2=p->x[i2]*k4;
+    float y0=p->y[i0]*k4,y1=p->y[i1]*k4,y2=p->y[i2]*k4;
+    float area=(x1-x0)*(y2-y0)-(x2-x0)*(y1-y0);
+    if(!(fabsf(area)>1e-3f))return;
+    setup_t *sc=&g->prepared[g->nprepared++];
+    sc->sl=(x2-x0)/(y2-y0);
+    sc->s01=y1>y0?(x1-x0)/(y1-y0):0.f;
+    sc->s12=y2>y1?(x2-x1)/(y2-y1):0.f;
+    float ia=1.f/area;
+    float ex1=(y2-y0)*ia,ex2=(y1-y0)*ia,ey1=(x2-x0)*ia,ey2=(x1-x0)*ia;
+    sc->ex1=ex1;sc->ex2=ex2;sc->ey1=ey1;sc->ey2=ey2;
+    sc->dwdx=(float)(p->w[i1]-p->w[i0])*ex1-(float)(p->w[i2]-p->w[i0])*ex2;
+    sc->dwdy=(float)(p->w[i2]-p->w[i0])*ey2-(float)(p->w[i1]-p->w[i0])*ey1;
+    if(p->mode!=M_FLAT){
+#define PREP_GRAD(A,dx,dy) do{ \
+        sc->dx=(float)(A[i1]-A[i0])*65536.f*ex1-(float)(A[i2]-A[i0])*65536.f*ex2; \
+        sc->dy=(float)(A[i2]-A[i0])*65536.f*ey2-(float)(A[i1]-A[i0])*65536.f*ey1; \
+    }while(0)
+        PREP_GRAD(p->r,drdx,drdy);PREP_GRAD(p->g,dgdx,dgdy);PREP_GRAD(p->b,dbdx,dbdy);
+#undef PREP_GRAD
+    }
+    p->u[8]=(p->u[8]&0xffffu)|((uint32_t)g->nprepared<<16);
+}
+static inline void bin_prim(const e3d_t *e, geo_t *g, int layer, prim_t *p, int y0, int y1)
 {
     (void)p;
     if (y1 <= y0)
@@ -455,6 +586,7 @@ static inline void bin_prim(const e3d_t *e, geo_t *g, int layer, const prim_t *p
     unsigned b = (unsigned)y0 / TILE_H, b1 = (unsigned)(y1 - 1) / TILE_H;
     if (b1 >= (unsigned)e->nbands)
         b1 = (unsigned)e->nbands - 1;
+    if(e->par.precompute_setup&&b1>=b+2)prepare_prim(g,p);
     bin_t *bin = &g->bins[b * NLAYERS + layer];
     for (; b <= b1; b++, bin += NLAYERS) {
         if (__builtin_expect(bin->n == bin->cap, 0) && !bin_grow(bin))
@@ -467,6 +599,7 @@ void e3d_begin(e3d_t *e, uint16_t *pixels, int stride)
 {
     e->fb = pixels;
     e->stride = stride;
+    e->material_frame_active=(pixels!=NULL);
 #ifndef E3D_HOST
     /* One more SRAM chunk a frame, for the thread with fewer, while the
      * internal heap keeps SRAM_RESERVE free for the launcher and the app, and
@@ -482,6 +615,7 @@ void e3d_begin(e3d_t *e, uint16_t *pixels, int stride)
 #endif
     for (int k = 0; k < 2; k++) {
         e->geo[k].pool_used = 0;
+        e->geo[k].nprepared=0;
         for (int i = 0; i < NLAYERS; i++)
             e->geo[k].list[i].n = 0;
         e->geo[k].tris_drawn = e->geo[k].shadow_tris = 0;
@@ -549,7 +683,7 @@ static inline float ipow(float s, int n)
  * corner and used with any surface colour:
  *   colour = base * (ambient + kd * light) + ks * light
  * kd: diffuse (n.L), ks: Blinn-Phong highlight. */
-E3D_FAST static void light_terms(const e3d_t *e, const float p[3], const float n[3], float *kd, float *ks)
+E3D_FAST static void light_terms(const e3d_t *e, const float p[3], const float n[3], float *kd, float *ks, float specular)
 {
     /* in view space: the camera is at the origin */
     const float *lp = e->vlight;
@@ -566,7 +700,7 @@ E3D_FAST static void light_terms(const e3d_t *e, const float p[3], const float n
     norm3(H);
     float s = dot3(n, H);
     *kd = d * e->par.diffuse * (1.f / 255.f);
-    *ks = s <= 0.f ? 0.f : (e->shin_n ? ipow(s, e->shin_n) : powf(s, e->par.shininess)) * e->par.specular;
+    *ks = s <= 0.f ? 0.f : (e->shin_n ? ipow(s, e->shin_n) : powf(s, e->par.shininess)) * specular;
 }
 
 static inline void lit_color(const e3d_t *e, const float base[3], float kd, float ks, float out[3])
@@ -1194,7 +1328,7 @@ static bool light_batch_check(void (*light_batch)(const int16_t *, int16_t *, in
  * when the batch does not apply and corners are lit one by one: a scale that
  * is not uniform, or a shininess that is not a whole number */
 E3D_FAST static bool light_object(const e3d_t *e, geo_t *g, const e3d_mesh *mesh, const float nm[3][3], int16_t K[16],
-                                  bool back)
+                                  bool back, float specular)
 {
     if (!mesh->qn || !mesh->nnorm || !e->shin_n)
         return false;
@@ -1209,7 +1343,7 @@ E3D_FAST static bool light_object(const e3d_t *e, geo_t *g, const e3d_mesh *mesh
     const float lc[3] = { e->light.r, e->light.g, e->light.b };
     for (int c = 0; c < 3; c++) {
         K[9 + c] = sat16(lrintf(e->par.diffuse * (1.f / 255.f) * lc[c] * 2048.f));
-        K[12 + c] = sat16(lrintf(e->par.specular * lc[c] * 16.f));
+        K[12 + c] = sat16(lrintf(specular * lc[c] * 16.f));
     }
     K[15] = sat16(lrintf(e->par.ambient * 2048.f));
 
@@ -1327,7 +1461,8 @@ E3D_FAST static void draw_object(e3d_t *e, geo_t *g, const job_t *j)
     int16_t K[16] __attribute__((aligned(16)));
     bool back = wire || (o->flags & E3D_DOUBLE_SIDED);   /* back faces drawn often enough to batch */
     int64_t tli = now_us();
-    bool batch = !unlit && !flat && light_object(e, g, mesh, nm, K, back);
+    float specular = e->par.specular * ((o->flags & E3D_SATIN) ? 0.65f : 1.f);
+    bool batch = !unlit && !flat && light_object(e, g, mesh, nm, K, back, specular);
     g->t_light += (int32_t)(now_us() - tli);
     int np = (mesh->nnorm + 7) & ~7;
 
@@ -1385,7 +1520,7 @@ E3D_FAST static void draw_object(e3d_t *e, geo_t *g, const job_t *j)
             norm3(fn);
             float mid[3] = { (p0[0] + p1[0] + p2[0]) / 3.f, (p0[1] + p1[1] + p2[1]) / 3.f, (p0[2] + p1[2] + p2[2]) / 3.f };
             float kd, ks;
-            light_terms(e, mid, fn, &kd, &ks);
+            light_terms(e, mid, fn, &kd, &ks, specular);
             lit_color(e, base, kd, ks, v[0].c);
             memcpy(v[1].c, v[0].c, sizeof(v[0].c));
             memcpy(v[2].c, v[0].c, sizeof(v[0].c));
@@ -1402,7 +1537,7 @@ E3D_FAST static void draw_object(e3d_t *e, geo_t *g, const job_t *j)
                     for (int q = 0; q < 3; q++)
                         wn[q] = sign * (nm[q][0] * ln[0] + nm[q][1] * ln[1] + nm[q][2] * ln[2]);
                     norm3(wn);
-                    light_terms(e, g->vpos[mesh->nrm_vert[u]], wn, &kd, &ks);
+                    light_terms(e, g->vpos[mesh->nrm_vert[u]], wn, &kd, &ks, specular);
                     if (front) {
                         g->lt[u][0] = kd;
                         g->lt[u][1] = ks;
@@ -1428,7 +1563,52 @@ E3D_FAST static void draw_object(e3d_t *e, geo_t *g, const job_t *j)
             continue;
         }
         if (fast) {
-            push_sv(e, g, layer, mode, &sv[i0], &sv[i1], &sv[i2], rgb);
+            int draw_mode=mode;
+            /* Preserve canopy, exhaust caps and unlit effects as Gouraud. */
+            unsigned slot=(unsigned)o->material_slot-1u;
+            if(mode==M_GOURAUD && o->material_uv && slot<E3D_MATERIAL_SLOTS &&
+               e->materials[slot].levels){
+                const e3d_material *mat=&e->materials[slot];
+                const uint8_t *uv[3]={o->material_uv[i0],o->material_uv[i1],o->material_uv[i2]};
+                const sv_t *vv[3]={&sv[i0],&sv[i1],&sv[i2]};
+                unsigned mip=0;
+                /* Conservative per-triangle mip from screen-space edge footprint.
+                 * Projected positions are 12.4 fixed point. No per-pixel LOD cost. */
+                for(int k=0;k<3;++k){
+                    int j=(k+1)%3;
+                    unsigned dx=(unsigned)abs(vv[k]->x-vv[j]->x);
+                    unsigned dy=(unsigned)abs(vv[k]->y-vv[j]->y);
+                    unsigned dp=dx>dy?dx:dy;if(!dp)dp=1;
+                    unsigned du=(unsigned)abs((int)uv[k][0]-uv[j][0])*mat->width;
+                    unsigned dv=(unsigned)abs((int)uv[k][1]-uv[j][1])*mat->height;
+                    unsigned footprint=(du>dv?du:dv)*16u;
+                    unsigned level=0;
+                    while(level+1<mat->levels&&footprint>dp*510u){++level;footprint>>=1;}
+                    if(level>mip)mip=level;
+                }
+                for(int k=0;k<3;++k){
+                    unsigned l=(rgb[k][0]+2u*rgb[k][1]+rgb[k][2])/4u;
+                    rgb[k][0]=uv[k][0];rgb[k][1]=uv[k][1];rgb[k][2]=(uint8_t)l;
+                }
+                draw_mode=M_SDK_TEXTURE0+(int)(slot*E3D_MATERIAL_LEVELS+mip);
+            } else if ((o->flags & E3D_TEXTURED) && mode==M_GOURAUD && tri->r>=42) {
+                const float *a=mesh->pos[i0], *b=mesh->pos[i1], *c=mesh->pos[i2];
+                float ax=b[0]-a[0], ay=b[1]-a[1], az=b[2]-a[2];
+                float bx=c[0]-a[0], by=c[1]-a[1], bz=c[2]-a[2];
+                float nx=fabsf(ay*bz-az*by), ny=fabsf(az*bx-ax*bz), nz=fabsf(ax*by-ay*bx);
+                int uaxis=(nx>ny&&nx>nz)?2:0;
+                int vaxis=(ny>=nx&&ny>=nz)?2:1;
+                for(int k=0;k<3;++k){
+                    const float *p=mesh->pos[tri->v[k]];
+                    int l=(rgb[k][0]+2*rgb[k][1]+rgb[k][2])/4;
+                    float u=(p[uaxis]+3.5f)*34.f, v=(p[vaxis]+3.5f)*34.f;
+                    rgb[k][0]=(uint8_t)fminf(255.f,fmaxf(0.f,u));
+                    rgb[k][1]=(uint8_t)fminf(255.f,fmaxf(0.f,v));
+                    rgb[k][2]=(uint8_t)l;
+                }
+                draw_mode=M_TEXTURE;
+            }
+            push_sv(e, g, layer, draw_mode, &sv[i0], &sv[i1], &sv[i2], rgb);
             continue;
         }
         if (batched)
@@ -1549,7 +1729,211 @@ static inline void span_c(float c, int32_t d, int n, int32_t *ci, int32_t *di)
     if (xs < 0) xs = 0;                                                    \
     if (xe > W) xe = W
 
-E3D_FAST static void raster_tri(const e3d_t *e, const prim_t *p, tile_t *tl)
+/* R13 reference material, retained for reproducibility. */
+static const uint8_t r13_metal[4096]={
+55,55,55,55,55,55,55,55,55,55,55,55,55,55,55,55,55,55,55,55,55,55,55,55,55,55,55,55,55,55,55,55,
+55,55,55,55,55,55,55,55,55,55,55,55,55,55,55,55,55,55,55,55,55,55,55,55,55,55,55,55,55,55,55,55,
+55,111,111,111,111,111,111,111,111,111,111,111,111,111,111,111,111,111,111,111,111,111,111,111,111,111,111,111,111,111,111,111,
+55,111,111,111,111,111,111,111,111,111,111,111,111,111,111,111,111,111,111,111,111,111,111,111,111,111,111,111,111,111,111,111,
+55,111,239,239,239,239,239,239,239,239,239,239,239,239,239,239,239,239,239,239,239,239,239,239,239,239,239,239,239,239,239,239,
+55,111,239,239,239,239,239,239,239,239,239,239,239,239,239,239,239,239,239,239,239,239,239,239,239,239,239,239,239,239,239,239,
+55,111,239,193,196,199,183,186,189,192,195,198,182,185,188,191,194,197,200,184,187,190,193,196,199,183,186,189,192,195,198,182,
+55,111,239,194,197,200,184,187,190,193,196,199,183,186,189,192,195,198,182,185,188,191,194,197,200,184,187,190,193,196,199,183,
+55,111,239,190,235,235,235,195,182,188,194,200,187,193,199,186,192,198,185,191,197,184,190,196,183,189,195,182,188,194,200,187,
+55,111,239,192,235,235,235,197,184,190,196,183,189,195,182,188,194,200,187,193,199,186,192,198,185,191,197,184,190,196,183,189,
+55,111,239,187,235,235,235,185,194,184,193,183,192,182,191,200,190,199,189,198,188,197,187,196,186,195,185,194,184,193,183,192,
+55,111,239,190,235,235,235,188,197,187,196,186,195,185,194,184,193,183,192,182,191,200,190,199,189,198,188,197,187,196,186,195,
+55,111,239,184,235,235,235,194,187,199,192,185,197,190,183,195,188,200,193,186,198,191,184,196,189,182,194,187,199,192,185,197,
+55,111,239,188,235,235,235,198,191,184,196,189,182,194,187,199,192,185,197,190,183,195,188,200,193,186,198,191,184,196,189,182,
+55,111,239,200,196,192,188,184,199,195,191,187,183,198,194,190,186,182,197,193,189,185,200,196,192,188,184,199,195,191,187,183,
+55,111,239,186,182,197,193,189,185,200,196,192,188,184,199,195,191,187,183,198,194,190,186,182,197,193,189,185,200,196,192,188,
+55,111,239,197,196,195,194,123,70,70,123,123,70,70,123,123,70,70,123,123,70,70,123,123,195,194,193,192,191,190,189,188,
+55,111,239,184,183,182,200,123,70,70,123,123,70,70,123,123,70,70,123,123,70,70,123,123,182,200,199,198,197,196,195,194,
+55,111,239,194,196,198,200,123,70,70,123,123,70,70,123,123,70,70,123,123,70,70,123,123,198,200,183,185,187,189,191,193,
+55,111,239,182,184,186,188,123,70,70,123,123,70,70,123,123,70,70,123,123,70,70,123,123,186,188,190,192,194,196,198,200,
+55,111,239,191,196,182,187,123,70,70,123,123,70,70,123,123,70,70,123,123,70,70,123,123,182,187,192,197,183,188,193,198,
+55,111,239,199,185,190,195,123,70,70,123,123,70,70,123,123,70,70,123,123,70,70,123,123,190,195,200,186,191,196,182,187,
+55,111,239,188,196,185,193,123,70,70,123,123,70,70,123,123,70,70,123,123,70,70,123,123,185,193,182,190,198,187,195,184,
+55,111,239,197,186,194,183,123,70,70,123,123,70,70,123,123,70,70,123,123,70,70,123,123,194,183,191,199,188,196,185,193,
+55,111,239,185,196,188,199,123,70,70,123,123,70,70,123,123,70,70,123,123,70,70,123,123,188,199,191,183,194,186,197,189,
+55,111,239,195,187,198,190,123,70,70,123,123,70,70,123,123,70,70,123,123,70,70,123,123,198,190,182,193,185,196,188,199,
+55,111,239,182,196,191,186,123,70,70,123,123,70,70,123,123,70,70,123,123,70,70,123,123,191,186,200,195,190,185,199,194,
+55,111,239,193,188,183,197,123,70,70,123,123,70,70,123,123,70,70,123,123,70,70,123,123,183,197,192,187,182,196,191,186,
+55,111,239,198,196,194,192,190,188,186,184,182,199,197,195,193,191,189,187,185,183,200,198,196,194,192,190,188,186,184,182,199,
+55,111,239,191,189,187,185,183,200,198,196,194,192,190,188,186,184,182,199,197,195,193,191,189,187,185,183,200,198,196,194,192,
+55,111,239,195,196,197,198,199,200,182,183,184,185,186,187,188,189,190,191,192,193,194,195,196,197,198,199,200,182,183,184,185,
+55,111,239,189,190,191,192,193,194,195,196,197,198,199,200,182,183,184,185,186,187,188,189,190,191,192,193,194,195,196,197,198,
+55,111,239,192,196,200,185,189,193,197,182,186,190,194,198,183,187,191,195,199,184,188,192,196,200,185,189,193,197,182,186,190,
+55,111,239,187,191,195,199,184,188,192,196,200,185,189,193,197,182,186,190,194,198,183,187,191,195,199,184,188,192,196,200,185,
+55,111,239,189,196,184,191,198,186,193,200,188,195,183,190,197,185,192,199,187,194,182,189,196,184,191,198,186,193,200,188,195,
+55,111,239,185,192,199,187,194,182,189,196,184,191,198,186,193,200,188,195,183,190,197,185,192,199,187,194,182,189,196,184,191,
+55,111,239,186,196,187,197,188,198,189,199,190,200,191,182,192,183,193,184,194,185,195,186,196,187,197,188,198,189,199,190,200,
+55,111,239,183,193,184,194,185,195,186,196,187,197,188,198,189,199,190,200,191,182,192,183,193,184,194,185,195,186,196,187,197,
+55,111,239,183,196,190,184,197,191,185,198,192,186,199,193,187,200,194,188,182,195,189,183,196,190,184,197,191,185,198,192,186,
+55,111,239,200,194,188,182,195,189,183,196,190,184,197,191,185,198,192,186,199,193,187,200,194,188,182,195,189,183,196,190,184,
+55,111,239,199,196,193,190,187,184,200,197,194,191,188,185,182,198,195,192,189,186,183,199,196,193,190,187,184,200,197,194,191,
+55,111,239,198,195,192,189,186,183,199,196,193,190,187,184,200,197,194,191,188,185,182,198,195,192,189,186,183,199,196,193,190,
+55,111,239,196,196,196,196,196,196,196,196,196,196,196,196,196,196,196,196,196,196,196,196,196,196,196,196,196,196,196,196,196,
+55,111,239,196,196,196,196,196,196,196,196,196,196,196,196,196,196,196,196,196,196,196,196,196,196,196,196,196,196,196,196,196,
+55,111,239,193,196,199,183,186,189,192,195,198,182,185,188,191,194,197,200,184,187,190,193,196,199,183,186,189,192,195,198,182,
+55,111,239,194,197,200,184,187,190,193,196,199,183,186,189,192,195,198,182,185,188,191,194,197,200,184,187,190,193,196,199,183,
+55,111,239,190,196,183,189,195,182,188,194,200,187,193,199,186,192,198,185,191,197,184,190,196,183,189,195,182,188,194,200,187,
+55,111,239,192,198,185,191,197,184,190,196,183,189,195,182,188,194,200,187,193,199,186,192,198,185,191,197,184,190,196,183,189,
+55,111,239,187,196,186,195,185,194,184,193,183,192,182,191,200,190,199,189,198,188,197,187,196,186,195,185,194,184,193,183,192,
+55,111,239,190,199,189,198,188,197,187,196,186,195,185,194,184,193,183,192,182,191,200,190,199,189,198,188,197,187,196,186,195,
+55,111,239,184,196,189,182,194,187,199,192,185,197,190,183,195,188,200,193,186,198,191,184,196,189,235,235,235,199,192,185,197,
+55,111,239,188,200,193,186,198,191,184,196,189,182,194,187,199,192,185,197,190,183,195,188,200,193,235,235,235,184,196,189,182,
+55,111,239,200,196,192,188,184,199,195,191,187,183,198,194,190,186,182,197,193,189,185,200,196,192,235,235,235,195,191,187,183,
+55,111,239,186,182,197,193,189,185,200,196,192,188,184,199,195,191,187,183,198,194,190,186,182,197,235,235,235,200,196,192,188,
+55,111,239,197,196,195,194,193,192,191,190,189,188,187,186,185,184,183,182,200,199,198,197,196,195,235,235,235,191,190,189,188,
+55,111,239,184,183,182,200,199,198,197,196,195,194,193,192,191,190,189,188,187,186,185,184,183,182,235,235,235,197,196,195,194,
+55,111,239,194,196,198,200,183,185,187,189,191,193,195,197,199,182,184,186,188,190,192,194,196,198,200,183,185,187,189,191,193,
+55,111,239,182,184,186,188,190,192,194,196,198,200,183,185,187,189,191,193,195,197,199,182,184,186,188,190,192,194,196,198,200,
+55,111,239,191,196,182,187,192,197,183,188,193,198,184,189,194,199,185,190,195,200,186,191,196,182,187,192,197,183,188,193,198,
+55,111,239,199,185,190,195,200,186,191,196,182,187,192,197,183,188,193,198,184,189,194,199,185,190,195,200,186,191,196,182,187,
+55,111,239,188,196,185,193,182,190,198,187,195,184,192,200,189,197,186,194,183,191,199,188,196,185,193,182,190,198,187,195,184,
+55,111,239,197,186,194,183,191,199,188,196,185,193,182,190,198,187,195,184,192,200,189,197,186,194,183,191,199,188,196,185,193,
+55,111,239,185,196,188,199,191,183,194,186,197,189,200,192,184,195,187,198,190,182,193,185,196,188,199,191,183,194,186,197,189,
+55,111,239,195,187,198,190,182,193,185,196,188,199,191,183,194,186,197,189,200,192,184,195,187,198,190,182,193,185,196,188,199,
+55,55,55,55,55,55,55,55,55,55,55,55,55,55,55,55,55,55,55,55,55,55,55,55,55,55,55,55,55,55,55,55,
+55,55,55,55,55,55,55,55,55,55,55,55,55,55,55,55,55,55,55,55,55,55,55,55,55,55,55,55,55,55,55,55,
+55,111,111,111,111,111,111,111,111,111,111,111,111,111,111,111,111,111,111,111,111,111,111,111,111,111,111,111,111,111,111,111,
+55,111,111,111,111,111,111,111,111,111,111,111,111,111,111,111,111,111,111,111,111,111,111,111,111,111,111,111,111,111,111,111,
+55,111,239,239,239,239,239,239,239,239,239,239,239,239,239,239,239,239,239,239,239,239,239,239,239,239,239,239,239,239,239,239,
+55,111,239,239,239,239,239,239,239,239,239,239,239,239,239,239,239,239,239,239,239,239,239,239,239,239,239,239,239,239,239,239,
+55,111,239,192,196,200,185,189,193,197,182,186,190,194,198,183,187,191,195,199,184,188,192,196,200,185,189,193,197,182,186,190,
+55,111,239,187,191,195,199,184,188,192,196,200,185,189,193,197,182,186,190,194,198,183,187,191,195,199,184,188,192,196,200,185,
+55,111,239,189,235,235,235,198,186,193,200,188,195,183,190,197,185,192,199,187,194,182,189,196,184,191,198,186,193,200,188,195,
+55,111,239,185,235,235,235,194,182,189,196,184,191,198,186,193,200,188,195,183,190,197,185,192,199,187,194,182,189,196,184,191,
+55,111,239,186,235,235,235,188,198,189,199,190,200,191,182,192,183,193,184,194,185,195,186,196,187,197,188,198,189,199,190,200,
+55,111,239,183,235,235,235,185,195,186,196,187,197,188,198,189,199,190,200,191,182,192,183,193,184,194,185,195,186,196,187,197,
+55,111,239,183,235,235,235,197,191,185,198,192,186,199,193,187,200,194,188,182,195,189,183,196,190,184,197,191,185,198,192,186,
+55,111,239,200,235,235,235,195,189,183,196,190,184,197,191,185,198,192,186,199,193,187,200,194,188,182,195,189,183,196,190,184,
+55,111,239,199,196,193,190,187,184,200,197,194,191,188,185,182,198,195,192,189,186,183,199,196,193,190,187,184,200,197,194,191,
+55,111,239,198,195,192,189,186,183,199,196,193,190,187,184,200,197,194,191,188,185,182,198,195,192,189,186,183,199,196,193,190,
+55,111,239,196,196,196,196,123,70,70,123,123,70,70,123,123,70,70,123,123,70,70,123,123,196,196,196,196,196,196,196,196,
+55,111,239,196,196,196,196,123,70,70,123,123,70,70,123,123,70,70,123,123,70,70,123,123,196,196,196,196,196,196,196,196,
+55,111,239,193,196,199,183,123,70,70,123,123,70,70,123,123,70,70,123,123,70,70,123,123,199,183,186,189,192,195,198,182,
+55,111,239,194,197,200,184,123,70,70,123,123,70,70,123,123,70,70,123,123,70,70,123,123,200,184,187,190,193,196,199,183,
+55,111,239,190,196,183,189,123,70,70,123,123,70,70,123,123,70,70,123,123,70,70,123,123,183,189,195,182,188,194,200,187,
+55,111,239,192,198,185,191,123,70,70,123,123,70,70,123,123,70,70,123,123,70,70,123,123,185,191,197,184,190,196,183,189,
+55,111,239,187,196,186,195,123,70,70,123,123,70,70,123,123,70,70,123,123,70,70,123,123,186,195,185,194,184,193,183,192,
+55,111,239,190,199,189,198,123,70,70,123,123,70,70,123,123,70,70,123,123,70,70,123,123,189,198,188,197,187,196,186,195,
+55,111,239,184,196,189,182,123,70,70,123,123,70,70,123,123,70,70,123,123,70,70,123,123,189,182,194,187,199,192,185,197,
+55,111,239,188,200,193,186,123,70,70,123,123,70,70,123,123,70,70,123,123,70,70,123,123,193,186,198,191,184,196,189,182,
+55,111,239,200,196,192,188,123,70,70,123,123,70,70,123,123,70,70,123,123,70,70,123,123,192,188,184,199,195,191,187,183,
+55,111,239,186,182,197,193,123,70,70,123,123,70,70,123,123,70,70,123,123,70,70,123,123,197,193,189,185,200,196,192,188,
+55,111,239,197,196,195,194,193,192,191,190,189,188,187,186,185,184,183,182,200,199,198,197,196,195,194,193,192,191,190,189,188,
+55,111,239,184,183,182,200,199,198,197,196,195,194,193,192,191,190,189,188,187,186,185,184,183,182,200,199,198,197,196,195,194,
+55,111,239,194,196,198,200,183,185,187,189,191,193,195,197,199,182,184,186,188,190,192,194,196,198,200,183,185,187,189,191,193,
+55,111,239,182,184,186,188,190,192,194,196,198,200,183,185,187,189,191,193,195,197,199,182,184,186,188,190,192,194,196,198,200,
+55,111,239,191,196,182,187,192,197,183,188,193,198,184,189,194,199,185,190,195,200,186,191,196,182,187,192,197,183,188,193,198,
+55,111,239,199,185,190,195,200,186,191,196,182,187,192,197,183,188,193,198,184,189,194,199,185,190,195,200,186,191,196,182,187,
+55,111,239,188,196,185,193,182,190,198,187,195,184,192,200,189,197,186,194,183,191,199,188,196,185,193,182,190,198,187,195,184,
+55,111,239,197,186,194,183,191,199,188,196,185,193,182,190,198,187,195,184,192,200,189,197,186,194,183,191,199,188,196,185,193,
+55,111,239,185,196,188,199,191,183,194,186,197,189,200,192,184,195,187,198,190,182,193,185,196,188,199,191,183,194,186,197,189,
+55,111,239,195,187,198,190,182,193,185,196,188,199,191,183,194,186,197,189,200,192,184,195,187,198,190,182,193,185,196,188,199,
+55,111,239,182,196,191,186,200,195,190,185,199,194,189,184,198,193,188,183,197,192,187,182,196,191,186,200,195,190,185,199,194,
+55,111,239,193,188,183,197,192,187,182,196,191,186,200,195,190,185,199,194,189,184,198,193,188,183,197,192,187,182,196,191,186,
+55,111,239,198,196,194,192,190,188,186,184,182,199,197,195,193,191,189,187,185,183,200,198,196,194,192,190,188,186,184,182,199,
+55,111,239,191,189,187,185,183,200,198,196,194,192,190,188,186,184,182,199,197,195,193,191,189,187,185,183,200,198,196,194,192,
+55,111,239,195,196,197,198,199,200,182,183,184,185,186,187,188,189,190,191,192,193,194,195,196,197,198,199,200,182,183,184,185,
+55,111,239,189,190,191,192,193,194,195,196,197,198,199,200,182,183,184,185,186,187,188,189,190,191,192,193,194,195,196,197,198,
+55,111,239,192,196,200,185,189,193,197,182,186,190,194,198,183,187,191,195,199,184,188,192,196,200,185,189,193,197,182,186,190,
+55,111,239,187,191,195,199,184,188,192,196,200,185,189,193,197,182,186,190,194,198,183,187,191,195,199,184,188,192,196,200,185,
+55,111,239,189,196,184,191,198,186,193,200,188,195,183,190,197,185,192,199,187,194,182,189,196,184,191,198,186,193,200,188,195,
+55,111,239,185,192,199,187,194,182,189,196,184,191,198,186,193,200,188,195,183,190,197,185,192,199,187,194,182,189,196,184,191,
+55,111,239,186,196,187,197,188,198,189,199,190,200,191,182,192,183,193,184,194,185,195,186,196,187,197,188,198,189,199,190,200,
+55,111,239,183,193,184,194,185,195,186,196,187,197,188,198,189,199,190,200,191,182,192,183,193,184,194,185,195,186,196,187,197,
+55,111,239,183,196,190,184,197,191,185,198,192,186,199,193,187,200,194,188,182,195,189,183,196,190,235,235,235,185,198,192,186,
+55,111,239,200,194,188,182,195,189,183,196,190,184,197,191,185,198,192,186,199,193,187,200,194,188,235,235,235,183,196,190,184,
+55,111,239,199,196,193,190,187,184,200,197,194,191,188,185,182,198,195,192,189,186,183,199,196,193,235,235,235,200,197,194,191,
+55,111,239,198,195,192,189,186,183,199,196,193,190,187,184,200,197,194,191,188,185,182,198,195,192,235,235,235,199,196,193,190,
+55,111,239,196,196,196,196,196,196,196,196,196,196,196,196,196,196,196,196,196,196,196,196,196,196,235,235,235,196,196,196,196,
+55,111,239,196,196,196,196,196,196,196,196,196,196,196,196,196,196,196,196,196,196,196,196,196,196,235,235,235,196,196,196,196,
+55,111,239,193,196,199,183,186,189,192,195,198,182,185,188,191,194,197,200,184,187,190,193,196,199,183,186,189,192,195,198,182,
+55,111,239,194,197,200,184,187,190,193,196,199,183,186,189,192,195,198,182,185,188,191,194,197,200,184,187,190,193,196,199,183,
+55,111,239,190,196,183,189,195,182,188,194,200,187,193,199,186,192,198,185,191,197,184,190,196,183,189,195,182,188,194,200,187,
+55,111,239,192,198,185,191,197,184,190,196,183,189,195,182,188,194,200,187,193,199,186,192,198,185,191,197,184,190,196,183,189,
+55,111,239,187,196,186,195,185,194,184,193,183,192,182,191,200,190,199,189,198,188,197,187,196,186,195,185,194,184,193,183,192,
+55,111,239,190,199,189,198,188,197,187,196,186,195,185,194,184,193,183,192,182,191,200,190,199,189,198,188,197,187,196,186,195,
+55,111,239,184,196,189,182,194,187,199,192,185,197,190,183,195,188,200,193,186,198,191,184,196,189,182,194,187,199,192,185,197,
+55,111,239,188,200,193,186,198,191,184,196,189,182,194,187,199,192,185,197,190,183,195,188,200,193,186,198,191,184,196,189,182
+};
+/* Aligned vector Z batches; RGB565 interpolation and Bayer quantisation
+ * deliberately use the existing exact scalar math. No depth quantisation.
+ * Short spans, unaligned prefixes and tails remain scalar. */
+E3D_FAST static void depth_flat_span(tile_t *tl,uint16_t *fb,int32_t *zb,int n,int32_t w,int32_t dw,uint16_t color)
+{
+    int i=0;
+    for(;i<n && ((uintptr_t)(zb+i)&15);i++,w+=dw)
+        if(w>zb[i]){zb[i]=w;fb[i]=color;}
+    int32_t candidate[8] __attribute__((aligned(16)));
+    uint32_t mask[8] __attribute__((aligned(16)));
+    for(;i+8<=n;i+=8){
+        for(int j=0;j<8;j++,w+=dw)candidate[j]=w;
+        s_depth8(zb+i,candidate,mask,0);
+        tl->simd_pixels+=8;
+        for(int j=0;j<8;j++)if(mask[j])fb[i+j]=color;
+    }
+    for(;i<n;i++,w+=dw)if(w>zb[i]){zb[i]=w;fb[i]=color;}
+}
+
+E3D_FAST static void depth_gouraud_span(tile_t *tl,uint16_t *fb,int32_t *zb,uint8_t *st,int n,
+    int32_t w,int32_t dw,int32_t r,int32_t g,int32_t b,int32_t dr,int32_t dg,int32_t db,
+    const uint8_t *bt,int xs)
+{
+    int i=0;
+    int floor=st!=NULL;
+#define P4G_SHADE(j) (bt?pack565_d(r,g,b,bt[(xs+(j))&3]):pack565(r,g,b))
+#define P4G_ADVANCE() (w+=dw,r+=dr,g+=dg,b+=db)
+    for(;i<n&&((uintptr_t)(zb+i)&15);i++,P4G_ADVANCE()){
+        if(floor||w>zb[i]){zb[i]=w;if(floor)st[i]=1;fb[i]=P4G_SHADE(i);}
+    }
+    int32_t candidate[8] __attribute__((aligned(16)));
+    uint32_t mask[8] __attribute__((aligned(16)));
+    for(;i+8<=n;i+=8){
+        for(int j=0;j<8;j++,w+=dw)candidate[j]=w;
+        s_depth8(zb+i,candidate,mask,floor);
+        tl->simd_pixels+=8;
+        if(floor)for(int j=0;j<8;j++)st[i+j]=1;
+        if(!(mask[0]|mask[1]|mask[2]|mask[3]|mask[4]|mask[5]|mask[6]|mask[7])){
+            r=(int32_t)((uint32_t)r+8u*(uint32_t)dr);
+            g=(int32_t)((uint32_t)g+8u*(uint32_t)dg);
+            b=(int32_t)((uint32_t)b+8u*(uint32_t)db);
+            continue;
+        }
+        for(int j=0;j<8;j++,r+=dr,g+=dg,b+=db)
+            if(mask[j])fb[i+j]=P4G_SHADE(i+j);
+    }
+    for(;i<n;i++,P4G_ADVANCE()){
+        if(floor||w>zb[i]){zb[i]=w;if(floor)st[i]=1;fb[i]=P4G_SHADE(i);}
+    }
+#undef P4G_SHADE
+#undef P4G_ADVANCE
+}
+
+/* The cache is optional and never uses DMA reserve. Retain the scalar
+ * fallback on low-memory boards. The geometry list is immutable in raster. */
+static void setup_prepare(e3d_t *e)
+{
+    if(!e->par.cache_setup)return;
+    const size_t n=SETUP_N*sizeof(setup_t);
+    for(int k=0;k<e->threads;k++){
+        tile_t *t=&e->tile[k];
+        if(!t->setup){
+#ifdef E3D_HOST
+            t->setup=alloc_fast(n);
+#else
+            if(e3d_port_sram_free()>SRAM_RESERVE+n+1024 &&
+               e3d_port_dma_free()>DMA_RESERVE+n+1024)
+                t->setup=alloc_sram(n);
+#endif
+        }
+        if(t->setup)memset(t->setup,0,n);
+    }
+}
+E3D_FAST static void raster_tri(const e3d_t *e, const prim_t *p, tile_t *tl, setup_t *prepared)
 {
     int i0 = 0, i1 = 1, i2 = 2, t;
     if (p->y[i1] < p->y[i0]) { t = i0; i0 = i1; i1 = t; }
@@ -1570,9 +1954,29 @@ E3D_FAST static void raster_tri(const e3d_t *e, const prim_t *p, tile_t *tl)
 
     /* edges in 16.16 at the first row's pixel centre, stepped per row */
     float py = (float)ys + 0.5f;
-    float sl = (x2 - x0) / (y2 - y0);
-    float s01 = y1 > y0 ? (x1 - x0) / (y1 - y0) : 0.f;
-    float s12 = y2 > y1 ? (x2 - x1) / (y2 - y1) : 0.f;
+    int mode=p->mode;
+    setup_t *sc=prepared;
+    bool hit=prepared!=NULL;
+    if(hit)tl->prepared_uses++;
+    /* Single-band triangles never pay the cache store cost. Texture and
+     * shadow paths retain their original setup. */
+    if(!hit && e->par.cache_setup && tl->setup &&
+       (mode==M_GOURAUD||mode==M_FLOOR||mode==M_FLAT) &&
+       (((Y0+7)>>4)<tl->y0 || ((Y2+7)>>4)>tl->y1)){
+        unsigned slot=((uintptr_t)p>>2)&(SETUP_N-1);
+        sc=&tl->setup[slot];
+        hit=sc->key==p;
+        if(hit)tl->setup_hits++;
+        else tl->setup_misses++;
+    }
+    float sl,s01,s12;
+    if(hit){sl=sc->sl;s01=sc->s01;s12=sc->s12;}
+    else{
+        sl=(x2-x0)/(y2-y0);
+        s01=y1>y0?(x1-x0)/(y1-y0):0.f;
+        s12=y2>y1?(x2-x1)/(y2-y1):0.f;
+        if(sc){sc->sl=sl;sc->s01=s01;sc->s12=s12;}
+    }
     int32_t xa = fx16(x0 + (py - y0) * sl), dxa = fx16(sl), xb, dxb;
     if (ys < ym) {
         xb = fx16(x0 + (py - y0) * s01);
@@ -1581,7 +1985,7 @@ E3D_FAST static void raster_tri(const e3d_t *e, const prim_t *p, tile_t *tl)
         xb = fx16(x1 + (py - y1) * s12);
         dxb = fx16(s12);
     }
-    int mode = p->mode, W = e->w;
+    int W = e->w;
     int row0 = (ys - tl->y0) * W;
 
     if (mode == M_SHADOW) {   /* edges only */
@@ -1604,13 +2008,24 @@ E3D_FAST static void raster_tri(const e3d_t *e, const prim_t *p, tile_t *tl)
 
     /* the gradients; the row values are kept in float (the FPU's registers
      * are free, the integer ones are not) */
-    float ia = 1.f / area;
-    float ex1 = (y2 - y0) * ia, ex2 = (y1 - y0) * ia;   /* d/dx: (a1-a0)*ex1 - (a2-a0)*ex2 */
-    float ey1 = (x2 - x0) * ia, ey2 = (x1 - x0) * ia;   /* d/dy: (a2-a0)*ey2 - (a1-a0)*ey1 */
+    float ex1,ex2,ey1,ey2;
+    if(hit){ex1=sc->ex1;ex2=sc->ex2;ey1=sc->ey1;ey2=sc->ey2;}
+    else{
+        float ia=1.f/area;
+        ex1=(y2-y0)*ia;ex2=(y1-y0)*ia;
+        ey1=(x2-x0)*ia;ey2=(x1-x0)*ia;
+        if(sc){sc->ex1=ex1;sc->ex2=ex2;sc->ey1=ey1;sc->ey2=ey2;}
+    }
 #define GRADS(A, S, a0, dx, dy) \
     float a0 = (float)A[i0] * S, dx = (float)(A[i1] - A[i0]) * S * ex1 - (float)(A[i2] - A[i0]) * S * ex2, \
           dy = (float)(A[i2] - A[i0]) * S * ey2 - (float)(A[i1] - A[i0]) * S * ey1
-    GRADS(p->w, 1.f, w0, dwdx, dwdy);
+    float w0=(float)p->w[i0],dwdx,dwdy;
+    if(hit){dwdx=sc->dwdx;dwdy=sc->dwdy;}
+    else{
+        dwdx=(float)(p->w[i1]-p->w[i0])*ex1-(float)(p->w[i2]-p->w[i0])*ex2;
+        dwdy=(float)(p->w[i2]-p->w[i0])*ey2-(float)(p->w[i1]-p->w[i0])*ey1;
+        if(sc){sc->dwdx=dwdx;sc->dwdy=dwdy;if(mode==M_FLAT)sc->key=p;}
+    }
     int32_t dw = (int32_t)dwdx;
     float wr = w0 + dwdy * (py - y0);
     if (mode == M_FLAT) {
@@ -1620,6 +2035,10 @@ E3D_FAST static void raster_tri(const e3d_t *e, const prim_t *p, tile_t *tl)
             uint16_t *fb = tl->c + row0;
             int32_t *zb = tl->z + row0;
             int32_t w = (int32_t)(wr + dwdx * ((float)xs + 0.5f - x0));
+            if(e->par.simd_raster && s_depth8 && xe-xs>=16){
+                depth_flat_span(tl,fb+xs,zb+xs,xe-xs,w,dw,flat);
+                continue;
+            }
             for (int i = xs; i < xe; i++, w += dw)
                 if (w > zb[i]) {
                     zb[i] = w;
@@ -1628,9 +2047,81 @@ E3D_FAST static void raster_tri(const e3d_t *e, const prim_t *p, tile_t *tl)
         }
         return;
     }
-    GRADS(p->r, 65536.f, r0, drdx, drdy);
-    GRADS(p->g, 65536.f, g0, dgdx, dgdy);
-    GRADS(p->b, 65536.f, b0, dbdx, dbdy);
+    if(mode>=M_SDK_TEXTURE0&&mode<M_SDK_TEXTURE0+E3D_MATERIAL_SLOTS*E3D_MATERIAL_LEVELS){
+        unsigned index=(unsigned)(mode-M_SDK_TEXTURE0);
+        const e3d_material *mat=&e->materials[index/E3D_MATERIAL_LEVELS];
+        unsigned mip=index%E3D_MATERIAL_LEVELS;
+        float U[3],V[3];
+        for(int k=0;k<3;++k){U[k]=(float)p->r[k]*p->w[k];V[k]=(float)p->g[k]*p->w[k];}
+        GRADS(U,1.f,u0,dudx,dudy);
+        GRADS(V,1.f,v0,dvdx,dvdy);
+        GRADS(p->b,1.f,l0,dldx,dldy);
+        float ur=u0+dudy*(py-y0),vr=v0+dvdy*(py-y0),lr=l0+dldy*(py-y0);
+        for(int y=ys;y<ye;++y,xa+=dxa,xb+=dxb,row0+=W,wr+=dwdy,ur+=dudy,vr+=dvdy,lr+=dldy){
+            ROW_SPAN();
+            if(xs>=xe)continue;
+            uint16_t *fb=tl->c+row0;
+            int32_t *zb=tl->z+row0;
+            float dx=(float)xs+.5f-x0;
+            int32_t w=(int32_t)(wr+dwdx*dx);
+            float u=ur+dudx*dx,v=vr+dvdx*dx,luma=lr+dldx*dx;
+            for(int i=xs;i<xe;++i,w+=dw,u+=dudx,v+=dvdx,luma+=dldx){
+                if(w<=zb[i]||w<=0)continue;
+                float inv=1.f/(float)w;
+                unsigned tu=(unsigned)fminf(255.f,fmaxf(0.f,u*inv+.5f));
+                unsigned tv=(unsigned)fminf(255.f,fmaxf(0.f,v*inv+.5f));
+                unsigned light=(unsigned)fminf(255.f,fmaxf(0.f,luma+.5f));
+                zb[i]=w;
+                fb[i]=p4g_material_lit(p4g_material_sample(mat,mip,tu,tv),
+                                      light<mat->emission?mat->emission:light);
+            }
+        }
+        return;
+    }
+    if(mode==M_TEXTURE){
+        float U[3],V[3];
+        for(int k=0;k<3;++k){U[k]=(float)p->r[k]*p->w[k];V[k]=(float)p->g[k]*p->w[k];}
+        GRADS(U,1.f,u0,dudx,dudy);
+        GRADS(V,1.f,v0,dvdx,dvdy);
+        GRADS(p->b,1.f,l0,dldx,dldy);
+        float ur=u0+dudy*(py-y0),vr=v0+dvdy*(py-y0),lr=l0+dldy*(py-y0);
+        for(int y=ys;y<ye;y++,xa+=dxa,xb+=dxb,row0+=W,wr+=dwdy,ur+=dudy,vr+=dvdy,lr+=dldy){
+            ROW_SPAN();
+            if(xs>=xe)continue;
+            uint16_t *fb=tl->c+row0;
+            int32_t *zb=tl->z+row0;
+            float dx=(float)xs+.5f-x0;
+            int32_t w=(int32_t)(wr+dwdx*dx);
+            float u=ur+dudx*dx,v=vr+dvdx*dx,luma=lr+dldx*dx;
+            for(int i=xs;i<xe;++i,w+=dw,u+=dudx,v+=dvdx,luma+=dldx){
+                if(w<=zb[i]||w<=0)continue;
+                float inv=1.f/(float)w;
+                int tx=(int)fminf(255.f,fmaxf(0.f,u*inv))>>2;
+                int ty=(int)fminf(255.f,fmaxf(0.f,v*inv))>>2;
+                int light=(int)fminf(255.f,fmaxf(0.f,luma));
+                int c=light*r13_metal[ty*64+tx]>>8; if(c>225)c=225;
+                zb[i]=w;
+                fb[i]=PACK_RGB(c,(c*105/100), (c*113/100));
+            }
+        }
+        return;
+    }
+    float r0=(float)p->r[i0]*65536.f,g0=(float)p->g[i0]*65536.f,b0=(float)p->b[i0]*65536.f;
+    float drdx,drdy,dgdx,dgdy,dbdx,dbdy;
+    if(hit){
+        drdx=sc->drdx;drdy=sc->drdy;dgdx=sc->dgdx;dgdy=sc->dgdy;dbdx=sc->dbdx;dbdy=sc->dbdy;
+    }else{
+#define C_GRAD(A,dx,dy) do{ \
+        dx=(float)(A[i1]-A[i0])*65536.f*ex1-(float)(A[i2]-A[i0])*65536.f*ex2; \
+        dy=(float)(A[i2]-A[i0])*65536.f*ey2-(float)(A[i1]-A[i0])*65536.f*ey1; \
+    }while(0)
+        C_GRAD(p->r,drdx,drdy);C_GRAD(p->g,dgdx,dgdy);C_GRAD(p->b,dbdx,dbdy);
+#undef C_GRAD
+        if(sc){
+            sc->drdx=drdx;sc->drdy=drdy;sc->dgdx=dgdx;sc->dgdy=dgdy;sc->dbdx=dbdx;sc->dbdy=dbdy;
+            sc->key=p;
+        }
+    }
 #undef GRADS
     int32_t dr = (int32_t)drdx, dg = (int32_t)dgdx, db = (int32_t)dbdx;
     float rr = r0 + drdy * (py - y0), gr = g0 + dgdy * (py - y0), br = b0 + dbdy * (py - y0);
@@ -1672,6 +2163,29 @@ E3D_FAST static void raster_tri(const e3d_t *e, const prim_t *p, tile_t *tl)
             span_c(gr + dgdx * dx, dg, n, &cg, &sg);
             span_c(br + dbdx * dx, db, n, &cb, &sb2);
         }
+        /* Exactly constant color after the original span clamp: only
+         * depth changes. Prepack the four Bayer phases once per span. */
+        if(e->par.constant_spans&&n>=8&&sr==0&&sg==0&&sb2==0){
+            uint16_t c[4];
+            for(int j=0;j<4;j++)c[j]=dither?
+                pack565_d(cr,cg,cb,k_bayer4[y&3][(xs+j)&3]):pack565(cr,cg,cb);
+            tl->constant_pixels+=(uint32_t)n;
+            if(mode==M_FLOOR){
+                uint8_t *sb=tl->s+row0+xs;
+                for(int i=0;i<n;i++,w+=dw){zb[i]=w;sb[i]=1;fb[i]=c[i&3];}
+            }else{
+                for(int i=0;i<n;i++,w+=dw)if(w>zb[i]){zb[i]=w;fb[i]=c[i&3];}
+            }
+            continue;
+        }
+        if(e->par.simd_raster&&s_depth8&&n>=16){
+            depth_gouraud_span(tl,fb,zb,mode==M_FLOOR?tl->s+row0+xs:NULL,n,w,dw,cr,cg,cb,sr,sg,sb2,
+                               dither?k_bayer4[y&3]:NULL,xs);
+            continue;
+        }
+        if (dither && e->par.fast_dither &&
+            p4g_dither_span(fb,zb,mode==M_FLOOR?tl->s+row0+xs:NULL,n,w,dw,cr,cg,cb,sr,sg,sb2,k_bayer4[y&3],xs))
+            continue;
         if (dither) {
             const uint8_t *bt = k_bayer4[y & 3];
             bool room = tame || (span_room(cr, sr, n) && span_room(cg, sg, n) && span_room(cb, sb2, n));
@@ -1827,6 +2341,10 @@ E3D_FAST static void fog_tile(const e3d_t *e, tile_t *tl)
             continue;                                   /* a painted background fogs itself */
         else
             f = 0;                                      /* background: all fog */
+        if(e->par.fast_fog){
+            if(f==32)continue;
+            if(f==0){cp[i]=e->par.fog_rgb565;continue;}
+        }
         uint32_t c = cp[i];
         c = (c | (c << 16)) & 0x07E0F81Fu;
         c = ((c * (uint32_t)f + fpart[f]) >> 5) & 0x07E0F81Fu;
@@ -1902,11 +2420,23 @@ E3D_FAST static void raster_band(e3d_t *e, tile_t *tl, int band)
                 else if (p->mode == M_GLOW)
                     raster_glow(e, p, tl);
                 else
-                    raster_tri(e, p, tl);
+                {
+                    geo_t *g=&e->geo[k];
+                    unsigned id=p->u[8]>>16;
+                    setup_t *sc=e->par.precompute_setup&&id&&id<=g->nprepared?
+                        &g->prepared[id-1]:NULL;
+                    raster_tri(e,p,tl,sc);
+                }
             }
         }
     if (fog_on(e))
         fog_tile(e, tl);
+    if (e->aa_tiled) {
+        int64_t t=now_us();
+        aa_tile_finish(e,tl,band);
+        e->aa_local_us[tl==&e->tile[1]]+=now_us()-t;
+        return;
+    }
     if (e->w != e->w0 || e->h != e->h0) {
         /* render scale: stretch each drawn row to the target's width, then write it to every
          * target row that shows it */
@@ -1927,8 +2457,226 @@ E3D_FAST static void raster_band(e3d_t *e, tile_t *tl, int band)
         copy_block(e->fb + y0 * W, tl->c, sizeof(uint16_t) * (size_t)n);
     } else {
         for (int y = y0; y < y1; y++)
+#if P4G_FAST_QUALITY
+            copy_block(e->fb + y * e->stride, tl->c + (y - y0) * W, sizeof(uint16_t) * (size_t)W);
+#else
             memcpy(e->fb + y * e->stride, tl->c + (y - y0) * W, sizeof(uint16_t) * (size_t)W);
+#endif
     }
+}
+
+static inline int luma565(uint16_t c)
+{
+    /* 0..250; red : green : blue weigh 1 : 2 : 1, near enough to Rec. 601 for edges */
+    return (int)((c >> 11) + ((c >> 5) & 63) + (c & 31)) << 1;
+}
+
+static inline uint16_t mix565(uint16_t a, uint16_t b, int w)   /* w 0..256 of b */
+{
+    int ia = 256 - w;
+    int r = ((a >> 11) * ia + (b >> 11) * w + 128) >> 8;
+    int g = (((a >> 5) & 63) * ia + ((b >> 5) & 63) * w + 128) >> 8;
+    int bl = ((a & 31) * ia + (b & 31) * w + 128) >> 8;
+    return (uint16_t)((r << 11) | (g << 5) | bl);
+}
+
+static void aa_luma(const uint16_t *c, uint8_t *l, int w)
+{
+    for (int x = 0; x < w; x++)
+        l[x] = (uint8_t)luma565(c[x]);
+}
+
+/* n, c, s: the rows above, at and below, with their lumas */
+E3D_FAST static void aa_row(const uint16_t *n, const uint16_t *c, const uint16_t *s, const uint8_t *l_n,
+                            const uint8_t *l_c, const uint8_t *l_s, uint16_t *out, int w)
+{
+    for (int x = 1; x < w - 1; x++) {
+        int lm = l_c[x], ln = l_n[x], ls = l_s[x], lw = l_c[x - 1], le = l_c[x + 1];
+#if P4G_FAST_QUALITY
+        if (lm==ln && lm==ls && lm==lw && lm==le) continue;
+#endif
+        int lo = lm < ln ? lm : ln, hi = lm < ln ? ln : lm;
+        lo = ls < lo ? ls : lo;
+        hi = ls > hi ? ls : hi;
+        lo = lw < lo ? lw : lo;
+        hi = lw > hi ? lw : hi;
+        lo = le < lo ? le : lo;
+        hi = le > hi ? le : hi;
+        int range = hi - lo;
+        if (range < 24 || range < (hi >> 3))
+            continue;
+#if P4G_FAST_QUALITY
+        int delta = ((ln + ls + lw + le) >> 2) - lm;
+        if (delta < 0) delta = -delta;
+        if (delta * 4 <= range) continue;
+#endif
+        int gv = ln + ls - 2 * lm, gh = lw + le - 2 * lm;
+        gv = gv < 0 ? -gv : gv;
+        gh = gh < 0 ? -gh : gh;
+        uint16_t across;
+        if (gv >= gh) {   /* the edge runs along the row: blend with the row above or below */
+            int dn = ln - lm, ds = ls - lm;
+#if P4G_FAST_QUALITY
+            across = (dn<0?-dn:dn) >= (ds<0?-ds:ds) ? n[x] : s[x];
+#else
+            across = dn * dn >= ds * ds ? n[x] : s[x];
+#endif
+        } else {
+            int dw = lw - lm, de = le - lm;
+#if P4G_FAST_QUALITY
+            across = (dw<0?-dw:dw) >= (de<0?-de:de) ? c[x-1] : c[x+1];
+#else
+            across = dw * dw >= de * de ? c[x - 1] : c[x + 1];
+#endif
+        }
+#if P4G_FAST_QUALITY
+        int d=delta;
+#else
+        int d = ((ln + ls + lw + le) >> 2) - lm;
+        d = d < 0 ? -d : d;
+#endif
+        /* d / range: 1/4 on a straight edge (one neighbour of four differs),
+         * 1/2 on a 45-degree step, 3/4 on a corner that sticks out. Straight
+         * edges are left exactly as they are; steps get up to 3/8 of the
+         * neighbour across them. */
+        int sub = ((d << 9) / range) - 128;   /* (d / range - 1/4) * 512 */
+        sub = sub < 0 ? 0 : sub > 256 ? 256 : sub;
+        int wgt = (sub * 3) >> 3;
+        if (wgt > 0)
+            out[x] = mix565(c[x], across, wgt);
+    }
+}
+
+/* Preserve the original four rows around each band boundary. The two
+ * contributing workers write disjoint, cache-line-aligned halves. No framebuffer
+ * reads, no rerasterisation, and no dependency on band scheduling order.
+ * Depth/stencil are dead after fog; reuse them for output and luminance. */
+static bool aa_prepare_tiles(e3d_t *e)
+{
+    if (e->par.aa != 2 || e->w < 3 || e->h < 4) return false;
+    if (e->nbands <= 1) return true;
+    if (!e->aa_seams_alloc) {
+        size_t pitch=((size_t)e->w+31u)&~(size_t)31u;
+        if (!pitch || (size_t)(e->nbands-1)>(SIZE_MAX-63)/(8*pitch)) return false;
+        size_t bytes=(size_t)(e->nbands-1)*8*pitch;
+        void *raw=e3d_port_ext_alloc(bytes+63);
+        if (!raw) return false;
+        e->aa_seams_alloc=raw;
+        e->aa_seams=(uint16_t *)(((uintptr_t)raw+63u)&~(uintptr_t)63u);
+        e->aa_pitch=pitch;
+    }
+    return true;
+}
+
+E3D_FAST static void aa_tile_finish(e3d_t *e, tile_t *tl, int band)
+{
+    const int w=e->w, rows=tl->y1-tl->y0;
+    const size_t bytes=(size_t)w*sizeof(uint16_t), pitch=e->aa_pitch;
+    if (band>0) {
+        uint16_t *seam=e->aa_seams+(size_t)(band-1)*4*pitch;
+        copy_block(seam+2*pitch,tl->c,bytes);
+        copy_block(seam+3*pitch,tl->c+(rows>1?w:0),bytes);
+    }
+    if (band+1<e->nbands) {
+        uint16_t *seam=e->aa_seams+(size_t)band*4*pitch;
+        copy_block(seam,tl->c+(size_t)(rows-2)*w,bytes);
+        copy_block(seam+pitch,tl->c+(size_t)(rows-1)*w,bytes);
+    }
+    for (int j=0;j<rows;++j) aa_luma(tl->c+(size_t)j*w,tl->s+(size_t)j*w,w);
+    uint16_t *out=(uint16_t *)(void *)tl->z;
+    for (int j=0;j<rows;++j) {
+        int y=tl->y0+j;
+        const uint16_t *c=tl->c+(size_t)j*w;
+        uint16_t *dst=e->fb+(size_t)y*e->stride;
+        if (y==0 || y==e->h-1) { copy_block(dst,c,bytes); continue; }
+        /* The two rows around each seam are written once by task 3. */
+        if (j==0 || j==rows-1) continue;
+        copy_block(out,c,bytes);
+        const uint8_t *l=tl->s+(size_t)j*w;
+        aa_row(c-w,c,c+w,l-w,l,l+w,out,w);
+        copy_block(dst,out,bytes);
+    }
+}
+
+static void aa_seams_run(e3d_t *e, int tid)
+{
+    int w=e->w;
+    size_t bytes=(size_t)w*sizeof(uint16_t),pitch=e->aa_pitch;
+    tile_t *tl=&e->tile[tid];
+    uint16_t *r=tl->c,*out=(uint16_t *)(void *)tl->z;
+    uint8_t *l=tl->s;
+    for (;;) {
+        int i=__atomic_fetch_add(&e->next_seam,1,__ATOMIC_RELAXED);
+        if (i>=e->nbands-1) break;
+        const uint16_t *seam=e->aa_seams+(size_t)i*4*pitch;
+        for(int j=0;j<4;++j) {
+            copy_block(r+(size_t)j*w,seam+(size_t)j*pitch,bytes);
+            aa_luma(r+(size_t)j*w,l+(size_t)j*w,w);
+        }
+        int boundary=(i+1)*TILE_H;
+        for(int j=1;j<=2;++j) {
+            int y=boundary+j-2;
+            if(y<=0 || y>=e->h-1) continue;
+            const uint16_t *c=r+(size_t)j*w;
+            const uint8_t *lc=l+(size_t)j*w;
+            copy_block(out,c,bytes);
+            aa_row(c-w,c,c+w,lc-w,lc,lc+w,out,w);
+            copy_block(e->fb+(size_t)y*e->stride,out,bytes);
+        }
+    }
+}
+
+/* Rows [y0, y1) of the frame, with thread tid's tile as scratch. With two
+ * threads the frame is split in two halves, and the row on each side of the
+ * split is the one row a half reads that the other half would write: those two
+ * rows are written to hold[] instead, and into the frame only after both halves
+ * are done, so each half reads the frame as it was drawn. */
+static void aa_part(e3d_t *e, int tid)
+{
+    int w = e->w, h = e->h, stride = e->stride;
+    int mid = h / 2, y0 = 1, y1 = h - 1;
+    if (e->threads == 2) {
+        y0 = tid ? mid : 1;
+        y1 = tid ? h - 1 : mid;
+    }
+    if (y0 >= y1)
+        return;
+    tile_t *tl = &e->tile[tid];
+    uint16_t *r[3] = { tl->c, tl->c + w, tl->c + 2 * w }, *hold = tl->c + 3 * w;
+    uint8_t *l[3] = { tl->s, tl->s + w, tl->s + 2 * w };
+    int held = e->threads == 2 ? (tid ? y0 : y1 - 1) : -1;
+    memcpy(r[(y0 - 1) % 3], e->fb + (size_t)(y0 - 1) * stride, sizeof(uint16_t) * (size_t)w);
+    memcpy(r[y0 % 3], e->fb + (size_t)y0 * stride, sizeof(uint16_t) * (size_t)w);
+    aa_luma(r[(y0 - 1) % 3], l[(y0 - 1) % 3], w);
+    aa_luma(r[y0 % 3], l[y0 % 3], w);
+    for (int y = y0; y < y1; y++) {
+        int in = (y - 1) % 3, ic = y % 3, is = (y + 1) % 3;
+        memcpy(r[is], e->fb + (size_t)(y + 1) * stride, sizeof(uint16_t) * (size_t)w);
+        aa_luma(r[is], l[is], w);
+        uint16_t *out = e->fb + (size_t)y * stride;
+        if (y == held) {
+            memcpy(hold, r[ic], sizeof(uint16_t) * (size_t)w);
+            out = hold;
+        }
+        aa_row(r[in], r[ic], r[is], l[in], l[ic], l[is], out, w);
+    }
+}
+
+static void run(e3d_t *e, int task);
+
+static void aa_frame(e3d_t *e)
+{
+    int w = e->w, h = e->h, stride = e->stride;
+    if (w < 3 || h < 4 || TILE_H < 4)
+        return;
+    if (e->threads != 2) {
+        aa_part(e, 0);
+        return;
+    }
+    run(e, 2);
+    int mid = h / 2;
+    memcpy(e->fb + (size_t)(mid - 1) * stride, e->tile[0].c + 3 * w, sizeof(uint16_t) * (size_t)w);
+    memcpy(e->fb + (size_t)mid * stride, e->tile[1].c + 3 * w, sizeof(uint16_t) * (size_t)w);
 }
 
 static void raster(e3d_t *e, int tid)
@@ -1962,7 +2710,11 @@ static void run(e3d_t *e, int task)
     if (e->threads == 2) {
         e->task = task;
         e3d_port_sem_give(e->go);
-        if (task)
+        if (task == 3)
+            aa_seams_run(e, 0);
+        else if (task == 2)
+            aa_part(e, 0);
+        else if (task)
             raster(e, 0);
         else
             geo_run(e, 0);
@@ -1970,7 +2722,11 @@ static void run(e3d_t *e, int task)
         return;
     }
 #endif
-    if (task)
+    if (task == 3)
+        aa_seams_run(e, 0);
+    else if (task == 2)
+        aa_part(e, 0);
+    else if (task)
         raster(e, 0);
     else
         geo_run(e, 0);
@@ -1981,14 +2737,48 @@ void e3d_end(e3d_t *e)
     if (!e->fb)
         return;
     e->next_job = 0;
+    /* Allocate outside parallel geometry. PSRAM, not scarce HP SRAM.
+     * Failure is harmless: prim_write clears the setup index. */
+    if(e->par.precompute_setup)
+        for(int k=0;k<e->threads;k++)
+            if(!e->geo[k].prepared)
+                e->geo[k].prepared=e3d_port_ext_alloc(PREP_N*sizeof(setup_t));
     xform(&e->view, e->light.pos, e->vlight);
     run(e, 0);
     int64_t t1 = now_us();
     e->next_band = 0;
     if (fog_on(e))
         fog_table(e);
+    e->aa_tiled=aa_prepare_tiles(e);
+    e->aa_local_us[0]=e->aa_local_us[1]=0;
+    e->next_seam=0;
+    e->tile[0].simd_pixels=e->tile[1].simd_pixels=0;
+    for(int k=0;k<e->threads;k++){
+        e->tile[k].setup_hits=e->tile[k].setup_misses=0;
+        e->tile[k].prepared_uses=e->tile[k].constant_pixels=0;
+    }
+    setup_prepare(e);
     run(e, 1);
+    int64_t ta = now_us();
+    if (e->aa_tiled) {
+        if (e->nbands>1) run(e,3);
+    } else if (e->par.aa) aa_frame(e);
     int64_t t2 = now_us();
+    int64_t local=e->aa_local_us[0]>e->aa_local_us[1]?e->aa_local_us[0]:e->aa_local_us[1];
+    e->st_frame.t_aa_us = e->aa_tiled ? (int)(local+t2-ta) : e->par.aa ? (int)(t2-ta) : 0;
+    e->st_frame.t_aa_seam_us=e->aa_tiled?(int)(t2-ta):0;
+    e->st_frame.simd_pixels=e->tile[0].simd_pixels+e->tile[1].simd_pixels;
+    for(int k=0;k<e->threads;k++){
+        const geo_t *g=&e->geo[k];
+        e->st_frame.prepared_tris+=g->nprepared;
+        e->st_frame.prepared_uses+=e->tile[k].prepared_uses;
+        e->st_frame.constant_pixels+=e->tile[k].constant_pixels;
+        e->st_frame.setup_hits+=e->tile[k].setup_hits;
+        e->st_frame.setup_misses+=e->tile[k].setup_misses;
+        e->st_frame.setup_workers+=e->par.cache_setup&&e->tile[k].setup!=NULL;
+        e->st_frame.prim_chunks+=(uint32_t)g->pool_used;
+        e->st_frame.prim_chunks_sram+=(uint32_t)(g->pool_used<g->npool_sram?g->pool_used:g->npool_sram);
+    }
     for (int k = 0; k < 2; k++) {
         const geo_t *g = &e->geo[k];
         e->st_frame.tris_drawn += g->tris_drawn;
@@ -2004,6 +2794,8 @@ void e3d_end(e3d_t *e)
     e->st_frame.t_geom_us = (int)(t1 - e->t0);
     e->st_frame.t_raster_us = (int)(t2 - t1);
     e->st = e->st_frame;
+    e->material_frame_active=false;
+    e->fb=NULL;
 }
 
 /* ── Text ────────────────────────────────────────────────────────────────── */
@@ -2056,5 +2848,42 @@ void e3d_text(uint16_t *pixels, int stride, int w, int h, int x, int y, const ch
                             pixels[py * stride + px] = color;
                     }
             }
+    }
+}
+
+/* Same font, same glyph positions and clipping; one horizontal run at a time.
+ * Pair stores use may_alias, with a scalar edge for unaligned targets. */
+typedef uint32_t p4g_text_word __attribute__((may_alias));
+void e3d_text_fast(uint16_t *pixels,int stride,int w,int h,int x,int y,const char *s,uint16_t color,int scale)
+{
+    if(scale<1)scale=1;
+    const uint32_t c2=color|((uint32_t)color<<16);
+    for(;*s;s++,x+=6*scale){
+        char ch=*s>='a'&&*s<='z'?(char)(*s-32):*s;
+        const char *f=strchr(font_chars,ch);
+        if(!f||!ch)continue;
+        const uint8_t *g=font5x7[f-font_chars];
+        for(int r=0;r<7;r++){
+            int y0=y+r*scale,y1=y0+scale;
+            if (y0 < 0) y0 = 0;
+            if (y1 > h) y1 = h;
+            if(y0>=y1)continue;
+            for(int c=0;c<5;){
+                if(!(g[r]&(0x10>>c))){c++;continue;}
+                int a=c++;
+                while(c<5&&(g[r]&(0x10>>c)))c++;
+                int x0=x+a*scale,x1=x+c*scale;
+                if (x0 < 0) x0 = 0;
+                if (x1 > w) x1 = w;
+                if(x0>=x1)continue;
+                for(int yy=y0;yy<y1;yy++){
+                    uint16_t *d=pixels+(size_t)yy*stride+x0;
+                    int n=x1-x0;
+                    if(((uintptr_t)d&3)&&n){*d++=color;n--;}
+                    while(n>=2){*(p4g_text_word *)(void *)d=c2;d+=2;n-=2;}
+                    if(n)*d=color;
+                }
+            }
+        }
     }
 }
