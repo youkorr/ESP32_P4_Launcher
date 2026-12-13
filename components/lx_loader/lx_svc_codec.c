@@ -41,6 +41,8 @@ static size_t s_out_size;
 static void  *s_in;                  /* encoder input when the app's picture has a stride */
 static size_t s_in_size;
 static ppa_client_handle_t s_copy;   /* moves decoded pixels into the app's buffer */
+/* Where a decode's time goes, logged every 2 s while pictures are decoded (papp_dev.py log). */
+static struct { int64_t since, engine_us, copy_us; uint32_t n, ppa, cpu, px; esp_err_t ppa_err; } s_jt;
 
 static int err_of(esp_err_t e)
 {
@@ -133,13 +135,16 @@ static int codc_jpeg_decode(const void *jpg, size_t len, uint16_t *out, int stri
             .conv_std = JPEG_YUV_RGB_CONV_STD_BT601,
         };
         uint32_t got = 0;
+        int64_t t0 = esp_timer_get_time();
         e = jpeg_decoder_process(s_dec, &cfg, jpg, len, s_out, s_out_size, &got);
+        s_jt.engine_us += esp_timer_get_time() - t0;
     }
     if (e == ESP_OK) {
         /* The copy into the app's buffer by the PPA rather than the CPU: a whole 1024x600 picture is
          * 1.2 MB, which the CPU copies in about 30 ms of PSRAM bandwidth, three times the decode itself.
          * The PPA needs its destination and its size on cache lines; anything else is copied as before. */
         bool copied = false;
+        int64_t t1 = esp_timer_get_time();
         size_t span = (size_t)stride * h * 2;
         if (((uintptr_t)out & 63) == 0 && (size_t)(out_size & ~(size_t)63) >= span) {
             if (!s_copy) {
@@ -157,12 +162,32 @@ static int codc_jpeg_decode(const void *jpg, size_t len, uint16_t *out, int stri
                     .scale_y = 1.0f,
                     .mode = PPA_TRANS_MODE_BLOCKING,
                 };
-                copied = ppa_do_scale_rotate_mirror(s_copy, &op) == ESP_OK;
+                esp_err_t pe = ppa_do_scale_rotate_mirror(s_copy, &op);
+                copied = pe == ESP_OK;
+                if (!copied) s_jt.ppa_err = pe;
             }
         }
         if (!copied) {
             const uint16_t *src = s_out;
             for (int y = 0; y < h; y++) memcpy(out + (size_t)y * stride, src + (size_t)y * pw, (size_t)w * 2);
+        }
+        int64_t t2 = esp_timer_get_time();
+        s_jt.copy_us += t2 - t1;
+        s_jt.n++;
+        s_jt.px += (uint32_t)w * h;
+        if (copied) s_jt.ppa++; else s_jt.cpu++;
+        if (!s_jt.since) s_jt.since = t2;
+        if (t2 - s_jt.since >= 2000000) {
+            ESP_LOGI(TAG, "jpeg: %u decodes in 2 s, %u px each, engine %.1f ms, copy %.1f ms (PPA %u, CPU %u%s%s), "
+                     "%s %dx%d, out %p stride %d",
+                     (unsigned)s_jt.n, (unsigned)(s_jt.px / s_jt.n), s_jt.engine_us / 1000.0 / s_jt.n,
+                     s_jt.copy_us / 1000.0 / s_jt.n, (unsigned)s_jt.ppa, (unsigned)s_jt.cpu,
+                     s_jt.ppa_err ? ", PPA said " : "", s_jt.ppa_err ? esp_err_to_name(s_jt.ppa_err) : "",
+                     pi.sample_method == JPEG_DOWN_SAMPLING_YUV420 ? "4:2:0" :
+                     pi.sample_method == JPEG_DOWN_SAMPLING_YUV422 ? "4:2:2" : "4:4:4/grey",
+                     w, h, (void *)out, stride);
+            memset(&s_jt, 0, sizeof s_jt);
+            s_jt.since = t2;
         }
         if (w_out) *w_out = (uint16_t)w;
         if (h_out) *h_out = (uint16_t)h;
