@@ -17,6 +17,7 @@
 #include <string.h>
 #include "driver/jpeg_decode.h"
 #include "driver/jpeg_encode.h"
+#include "driver/ppa.h"
 #include "esp_heap_caps.h"
 #include "esp_log.h"
 #include "freertos/FreeRTOS.h"
@@ -39,6 +40,7 @@ static void  *s_out;                 /* the engine's output: decoded pixels / en
 static size_t s_out_size;
 static void  *s_in;                  /* encoder input when the app's picture has a stride */
 static size_t s_in_size;
+static ppa_client_handle_t s_copy;   /* moves decoded pixels into the app's buffer */
 
 static int err_of(esp_err_t e)
 {
@@ -134,8 +136,34 @@ static int codc_jpeg_decode(const void *jpg, size_t len, uint16_t *out, int stri
         e = jpeg_decoder_process(s_dec, &cfg, jpg, len, s_out, s_out_size, &got);
     }
     if (e == ESP_OK) {
-        const uint16_t *src = s_out;
-        for (int y = 0; y < h; y++) memcpy(out + (size_t)y * stride, src + (size_t)y * pw, (size_t)w * 2);
+        /* The copy into the app's buffer by the PPA rather than the CPU: a whole 1024x600 picture is
+         * 1.2 MB, which the CPU copies in about 30 ms of PSRAM bandwidth, three times the decode itself.
+         * The PPA needs its destination and its size on cache lines; anything else is copied as before. */
+        bool copied = false;
+        size_t span = (size_t)stride * h * 2;
+        if (((uintptr_t)out & 63) == 0 && (size_t)(out_size & ~(size_t)63) >= span) {
+            if (!s_copy) {
+                ppa_client_config_t pc = { .oper_type = PPA_OPERATION_SRM, .max_pending_trans_num = 1 };
+                if (ppa_register_client(&pc, &s_copy) != ESP_OK) s_copy = NULL;
+            }
+            if (s_copy) {
+                ppa_srm_oper_config_t op = {
+                    .in = { .buffer = s_out, .pic_w = pw, .pic_h = ph, .block_w = w, .block_h = h,
+                            .srm_cm = PPA_SRM_COLOR_MODE_RGB565 },
+                    .out = { .buffer = out, .buffer_size = out_size & ~(size_t)63, .pic_w = stride,
+                             .pic_h = h, .srm_cm = PPA_SRM_COLOR_MODE_RGB565 },
+                    .rotation_angle = PPA_SRM_ROTATION_ANGLE_0,
+                    .scale_x = 1.0f,
+                    .scale_y = 1.0f,
+                    .mode = PPA_TRANS_MODE_BLOCKING,
+                };
+                copied = ppa_do_scale_rotate_mirror(s_copy, &op) == ESP_OK;
+            }
+        }
+        if (!copied) {
+            const uint16_t *src = s_out;
+            for (int y = 0; y < h; y++) memcpy(out + (size_t)y * stride, src + (size_t)y * pw, (size_t)w * 2);
+        }
         if (w_out) *w_out = (uint16_t)w;
         if (h_out) *h_out = (uint16_t)h;
     } else {
