@@ -115,7 +115,8 @@ def main():
         ("all","08 HD ALL",True,True,False,False),
         ("play","08 PLAY",True,True,True,False),
         ("hd","HD",True,True,False,True),          # playable: the HD ALL engine, driven by the player
-        ("fast","Fast",True,True,True,True)):      # playable: the PLAY engine at 400x240
+        ("fast","Fast",True,True,True,True),       # playable: the PLAY engine at 400x240
+        ("fast2","Fast 2",True,True,True,True)):   # Fast with 32-segment karts and the original draw distance
         th,chunks=8,8
         colors=cache=False
         direct=opt=fast=curve=dither=fast2d=True
@@ -127,9 +128,15 @@ def main():
         engine=replace(engine,"#define P4G_FAST_QUALITY 1",f"#define P4G_FAST_QUALITY {int(opt)}")
         engine=replace(engine,"#define E3D_SRAM_CHUNKS 8",f"#define E3D_SRAM_CHUNKS {chunks}")
         engine_file.write_text(engine)
-        geo=True
+        geo=variant!="fast2"
         name=("spacekarting_" if game_build else "spacekarting_sdk08_")+variant
         for p,data in zip(files,smooth if curve else curved):p.write_text(data)
+        if variant=="fast2":                       # fewer kart triangles: 32 sides near instead of 48
+            k=files[0].read_text()
+            for a,b in (("lod == 0 ? 48 : 24","lod == 0 ? 32 : 16"),("p4g_round_lod(FOCAL * 1.3f / dep, 48)","p4g_round_lod(FOCAL * 1.3f / dep, 32)"),
+                        ("sides >= 48 ? 0","sides >= 32 ? 0")):
+                k=replace(k,a,b)
+            files[0].write_text(k)
         # At original resolution, supply the same profiler anchors without
         # allocating a logical framebuffer or sampling the scene.
         if play:
