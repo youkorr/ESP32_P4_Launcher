@@ -314,6 +314,11 @@ e3d_t *e3d_create(int width, int height, int threads)
         .shadow_y = 1.f, .shadow_dark = 0.45f, .fog_density = 0.f,
         .fog_rgb565 = 0xA514, .clear_rgb565 = 0, .shadows = true, .dither = false,
     };
+#ifdef E3D_FAST_DEFAULTS
+    /* the switches that leave every pixel as it was, on for every game built with -DE3D_FAST_DEFAULTS */
+    e->par.precompute_setup = e->par.constant_spans = e->par.fast_fog = true;
+    e->par.fast_dither = e->par.cache_setup = e->par.simd_raster = true;
+#endif
     e->light = (e3d_light){ .pos = { 0, 1000, 0 }, .r = 240, .g = 240, .b = 220 };
     for (int i = 0; i <= 256; i++)   /* fog factor for depth * density * 32 = i */
         e->fog_lut[i] = (uint8_t)(expf(-(float)i / 32.f) * 32.f + 0.5f);
