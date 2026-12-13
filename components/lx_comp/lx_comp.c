@@ -782,6 +782,8 @@ bool lx_comp_fps(void) { return s_fps_on; }
  * goes to s_smooth_buf, which the PPA reads instead. Costs nothing when off. */
 static volatile bool s_smooth_on;
 static uint16_t *s_smooth_buf;
+#define SMOOTH_BAND_BYTES (40 * 1024)        /* internal RAM for the rows being smoothed */
+static uint16_t *s_smooth_band;
 static size_t s_smooth_size;
 static int64_t s_smooth_us;               /* time spent smoothing since the last stats line */
 
@@ -800,7 +802,21 @@ static const void *smooth_src(lx_surface_t *s, const void *src)
         if (!s_smooth_buf) return NULL;
     }
     int64_t t0 = esp_timer_get_time();
-    lx_smooth(src, s->w, s_smooth_buf, s->w, s->w, s->h);
+    /* In bands copied to internal RAM first: following a steep edge reads down a column, and down a
+     * column of PSRAM every pixel is a cache miss (measured: 112 ms a 400x240 picture read in place) */
+    int w = s->w, h = s->h, R = LX_SMOOTH_REACH;
+    if (!s_smooth_band) s_smooth_band = heap_caps_malloc(SMOOTH_BAND_BYTES, MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT);
+    int band = s_smooth_band ? (int)(SMOOTH_BAND_BYTES / ((size_t)w * 2)) - 2 * R : 0;
+    if (band < 4) {
+        lx_smooth(src, w, s_smooth_buf, w, w, h);         /* too wide for the band: in place, slower */
+    } else {
+        for (int y0 = 0; y0 < h; y0 += band) {
+            int y1 = y0 + band < h ? y0 + band : h;
+            int r0 = y0 - R > 0 ? y0 - R : 0, r1 = y1 + R < h ? y1 + R : h;
+            memcpy(s_smooth_band, (const uint16_t *)src + (size_t)r0 * w, (size_t)(r1 - r0) * w * 2);
+            lx_smooth_rows(s_smooth_band, w, r0, s_smooth_buf + (size_t)y0 * w, w, w, h, y0, y1);
+        }
+    }
     esp_cache_msync(s_smooth_buf, need, ESP_CACHE_MSYNC_FLAG_DIR_C2M);
     s_smooth_us += esp_timer_get_time() - t0;
     return s_smooth_buf;

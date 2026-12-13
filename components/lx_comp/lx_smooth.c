@@ -11,6 +11,7 @@
  */
 #include "lx_smooth.h"
 #include <stdbool.h>
+#include <stddef.h>
 #include <string.h>
 
 #define SPAN 6              /* how far along a step is followed, each way */
@@ -41,12 +42,18 @@ static inline int near(uint16_t p, uint16_t self, uint16_t other)
     return dist(p, self) <= dist(p, other);
 }
 
-uint32_t lx_smooth(const uint16_t *src, int ss, uint16_t *dst, int ds, int w, int h)
+/* The bits a colour keeps when its lowest two (red, blue) or three (green) are dropped: two pixels
+ * that agree on these differ by less than the dithering of a 3D game, so they are not an edge. */
+#define COARSE 0xE79Cu
+
+uint32_t lx_smooth_rows(const uint16_t *src, int ss, int src_row0, uint16_t *dst, int ds, int w, int h,
+                        int y0, int y1)
 {
     uint32_t changed = 0;
-    for (int y = 0; y < h; y++) {
+    src -= (ptrdiff_t)src_row0 * ss;         /* index src by picture row from here on */
+    for (int y = y0; y < y1; y++) {
         const uint16_t *row = src + (size_t)y * ss;
-        uint16_t *out = dst + (size_t)y * ds;
+        uint16_t *out = dst + (size_t)(y - y0) * ds;
         if (y == 0 || y == h - 1) {
             memcpy(out, row, (size_t)w * 2);
             continue;
@@ -56,6 +63,11 @@ uint32_t lx_smooth(const uint16_t *src, int ss, uint16_t *dst, int ds, int w, in
         out[w - 1] = row[w - 1];
         for (int x = 1; x < w - 1; x++) {
             uint16_t c = row[x], n = up[x], so = dn[x], we = row[x - 1], ea = row[x + 1];
+            uint16_t cc = c & COARSE;
+            if (((n & COARSE) == cc) & ((so & COARSE) == cc) & ((we & COARSE) == cc) & ((ea & COARSE) == cc)) {
+                out[x] = c;                           /* the usual case, decided without any arithmetic */
+                continue;
+            }
             int dn_ = dist(c, n), ds_ = dist(c, so), dw_ = dist(c, we), de_ = dist(c, ea);
             int most = dn_ > ds_ ? dn_ : ds_;
             most = dw_ > most ? dw_ : most;
@@ -120,4 +132,9 @@ uint32_t lx_smooth(const uint16_t *src, int ss, uint16_t *dst, int ds, int w, in
         }
     }
     return changed;
+}
+
+uint32_t lx_smooth(const uint16_t *src, int src_stride, uint16_t *dst, int dst_stride, int w, int h)
+{
+    return lx_smooth_rows(src, src_stride, 0, dst, dst_stride, w, h, 0, h);
 }
