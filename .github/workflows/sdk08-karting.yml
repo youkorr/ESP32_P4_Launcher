@@ -1,7 +1,7 @@
 name: Space Karting - SDK 0.8 prepared triangles and play mode
 on:
   push:
-    branches: [sdk/esp32p4-3d-v0.8-preview]
+    branches: [sdk/esp32p4-3d-v0.8-preview, sdk/karting-sdk08-launcher046]
   workflow_dispatch:
 permissions:
   contents: read

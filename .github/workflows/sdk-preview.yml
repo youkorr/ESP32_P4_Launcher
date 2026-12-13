@@ -1,7 +1,7 @@
 name: ESP32-P4 3D SDK 0.8 prepared triangles and constant spans validation
 on:
   push:
-    branches: [sdk/esp32p4-3d-v0.8-preview]
+    branches: [sdk/esp32p4-3d-v0.8-preview-only]
   workflow_dispatch:
 permissions:
   contents: read
