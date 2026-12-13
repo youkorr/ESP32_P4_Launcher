@@ -17,7 +17,7 @@
 #include <string.h>
 #include "driver/jpeg_decode.h"
 #include "driver/jpeg_encode.h"
-#include "driver/ppa.h"
+#include "lx_comp.h"
 #include "esp_heap_caps.h"
 #include "esp_log.h"
 #include "freertos/FreeRTOS.h"
@@ -40,9 +40,8 @@ static void  *s_out;                 /* the engine's output: decoded pixels / en
 static size_t s_out_size;
 static void  *s_in;                  /* encoder input when the app's picture has a stride */
 static size_t s_in_size;
-static ppa_client_handle_t s_copy;   /* moves decoded pixels into the app's buffer */
 /* Where a decode's time goes, logged every 2 s while pictures are decoded (papp_dev.py log). */
-static struct { int64_t since, engine_us, copy_us; uint32_t n, ppa, cpu, px; esp_err_t ppa_err; } s_jt;
+static struct { int64_t since, engine_us, copy_us; uint32_t n, direct, cpu, px; esp_err_t direct_err; } s_jt;
 
 static int err_of(esp_err_t e)
 {
@@ -127,7 +126,16 @@ static int codc_jpeg_decode(const void *jpg, size_t len, uint16_t *out, int stri
         jpeg_decode_engine_cfg_t c = { .timeout_ms = JPEG_TIMEOUT_MS };
         e = jpeg_new_decoder_engine(&c, &s_dec);
     }
-    if (e == ESP_OK && !grow(&s_out, &s_out_size, (size_t)pw * ph * 2, false, false)) e = ESP_ERR_NO_MEM;
+    /* Straight into the app's buffer when the picture fills it edge to edge and the engine's whole
+     * blocks fit: the rows past the picture are the buffer's hidden ones (lx_comp_surface_create), or
+     * rows of the picture the decode is about to cover anyway. Then there is nothing to copy: a whole
+     * 1024x600 picture copied took 40 ms on a P4, four times the decode. The size handed to the engine
+     * is exactly what it writes, because it drops the cache over all of it before it starts, and a
+     * rectangle drawn by the CPU just below would otherwise lose what it had not yet written back. */
+    size_t need = (size_t)pw * ph * 2, visible = 0;
+    size_t room = ((uintptr_t)out & 63) == 0 && stride == pw ? lx_comp_buffer_room(out, &visible) : 0;
+    bool direct = room >= need && (ph == h || visible <= (size_t)stride * h * 2) && (need & 63) == 0;
+    if (e == ESP_OK && !direct && !grow(&s_out, &s_out_size, need, false, false)) e = ESP_ERR_NO_MEM;
     if (e == ESP_OK) {
         jpeg_decode_cfg_t cfg = {
             .output_format = JPEG_DECODE_OUT_FORMAT_RGB565,
@@ -136,38 +144,22 @@ static int codc_jpeg_decode(const void *jpg, size_t len, uint16_t *out, int stri
         };
         uint32_t got = 0;
         int64_t t0 = esp_timer_get_time();
-        e = jpeg_decoder_process(s_dec, &cfg, jpg, len, s_out, s_out_size, &got);
+        if (direct) {
+            e = jpeg_decoder_process(s_dec, &cfg, jpg, len, (uint8_t *)out, (uint32_t)need, &got);
+            if (e != ESP_OK) {                          /* the old way, said once a run */
+                if (!s_jt.direct_err) ESP_LOGW(TAG, "jpeg: decoding into the app's buffer: %s, copying instead",
+                                               esp_err_to_name(e));
+                s_jt.direct_err = e;
+                direct = false;
+                e = grow(&s_out, &s_out_size, need, false, false) ? ESP_OK : ESP_ERR_NO_MEM;
+            }
+        }
+        if (e == ESP_OK && !direct) e = jpeg_decoder_process(s_dec, &cfg, jpg, len, s_out, s_out_size, &got);
         s_jt.engine_us += esp_timer_get_time() - t0;
     }
     if (e == ESP_OK) {
-        /* The copy into the app's buffer by the PPA rather than the CPU: a whole 1024x600 picture is
-         * 1.2 MB, which the CPU copies in about 30 ms of PSRAM bandwidth, three times the decode itself.
-         * The PPA needs its destination and its size on cache lines; anything else is copied as before. */
-        bool copied = false;
         int64_t t1 = esp_timer_get_time();
-        size_t span = (size_t)stride * h * 2;
-        if (((uintptr_t)out & 63) == 0 && (size_t)(out_size & ~(size_t)63) >= span) {
-            if (!s_copy) {
-                ppa_client_config_t pc = { .oper_type = PPA_OPERATION_SRM, .max_pending_trans_num = 1 };
-                if (ppa_register_client(&pc, &s_copy) != ESP_OK) s_copy = NULL;
-            }
-            if (s_copy) {
-                ppa_srm_oper_config_t op = {
-                    .in = { .buffer = s_out, .pic_w = pw, .pic_h = ph, .block_w = w, .block_h = h,
-                            .srm_cm = PPA_SRM_COLOR_MODE_RGB565 },
-                    .out = { .buffer = out, .buffer_size = out_size & ~(size_t)63, .pic_w = stride,
-                             .pic_h = h, .srm_cm = PPA_SRM_COLOR_MODE_RGB565 },
-                    .rotation_angle = PPA_SRM_ROTATION_ANGLE_0,
-                    .scale_x = 1.0f,
-                    .scale_y = 1.0f,
-                    .mode = PPA_TRANS_MODE_BLOCKING,
-                };
-                esp_err_t pe = ppa_do_scale_rotate_mirror(s_copy, &op);
-                copied = pe == ESP_OK;
-                if (!copied) s_jt.ppa_err = pe;
-            }
-        }
-        if (!copied) {
+        if (!direct) {
             const uint16_t *src = s_out;
             for (int y = 0; y < h; y++) memcpy(out + (size_t)y * stride, src + (size_t)y * pw, (size_t)w * 2);
         }
@@ -175,18 +167,19 @@ static int codc_jpeg_decode(const void *jpg, size_t len, uint16_t *out, int stri
         s_jt.copy_us += t2 - t1;
         s_jt.n++;
         s_jt.px += (uint32_t)w * h;
-        if (copied) s_jt.ppa++; else s_jt.cpu++;
+        if (direct) s_jt.direct++; else s_jt.cpu++;
         if (!s_jt.since) s_jt.since = t2;
         if (t2 - s_jt.since >= 2000000) {
-            ESP_LOGI(TAG, "jpeg: %u decodes in 2 s, %u px each, engine %.1f ms, copy %.1f ms (PPA %u, CPU %u%s%s), "
-                     "%s %dx%d, out %p stride %d",
+            ESP_LOGI(TAG, "jpeg: %u decodes in 2 s, %u px each, engine %.1f ms, copy %.1f ms (%u straight into "
+                     "the app's buffer, %u copied), %s %dx%d, out %p stride %d",
                      (unsigned)s_jt.n, (unsigned)(s_jt.px / s_jt.n), s_jt.engine_us / 1000.0 / s_jt.n,
-                     s_jt.copy_us / 1000.0 / s_jt.n, (unsigned)s_jt.ppa, (unsigned)s_jt.cpu,
-                     s_jt.ppa_err ? ", PPA said " : "", s_jt.ppa_err ? esp_err_to_name(s_jt.ppa_err) : "",
+                     s_jt.copy_us / 1000.0 / s_jt.n, (unsigned)s_jt.direct, (unsigned)s_jt.cpu,
                      pi.sample_method == JPEG_DOWN_SAMPLING_YUV420 ? "4:2:0" :
                      pi.sample_method == JPEG_DOWN_SAMPLING_YUV422 ? "4:2:2" : "4:4:4/grey",
                      w, h, (void *)out, stride);
+            esp_err_t keep = s_jt.direct_err;
             memset(&s_jt, 0, sizeof s_jt);
+            s_jt.direct_err = keep;
             s_jt.since = t2;
         }
         if (w_out) *w_out = (uint16_t)w;
@@ -727,6 +720,7 @@ void lx_svc_codec_end_run(void)
 {
     if (s_dec) { jpeg_del_decoder_engine(s_dec); s_dec = NULL; }
     if (s_enc) { jpeg_del_encoder_engine(s_enc); s_enc = NULL; }
+    memset(&s_jt, 0, sizeof s_jt);
     heap_caps_free(s_out);
     heap_caps_free(s_in);
     s_out = s_in = NULL;
