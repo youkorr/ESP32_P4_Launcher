@@ -28,7 +28,8 @@ jobs:
         # so a typo would build a launcher with the engine still off.
         shell: bash
         run: |
-          cfg=$(ls launcher/sdkconfig.$BOARD launcher/build_rx/config/sdkconfig 2>/dev/null | head -1)
+          cfg=launcher/sdkconfig.$BOARD
+          [ -f "$cfg" ] || cfg=launcher/build_rx/config/sdkconfig
           echo "reading $cfg"
           fail=0
           for want in \
