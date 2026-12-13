@@ -169,6 +169,7 @@ void app_main(void)
     crumb("bsp_init");
     ESP_ERROR_CHECK(bsp_init());
     ESP_LOGI(TAG, "board: %s", bsp_info()->name);
+    { extern void mem_probe_start(void); mem_probe_start(); }   /* test build: SRAM per RX step */
 
     /* The clock before anything shows it: from the board's RTC when it has one */
     int64_t utc;

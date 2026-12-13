@@ -1,0 +1,51 @@
+name: Waveshare 7B - SRAM cost of each C6 RX step (test only)
+on:
+  push:
+    branches: [test/sram-steps]
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    container:
+      image: espressif/idf:v5.5.6
+    strategy:
+      fail-fast: false
+      matrix:
+        step: [0, 1, 2, 3, 4, 5, 6, 7, 8]
+    env:
+      BOARD: waveshare_p4_7b
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          submodules: recursive
+      - name: Configure
+        shell: bash
+        run: |
+          . /opt/esp/idf/export.sh
+          git config --global --add safe.directory "$GITHUB_WORKSPACE"
+          python3 tools/sram_steps.py ${{ matrix.step }}
+          echo "NAME=$(python3 tools/sram_steps.py ${{ matrix.step }} --name)" >> $GITHUB_ENV
+          cd launcher
+          idf.py -B build_s -DLX_BOARD=$BOARD -DLX_MEM_STEP=$(python3 ../tools/sram_steps.py ${{ matrix.step }} --name) reconfigure
+      - name: Every line of the step took
+        shell: bash
+        run: |
+          cfg=launcher/sdkconfig.$BOARD
+          [ -f "$cfg" ] || cfg=launcher/build_s/config/sdkconfig
+          python3 tools/sram_steps.py ${{ matrix.step }} --check "$cfg"
+      - name: Build
+        shell: bash
+        run: |
+          . /opt/esp/idf/export.sh
+          cd launcher
+          idf.py -B build_s build
+          cd build_s
+          mkdir -p ../../dist
+          python -m esptool --chip esp32p4 merge_bin -o ../../dist/launcher_7b_step_${NAME}_full.bin @flash_args
+      - uses: actions/upload-artifact@v4
+        with:
+          name: sram-step-${{ env.NAME }}
+          path: dist/
+          if-no-files-found: error
