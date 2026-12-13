@@ -786,6 +786,8 @@ static uint16_t *s_smooth_buf;
 static uint16_t *s_smooth_band;
 static size_t s_smooth_size;
 static int64_t s_smooth_us;               /* time spent smoothing since the last stats line */
+static int64_t s_sm_copy, s_sm_rows, s_sm_sync;   /* where that time goes */
+static uint32_t s_sm_changed, s_sm_band;
 
 void lx_comp_set_smooth(bool on) { s_smooth_on = on; }
 bool lx_comp_smooth(void) { return s_smooth_on; }
@@ -807,17 +809,27 @@ static const void *smooth_src(lx_surface_t *s, const void *src)
     int w = s->w, h = s->h, R = LX_SMOOTH_REACH;
     if (!s_smooth_band) s_smooth_band = heap_caps_malloc(SMOOTH_BAND_BYTES, MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT);
     int band = s_smooth_band ? (int)(SMOOTH_BAND_BYTES / ((size_t)w * 2)) - 2 * R : 0;
+    s_sm_band = band;
     if (band < 4) {
-        lx_smooth(src, w, s_smooth_buf, w, w, h);         /* too wide for the band: in place, slower */
+        int64_t a = esp_timer_get_time();
+        s_sm_changed += lx_smooth(src, w, s_smooth_buf, w, w, h);   /* too wide for the band: in place, slower */
+        s_sm_rows += esp_timer_get_time() - a;
     } else {
         for (int y0 = 0; y0 < h; y0 += band) {
             int y1 = y0 + band < h ? y0 + band : h;
             int r0 = y0 - R > 0 ? y0 - R : 0, r1 = y1 + R < h ? y1 + R : h;
+            int64_t a = esp_timer_get_time();
             memcpy(s_smooth_band, (const uint16_t *)src + (size_t)r0 * w, (size_t)(r1 - r0) * w * 2);
-            lx_smooth_rows(s_smooth_band, w, r0, s_smooth_buf + (size_t)y0 * w, w, w, h, y0, y1);
+            int64_t b = esp_timer_get_time();
+            s_sm_changed += lx_smooth_rows(s_smooth_band, w, r0, s_smooth_buf + (size_t)y0 * w, w, w, h, y0, y1);
+            int64_t c = esp_timer_get_time();
+            s_sm_copy += b - a;
+            s_sm_rows += c - b;
         }
     }
+    int64_t sy = esp_timer_get_time();
     esp_cache_msync(s_smooth_buf, need, ESP_CACHE_MSYNC_FLAG_DIR_C2M);
+    s_sm_sync += esp_timer_get_time() - sy;
     s_smooth_us += esp_timer_get_time() - t0;
     return s_smooth_buf;
 }
@@ -915,7 +927,13 @@ static esp_err_t present_job(lx_surface_t *s, const void *src)
                      "smoothing %s%.1f ms", s->w, s->h, n * 1e6 / (t1 - since), (s->t_ppa - ppa0) / 1000.0 / n,
                      (s->t_wait - wait0) / 1000.0 / n, bsp_display_fb_count(), s_smooth_on ? "on " : "off ",
                      s_smooth_us / 1000.0 / n);
-            s_smooth_us = 0;
+            if (s_smooth_on)
+                ESP_LOGI(TAG, "smoothing a picture: copy %.1f ms, compute %.1f ms, write-back %.1f ms, %u pixels "
+                         "changed, bands of %d rows%s", s_sm_copy / 1000.0 / n, s_sm_rows / 1000.0 / n,
+                         s_sm_sync / 1000.0 / n, (unsigned)(s_sm_changed / n), s_sm_band,
+                         s_smooth_band ? "" : " (no internal RAM for the band)");
+            s_smooth_us = s_sm_copy = s_sm_rows = s_sm_sync = 0;
+            s_sm_changed = 0;
             since = t1; ppa0 = s->t_ppa; wait0 = s->t_wait; frames0 = s->frames;
         }
     } else {
