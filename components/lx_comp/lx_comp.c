@@ -7,6 +7,7 @@
  * PPA rotates the pixels on the way.
  */
 #include "lx_comp.h"
+#include "lx_smooth.h"
 
 #include <stdio.h>
 #include <stdlib.h>
@@ -776,6 +777,35 @@ bool lx_comp_fps(void) { return s_fps_on; }
 
 #define CACHE_ALIGN 128           /* covers the P4's 64- and 128-byte cache lines */
 
+/* ── Edge smoothing (in-game menu "Smooth edges"): lx_smooth turns the staircases of an app's picture
+ * into ramps before the PPA stretches them. The app's own buffer is never written: the smoothed copy
+ * goes to s_smooth_buf, which the PPA reads instead. Costs nothing when off. */
+static volatile bool s_smooth_on;
+static uint16_t *s_smooth_buf;
+static size_t s_smooth_size;
+static int64_t s_smooth_us;               /* time spent smoothing since the last stats line */
+
+void lx_comp_set_smooth(bool on) { s_smooth_on = on; }
+bool lx_comp_smooth(void) { return s_smooth_on; }
+
+/* src smoothed into s_smooth_buf, written back for the PPA; NULL when off or out of memory */
+static const void *smooth_src(lx_surface_t *s, const void *src)
+{
+    if (!s_smooth_on || s->w < 3 || s->h < 3) return NULL;
+    size_t need = ((size_t)s->w * s->h * 2 + CACHE_ALIGN - 1) & ~(size_t)(CACHE_ALIGN - 1);
+    if (s_smooth_size < need) {
+        heap_caps_free(s_smooth_buf);
+        s_smooth_buf = heap_caps_aligned_alloc(CACHE_ALIGN, need, MALLOC_CAP_SPIRAM | MALLOC_CAP_DMA);
+        s_smooth_size = s_smooth_buf ? need : 0;
+        if (!s_smooth_buf) return NULL;
+    }
+    int64_t t0 = esp_timer_get_time();
+    lx_smooth(src, s->w, s_smooth_buf, s->w, s->w, s->h);
+    esp_cache_msync(s_smooth_buf, need, ESP_CACHE_MSYNC_FLAG_DIR_C2M);
+    s_smooth_us += esp_timer_get_time() - t0;
+    return s_smooth_buf;
+}
+
 static void fps_draw(uint16_t *fb, int64_t now)
 {
     const bsp_info_t *b = bsp_info();
@@ -849,6 +879,8 @@ static esp_err_t present_job(lx_surface_t *s, const void *src)
         .scale_y = s->sy,
         .mode = PPA_TRANS_MODE_BLOCKING,
     };
+    const void *smoothed = smooth_src(s, src);
+    if (smoothed) op.in.buffer = smoothed;
     int64_t t0 = esp_timer_get_time();
     esp_err_t err = ppa_do_scale_rotate_mirror(s_srm, &op);
     int64_t t1 = esp_timer_get_time();
@@ -863,9 +895,11 @@ static esp_err_t present_job(lx_surface_t *s, const void *src)
         if (s->frames == 1) { since = t1; ppa0 = s->t_ppa; wait0 = s->t_wait; frames0 = 1; }
         else if (t1 - since >= 2000000) {
             uint32_t n = s->frames - frames0;
-            ESP_LOGI(TAG, "app %dx%d: %.1f pictures/s, PPA %.1f ms, waiting %.1f ms a picture, %d framebuffers",
-                     s->w, s->h, n * 1e6 / (t1 - since), (s->t_ppa - ppa0) / 1000.0 / n,
-                     (s->t_wait - wait0) / 1000.0 / n, bsp_display_fb_count());
+            ESP_LOGI(TAG, "app %dx%d: %.1f pictures/s, PPA %.1f ms, waiting %.1f ms a picture, %d framebuffers, "
+                     "smoothing %s%.1f ms", s->w, s->h, n * 1e6 / (t1 - since), (s->t_ppa - ppa0) / 1000.0 / n,
+                     (s->t_wait - wait0) / 1000.0 / n, bsp_display_fb_count(), s_smooth_on ? "on " : "off ",
+                     s_smooth_us / 1000.0 / n);
+            s_smooth_us = 0;
             since = t1; ppa0 = s->t_ppa; wait0 = s->t_wait; frames0 = s->frames;
         }
     } else {

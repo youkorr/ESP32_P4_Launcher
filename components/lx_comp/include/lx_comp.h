@@ -112,6 +112,9 @@ esp_err_t lx_comp_screenshot(char *path, size_t len);
 /* Frame rate of the app's presents, top left of the screen (HOME menu "Show FPS") */
 void lx_comp_set_fps(bool on);
 bool lx_comp_fps(void);
+/* Edge smoothing of app pictures before they are scaled to the panel (in-game menu "Smooth edges") */
+void lx_comp_set_smooth(bool on);
+bool lx_comp_smooth(void);
 
 #ifdef __cplusplus
 }

@@ -1,7 +1,7 @@
 name: Launcher 0.46.0 + Portall RX engine - Waveshare 7B
 on:
   push:
-    branches: [portall/launcher-046-rx, test/triple-buffer]
+    branches: [portall/launcher-046-rx, test/triple-buffer, test/smooth]
   workflow_dispatch:
 permissions:
   contents: read
@@ -62,6 +62,6 @@ jobs:
           cp ../sdkconfig.$BOARD ../../dist/ 2>/dev/null || cp config/sdkconfig ../../dist/
       - uses: actions/upload-artifact@v4
         with:
-          name: launcher-046-${{ github.ref_name == 'test/triple-buffer' && 'triple-buffer' || 'portall-rx' }}-${{ env.BOARD }}
+          name: launcher-046-${{ github.ref_name == 'test/smooth' && 'smooth' || github.ref_name == 'test/triple-buffer' && 'triple-buffer' || 'portall-rx' }}-${{ env.BOARD }}
           path: dist/
           if-no-files-found: error
