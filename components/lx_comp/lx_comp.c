@@ -83,8 +83,8 @@ static bool strip_init(void)
 static lx_surface_t *s_surface;           /* v1: one surface at a time */
 #define MAX_FBS 3
 static bool s_fb_clean[MAX_FBS];          /* fb holds only black outside the surface rect */
-static int s_scanned = -1;
-static int s_launcher_back = -1;          /* the buffer lx_comp_launcher_begin handed out */                /* with three buffers: the one the panel may still be scanning */
+static int s_scanned = -1;                /* with three buffers: the one the panel may still be scanning */
+static int s_launcher_back = -1;          /* the buffer lx_comp_launcher_begin handed out */
 
 /* The framebuffer to draw the next picture into. With two, the one not shown, once the last flip is
  * done (as before). With three, one that is neither the last one shown nor, while that flip has not
