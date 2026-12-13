@@ -1,4 +1,4 @@
-name: Waveshare 7B - SRAM cost of each C6 RX step (test only)
+name: Waveshare 7B - Gil's step 1 against the whole RX profile (test only)
 on:
   push:
     branches: [test/sram-steps]
@@ -13,7 +13,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        step: [0, 1, 2, 3, 4, 5, 6, 7, 8]
+        step: [gil-step1, full-profile]
     env:
       BOARD: waveshare_p4_7b
     steps:

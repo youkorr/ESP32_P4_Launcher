@@ -18,7 +18,12 @@ STEPS = [
     ("7-rx-chain", ["CONFIG_ORTHO_SDIO_RX_CHAIN=4", "CONFIG_ORTHO_SDIO_RX_LAZY_CLEAR=y"]),
     ("8-ack-batch", ["CONFIG_ORTHO_TX_ACK_BATCH=y"]),
 ]
-n = int(sys.argv[1])
+# The two builds asked for in the end: Gil's step 1 of PR 141 as he merged it, and the whole profile
+NAMED = {"gil-step1": 2, "full-profile": 8}
+arg = sys.argv[1]
+n = NAMED[arg] if arg in NAMED else int(arg)
+if arg == "gil-step1":   # Gil left this out: it does nothing while TX buffers are dynamic
+    STEPS[2] = (STEPS[2][0], [l for l in STEPS[2][1] if "STATIC_TX_BUFFER_NUM" not in l])
 lines = [l for _, ls in STEPS[1:n + 1] for l in ls]
 if "--check" in sys.argv:
     have = set(open(sys.argv[sys.argv.index("--check") + 1]).read().split("\n"))
@@ -27,6 +32,6 @@ if "--check" in sys.argv:
         print(("ok      " if l in have else "MISSING ") + l)
     sys.exit(1 if bad else 0)
 if "--name" in sys.argv:
-    print(STEPS[n][0]); sys.exit(0)
+    print(arg if arg in NAMED else STEPS[n][0]); sys.exit(0)
 with open("boards/waveshare_p4_7b/sdkconfig.board", "a") as f:
     f.write("\n# test: C6 RX profile up to step %s\n" % STEPS[n][0] + "".join(l + "\n" for l in lines))
