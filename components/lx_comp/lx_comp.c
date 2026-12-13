@@ -782,14 +782,25 @@ bool lx_comp_fps(void) { return s_fps_on; }
  * goes to s_smooth_buf, which the PPA reads instead. Costs nothing when off. */
 static volatile bool s_smooth_on;
 static uint16_t *s_smooth_buf;
-#define SMOOTH_BAND_BYTES (40 * 1024)        /* internal RAM for the rows being smoothed */
+#define SMOOTH_BAND_BYTES (24 * 1024)        /* internal RAM for the rows being smoothed */
 static uint16_t *s_smooth_band;
 static size_t s_smooth_size;
 static int64_t s_smooth_us;               /* time spent smoothing since the last stats line */
 static int64_t s_sm_copy, s_sm_rows, s_sm_sync;   /* where that time goes */
 static uint32_t s_sm_changed, s_sm_band;
 
-void lx_comp_set_smooth(bool on) { s_smooth_on = on; }
+/* The band is taken when smoothing is switched on, which is at an app's start, before the app's own
+ * allocations: taken at its first picture, 24 KiB of internal RAM may no longer be there in one piece.
+ * Given back when switched off. */
+void lx_comp_set_smooth(bool on)
+{
+    if (on && !s_smooth_band) s_smooth_band = heap_caps_malloc(SMOOTH_BAND_BYTES, MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT);
+    s_smooth_on = on;
+    if (!on && s_smooth_band && !s_surface) {
+        heap_caps_free(s_smooth_band);
+        s_smooth_band = NULL;
+    }
+}
 bool lx_comp_smooth(void) { return s_smooth_on; }
 
 /* src smoothed into s_smooth_buf, written back for the PPA; NULL when off or out of memory */
@@ -807,7 +818,6 @@ static const void *smooth_src(lx_surface_t *s, const void *src)
     /* In bands copied to internal RAM first: following a steep edge reads down a column, and down a
      * column of PSRAM every pixel is a cache miss (measured: 112 ms a 400x240 picture read in place) */
     int w = s->w, h = s->h, R = LX_SMOOTH_REACH;
-    if (!s_smooth_band) s_smooth_band = heap_caps_malloc(SMOOTH_BAND_BYTES, MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT);
     int band = s_smooth_band ? (int)(SMOOTH_BAND_BYTES / ((size_t)w * 2)) - 2 * R : 0;
     s_sm_band = band;
     if (band < 4) {

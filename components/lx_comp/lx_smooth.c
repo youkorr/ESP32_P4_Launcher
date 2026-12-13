@@ -12,6 +12,7 @@
 #include "lx_smooth.h"
 #include <stdbool.h>
 #include <stddef.h>
+#include <stdint.h>
 #include <string.h>
 
 #define SPAN 6              /* how far along a step is followed, each way */
@@ -61,7 +62,19 @@ uint32_t lx_smooth_rows(const uint16_t *src, int ss, int src_row0, uint16_t *dst
         const uint16_t *up = row - ss, *dn = row + ss;
         out[0] = row[0];
         out[w - 1] = row[w - 1];
+        bool pairs = (((uintptr_t)row | (uintptr_t)up | (uintptr_t)dn | (uintptr_t)out) & 3) == 0;
         for (int x = 1; x < w - 1; x++) {
+            /* two flat pixels at once, the usual case: x even, both and their neighbours in 32-bit words */
+            if (pairs && !(x & 1) && x + 2 < w) {
+                uint32_t c2 = *(const uint32_t *)(row + x), n2 = *(const uint32_t *)(up + x),
+                         s2 = *(const uint32_t *)(dn + x);
+                uint32_t l2 = (c2 << 16) | row[x - 1], r2 = (c2 >> 16) | ((uint32_t)row[x + 2] << 16);
+                if (((((c2 ^ n2) | (c2 ^ s2) | (c2 ^ l2) | (c2 ^ r2)) & (COARSE | COARSE << 16))) == 0) {
+                    *(uint32_t *)(out + x) = c2;
+                    x++;
+                    continue;
+                }
+            }
             uint16_t c = row[x], n = up[x], so = dn[x], we = row[x - 1], ea = row[x + 1];
             uint16_t cc = c & COARSE;
             if (((n & COARSE) == cc) & ((so & COARSE) == cc) & ((we & COARSE) == cc) & ((ea & COARSE) == cc)) {
