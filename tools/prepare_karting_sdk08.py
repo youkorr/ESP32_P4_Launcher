@@ -61,6 +61,23 @@ def direct_hud(main,hud):
         "    if(hud_hd_stride){p4g_shade2x(px,hud_hd_stride,W,H,x0,y0,x1,y1,keep);return;}\n    if (keep >= 8)\n        return;")
     return main,hud
 
+def playable(s, frames):
+    """Undo what makes a build a benchmark: the player drives, races are chosen in the menu, real time,
+    records and settings are kept. The engine and quality changes stay."""
+    s=replace(s,"    seed = 0x3271a9b5u;","    papp_random(&seed, sizeof(seed));")
+    s=replace(s,"""    srand(0x3271a9b5u);
+    g_auto = g_race_now = true;
+    g_track = 0; g_driver = 0; g_rivals = 3; g_laps = 5; g_level = 1;
+    g_show_fps = true;
+    nosound = false; g_sound_on = true;
+    g_host_need = 0; g_join_auto = false; g_icon = false; secs = 0;""","    srand((unsigned)papp_time_us());")
+    s=replace(s,"        dt = 2.f * TICK_DT; /* two physics ticks per rendered frame */","        if (dt > 0.1f)\n            dt = 0.1f;")
+    s=replace(s,"        input_t in = {0}; /* same workload; system exit still honored */","        input_t in = read_input(g_surf);")
+    s=replace(s,f"        if (pr != 0 || (racing && ++bench_frames >= {frames})) break;","        if (pr != 0) break;")
+    s=replace(s,"            /* benchmark: do not update records */","            check_records();")
+    s=replace(s,"    /* fixed settings: do not read user profiles */","    settings_io(false);\n    records_io(false);")
+    return s
+
 def main():
     parser=argparse.ArgumentParser()
     parser.add_argument("--engine",type=Path,required=True)
@@ -92,11 +109,13 @@ def main():
     env=dict(os.environ,PAPP_LAUNCHER=str(launcher))
     engine_file=e/"e3d/src/e3d_render.c"
     engine_source=engine_file.read_text()
-    for variant,label,precompute,constant,play in (
-        ("ref","08 HD REF",False,False,False),
-        ("prep","08 HD PREP",True,False,False),
-        ("all","08 HD ALL",True,True,False),
-        ("play","08 PLAY",True,True,True)):
+    for variant,label,precompute,constant,play,game_build in (
+        ("ref","08 HD REF",False,False,False,False),
+        ("prep","08 HD PREP",True,False,False,False),
+        ("all","08 HD ALL",True,True,False,False),
+        ("play","08 PLAY",True,True,True,False),
+        ("hd","HD",True,True,False,True),          # playable: the HD ALL engine, driven by the player
+        ("fast","Fast",True,True,True,True)):      # playable: the PLAY engine at 400x240
         th,chunks=8,8
         colors=cache=False
         direct=opt=fast=curve=dither=fast2d=True
@@ -109,7 +128,7 @@ def main():
         engine=replace(engine,"#define E3D_SRAM_CHUNKS 8",f"#define E3D_SRAM_CHUNKS {chunks}")
         engine_file.write_text(engine)
         geo=True
-        name="spacekarting_sdk08_"+variant
+        name=("spacekarting_" if game_build else "spacekarting_sdk08_")+variant
         for p,data in zip(files,smooth if curve else curved):p.write_text(data)
         # At original resolution, supply the same profiler anchors without
         # allocating a logical framebuffer or sampling the scene.
@@ -153,6 +172,7 @@ def main():
             # Race HUD covers both bars completely, so avoid painting them twice.
             s=replace(s,"        fill(px,0,0,VX,H,0);\n        fill(px,VR,0,W-VR,H,0);",
                 "        if(g_icon||g_state==ST_TITLE||g_state==ST_LOBBY){fill(px,0,0,VX,H,0);fill(px,VR,0,W-VR,H,0);}")
+        if game_build:s=playable(s,600)
         (game/"hud.c").write_text(hs)
         (game/"main.c").write_text(s)
         (game/"render.c").write_text(rs)

@@ -33,6 +33,7 @@ jobs:
           python -m py_compile tools/prepare_karting_sdk08.py
           python tools/prepare_karting_sdk08.py --engine /tmp/e3d --launcher /tmp/launcher
           cp docs/SDK08_PERF.md build/karting-sdk08/README.md
+          ls build/karting-sdk08/SDcard/apps
           git rev-parse HEAD > build/karting-sdk08/BUILD_REVISION.txt
       - uses: actions/upload-artifact@v4
         with:
