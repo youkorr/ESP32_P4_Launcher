@@ -1956,7 +1956,16 @@ E3D_FAST static void raster_band(e3d_t *e, tile_t *tl, int band)
     int W = e->w, y0 = band * TILE_H, y1 = y0 + TILE_H > e->h ? e->h : y0 + TILE_H, n = (y1 - y0) * W;
     tl->y0 = y0;
     tl->y1 = y1;
-    if (e->bg_fn) {
+    if (e->bg_fn && W != e->w0) {
+        /* render scale: a game's rows are for the target's width (Space Karting's skyline looks up
+         * a table made for it), so the row is drawn at that width and the columns drawn are taken */
+        for (int y = y0; y < y1; y++) {
+            uint16_t *row = tl->c + (y - y0) * W;
+            e->bg_fn(tl->line, y * e->h0 / e->h, e->w0, e->bg_ctx);
+            for (int x = 0; x < W; x++)
+                row[x] = tl->line[(2 * x + 1) * e->w0 / (2 * W)];
+        }
+    } else if (e->bg_fn) {
         for (int y = y0; y < y1; y++)
             e->bg_fn(tl->c + (y - y0) * W, y * e->h0 / e->h, W, e->bg_ctx);
     } else if (e->bg && W == e->w0 && e->h == e->h0) {
