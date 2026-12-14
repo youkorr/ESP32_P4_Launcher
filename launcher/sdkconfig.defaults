@@ -107,3 +107,8 @@ CONFIG_CACHE_L2_CACHE_LINE_128B=y
 # test/bt-audio: what each task takes of a core, in the log every 10 s (lx_bt_speaker.c cpu_log)
 CONFIG_FREERTOS_USE_TRACE_FACILITY=y
 CONFIG_FREERTOS_GENERATE_RUN_TIME_STATS=y
+# test/bt-audio: Bluedroid on core 1. Apps' main task runs on core 0 (lx_app.c, priority 5), and
+# Bluedroid's BTC task, which encodes a speaker's SBC every 30 ms at priority 19, preempted it there.
+# Core 1 has the engine's worker, which hands its bands to core 0 when it is held up, and is idle
+# while an app's main task does its update, scene and HUD alone.
+CONFIG_BT_BLUEDROID_PINNED_TO_CORE_1=y
