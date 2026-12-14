@@ -189,7 +189,7 @@ struct e3d {
     e3d_light light;
     e3d_params par;
     float focal;                   /* the lens across: the drawn width over the target's */
-    float focal_y;                 /* and down; they differ while interleaving */
+    float focal_y;                 /* and down: the same but while interleaving */
     float jx;                      /* interleave: this frame's sideways shift, in drawn pixels */
     bool interleave;               /* every other column a frame, the rest from the last frame */
     int phase;                     /* which columns this frame draws: 0 even, 1 odd */
@@ -456,7 +456,7 @@ void e3d_set_focal(e3d_t *e, float f)
 {
     e->focal0 = f;
     e->focal = f * (float)e->w / (float)e->w0;
-    e->focal_y = f * (float)e->h / (float)e->h0;
+    e->focal_y = e->interleave ? f : e->focal;   /* a render scale keeps one lens, as before */
 }
 
 void e3d_set_render_scale(e3d_t *e, int percent)
@@ -467,7 +467,7 @@ void e3d_set_render_scale(e3d_t *e, int percent)
     e->h = (e->h0 * percent + 50) / 100;
     e->nbands = (e->h + TILE_H - 1) / TILE_H;
     e->focal = e->focal0 * (float)e->w / (float)e->w0;
-    e->focal_y = e->focal0 * (float)e->h / (float)e->h0;
+    e->focal_y = e->focal;
     e->scale = percent;
     e->interleave = false;
     e->jx = 0.f;
