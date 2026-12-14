@@ -51,6 +51,7 @@ def main():
          "                     k_modes[g_quality], VW * HD, H * HD, st->t_copy_us / 1000.0, st->tile_bufs_psram);\n"
          "            papp_log(\"karting_hd: dither %s, SIMD pixels %lu, constant-colour pixels %lu\\n\", g_dither ? \"on\" : \"off\", "
          "(unsigned long)st->simd_pixels, (unsigned long)st->constant_pixels);\n"
+         "            papp_log(\"karting_hd: bands of %d rows\\n\", e3d_tile_height());\n"
          "            papp_log(\"karting_hd: smooth triangles: %lu triangle-band pairs, %lu rows, %lu pixels; "
          "preparing %.1f Mcycles, rows %.1f Mcycles\\n\", (unsigned long)st->prof_calls, (unsigned long)st->prof_rows, "
          "(unsigned long)st->prof_px, st->cyc_setup / 1e6, st->cyc_rows / 1e6);\n"
@@ -166,16 +167,42 @@ def main():
                    ("    float sec[RMAX_S * RMAX_K][2];\n    uint32_t rgb[RMAX_S * RMAX_K];",
                     "    static float sec[RMAX_S * RMAX_K][2];   /* meshes are built once, never in the loop */\n"
                     "    static uint32_t rgb[RMAX_S * RMAX_K];")])
+    # three meshes a kart: 0 the round one, 1 Gil's far boxes, 2 Gil's own near one. The round one
+    # only where a kart is big on the screen (each costs 1024 triangles against 394, and its
+    # shadow as many again): the player's kart and a rival right beside it
     edit("kart.c", [
-        ("b_round(xs, rs, yc, 6, 8, 0.6f, d->body", "b_round(xs, rs, yc, 6, 24, 0.6f, d->body"),
-        ("b_round(xs, rs, yc, 3, 6, 1.f, d->dark,", "b_round(xs, rs, yc, 3, 16, 1.f, d->dark,"),
-        ("b_round(xs, rs, yc, 2, 6, 1.f, 0x505458", "b_round(xs, rs, yc, 2, 16, 1.f, 0x505458"),
-        ("0.3f, 8, 5, d->helmet", "0.3f, 16, 10, d->helmet"),
+        ("static e3d_mesh *m_kart[MAX_KARTS][2]", "static e3d_mesh *m_kart[MAX_KARTS][3]"),
+        ("static e3d_mesh *make_kart(const driver_def_t *d, bool far)", "static e3d_mesh *make_kart(const driver_def_t *d, int lod)"),
+        ("    if (far) {", "    if (lod == 1) {"),
+        ("b_round(xs, rs, yc, 6, 8, 0.6f, d->body", "b_round(xs, rs, yc, 6, lod ? 8 : 24, 0.6f, d->body"),
+        ("b_round(xs, rs, yc, 3, 6, 1.f, d->dark,", "b_round(xs, rs, yc, 3, lod ? 6 : 16, 1.f, d->dark,"),
+        ("b_round(xs, rs, yc, 2, 6, 1.f, 0x505458", "b_round(xs, rs, yc, 2, lod ? 6 : 12, 1.f, 0x505458"),
+        ("0.3f, 8, 5, d->helmet", "0.3f, lod ? 8 : 12, lod ? 5 : 7, d->helmet"),
+        ("            if (!(m_kart[i][l] = make_kart(&k_drivers[i], l != 0)))", "            if (!(m_kart[i][l] = make_kart(&k_drivers[i], l)))"),
+        ("""        draw_obj(e, m_kart[k->kind][near ? 0 : 1], &m, col,""",
+         """        float sx, sy, dep;
+        int lod = !near ? 1 : render_project(o, &sx, &sy, &dep) && dep < 30.f ? 0 : 2;
+        draw_obj(e, m_kart[k->kind][lod], &m, col,"""),
     ])
+    p = DST / "kart.c"
+    t = p.read_text()
+    if t.count("l < 2; l++") != 2:
+        raise SystemExit("kart.c: expected two LOD loops")
+    p.write_text(t.replace("l < 2; l++", "l < 3; l++"))
     edit("build.py", [('"""Space Karting PAPP:  python game/spacekarting/build.py -> build/spacekarting/spacekarting.papp"""',
                        '"""Karting HD PAPP:  python game/karting_hd/build.py -> build/karting_hd/karting_hd.papp"""'),
-                      ('papp_common.build("spacekarting", HERE, SOURCES)', 'papp_common.build("karting_hd", HERE, SOURCES)')])
-    (DST / "version.txt").write_text("0.6.0\n")
+                      ('papp_common.build("spacekarting", HERE, SOURCES)', 'papp_common.build("karting_hd", HERE, SOURCES)'),
+                      ("import papp_common  # noqa: E402",
+                       "import papp_common  # noqa: E402\n\n"
+                       "# bands of 8 rows instead of 16: at 640 wide a 16-row band's colour, depth and stencil\n"
+                       "# (73 KB) is more than a core's data cache holds; an 8-row one (37 KB) is not\n"
+                       "_flags = papp_common.engine_cflags\n"
+                       "def _engine_cflags():\n"
+                       "    f = _flags()\n"
+                       "    f.setdefault(os.path.join(papp_common.ENGINE, 'src', 'e3d_render.c'), []).append('-DTILE_H=8')\n"
+                       "    return f\n"
+                       "papp_common.engine_cflags = _engine_cflags")])
+    (DST / "version.txt").write_text("0.7.0\n")
     print(DST)
 
 
