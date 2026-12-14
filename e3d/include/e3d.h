@@ -219,6 +219,10 @@ int  e3d_render_scale(const e3d_t *e);
  * e3d_set_render_scale turns it off. False if it could not be turned on. */
 bool e3d_set_interleave(e3d_t *e, bool on);
 bool e3d_interleave(const e3d_t *e);
+/* the target as the last frame left it, at the same place and stride as e3d_begin's: the
+ * columns not drawn are read from it rather than from e3d's own copy. For this frame only:
+ * call it before every e3d_begin (a game that draws into two buffers in turn passes the other). */
+void e3d_set_previous(e3d_t *e, const uint16_t *prev);
 
 /* Quality. STANDARD (default) is the full picture. FAST trades looks for speed, for games
  * to offer as a "High FPS" setting the player can switch at any time between frames:
@@ -262,6 +266,7 @@ typedef struct {
     uint32_t simd_pixels;         /* candidate pixels processed in SIMD blocks */
     uint32_t setup_hits, setup_misses, setup_workers; /* cache diagnostics */
     uint32_t prepared_tris, prepared_uses, constant_pixels;
+    int t_copy_us;                /* in raster: writing the bands out, CPU time over both cores */
 } e3d_stats;
 const e3d_stats *e3d_get_stats(e3d_t *e);
 

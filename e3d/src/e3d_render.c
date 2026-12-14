@@ -115,6 +115,7 @@ typedef struct {
     setup_t *setup;
     uint32_t setup_hits, setup_misses;
     uint32_t prepared_uses, constant_pixels;
+    int64_t copy_us;               /* this frame: writing bands out to the target */
 } tile_t;
 
 typedef struct {
@@ -185,6 +186,7 @@ struct e3d {
     bool interleave;               /* every other column a frame, the rest from the last frame */
     int phase;                     /* which columns this frame draws: 0 even, 1 odd */
     uint16_t *hist;                /* interleave: last frame's drawn columns, w by h0 */
+    const uint16_t *prev;          /* interleave: the last frame itself, if the game has it (this frame only) */
     e3d_mat view;
     float vlight[3];               /* the light in view space */
     int shin_n;                    /* shininess as a whole number, 0 if it is not */
@@ -499,6 +501,7 @@ bool e3d_set_interleave(e3d_t *e, bool on)
     return true;
 }
 bool e3d_interleave(const e3d_t *e) { return e->interleave; }
+void e3d_set_previous(e3d_t *e, const uint16_t *prev) { e->prev = prev; }
 
 void e3d_set_quality(e3d_t *e, e3d_quality_t q)
 {
@@ -2514,32 +2517,59 @@ static inline uint16_t clamp565(uint16_t h, uint16_t a, uint16_t b)
 }
 
 /* interleave: this frame's columns go out as drawn, the others from the last frame, kept
- * between the drawn columns either side; this frame's are kept for the next */
+ * between the drawn columns either side. The last frame is the game's own previous picture
+ * when it says where that is (e3d_set_previous): one read and no extra write a pixel. Else
+ * e3d's own copy of last frame's drawn columns, which costs a write too. Two pixels a 32-bit
+ * access: the target and its stride are even, so an even column is word aligned. */
+typedef uint32_t e3d_u32a __attribute__((may_alias));
 E3D_FAST static void interleave_band(e3d_t *e, tile_t *tl, int y0, int y1)
 {
-    const int W = e->w;
+    const int W = e->w, ph = e->phase;
     for (int y = y0; y < y1; y++) {
         const uint16_t *c = tl->c + (y - y0) * W;
+        e3d_u32a *o = (e3d_u32a *)(e->fb + (size_t)y * e->stride);
+        if (e->prev) {
+            const e3d_u32a *pv = (const e3d_u32a *)(e->prev + (size_t)y * e->stride);
+            if (ph == 0) {
+                /* drawn at 2i, old at 2i + 1: the high half of the pair */
+                for (int i = 0; i < W - 1; i++) {
+                    uint16_t a = c[i], b = c[i + 1], old = (uint16_t)(pv[i] >> 16);
+                    if (old != a && old != b)
+                        old = clamp565(old, a, b);
+                    o[i] = (uint32_t)a | (uint32_t)old << 16;
+                }
+                o[W - 1] = (uint32_t)c[W - 1] * 0x10001u;
+            } else {
+                /* drawn at 2i + 1, old at 2i: the low half */
+                o[0] = (uint32_t)c[0] * 0x10001u;
+                for (int i = 1; i < W; i++) {
+                    uint16_t a = c[i - 1], b = c[i], old = (uint16_t)pv[i];
+                    if (old != a && old != b)
+                        old = clamp565(old, a, b);
+                    o[i] = (uint32_t)old | (uint32_t)b << 16;
+                }
+            }
+            continue;
+        }
         uint16_t *h = e->hist + (size_t)y * W;
-        uint16_t *o = e->fb + (size_t)y * e->stride;
-        if (e->phase == 0) {
+        if (ph == 0) {
             for (int i = 0; i < W - 1; i++) {
                 uint16_t a = c[i], b = c[i + 1], old = h[i];
-                o[2 * i] = a;
-                o[2 * i + 1] = (old == a || old == b) ? old : clamp565(old, a, b);
+                if (old != a && old != b)
+                    old = clamp565(old, a, b);
+                o[i] = (uint32_t)a | (uint32_t)old << 16;
                 h[i] = a;
             }
-            o[2 * W - 2] = c[W - 1];
-            o[2 * W - 1] = c[W - 1];
+            o[W - 1] = (uint32_t)c[W - 1] * 0x10001u;
             h[W - 1] = c[W - 1];
         } else {
-            o[0] = c[0];
-            o[1] = c[0];
+            o[0] = (uint32_t)c[0] * 0x10001u;
             h[0] = c[0];
             for (int i = 1; i < W; i++) {
                 uint16_t a = c[i - 1], b = c[i], old = h[i];
-                o[2 * i] = (old == a || old == b) ? old : clamp565(old, a, b);
-                o[2 * i + 1] = b;
+                if (old != a && old != b)
+                    old = clamp565(old, a, b);
+                o[i] = (uint32_t)old | (uint32_t)b << 16;
                 h[i] = b;
             }
         }
@@ -2607,6 +2637,7 @@ E3D_FAST static void raster_band(e3d_t *e, tile_t *tl, int band)
         e->aa_local_us[tl==&e->tile[1]]+=now_us()-t;
         return;
     }
+    int64_t tc = now_us();
     if (e->interleave) {
         interleave_band(e, tl, y0, y1);
     } else if (e->w != e->w0 || e->h != e->h0) {
@@ -2635,6 +2666,7 @@ E3D_FAST static void raster_band(e3d_t *e, tile_t *tl, int band)
             memcpy(e->fb + y * e->stride, tl->c + (y - y0) * W, sizeof(uint16_t) * (size_t)W);
 #endif
     }
+    tl->copy_us += now_us() - tc;
 }
 
 static inline int luma565(uint16_t c)
@@ -2925,6 +2957,7 @@ void e3d_end(e3d_t *e)
     e->aa_local_us[0]=e->aa_local_us[1]=0;
     e->next_seam=0;
     e->tile[0].simd_pixels=e->tile[1].simd_pixels=0;
+    e->tile[0].copy_us=e->tile[1].copy_us=0;
     for(int k=0;k<e->threads;k++){
         e->tile[k].setup_hits=e->tile[k].setup_misses=0;
         e->tile[k].prepared_uses=e->tile[k].constant_pixels=0;
@@ -2965,7 +2998,9 @@ void e3d_end(e3d_t *e)
     e->st_frame.tile_bufs_psram = e->tile[0].in_psram + e->tile[1].in_psram;
     e->st_frame.t_geom_us = (int)(t1 - e->t0);
     e->st_frame.t_raster_us = (int)(t2 - t1);
+    e->st_frame.t_copy_us = (int)(e->tile[0].copy_us + e->tile[1].copy_us);
     e->st = e->st_frame;
+    e->prev = NULL;
     e->material_frame_active=false;
     e->fb=NULL;
 }
