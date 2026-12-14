@@ -51,6 +51,9 @@ def main():
          "                     k_modes[g_quality], VW * HD, H * HD, st->t_copy_us / 1000.0, st->tile_bufs_psram);\n"
          "            papp_log(\"karting_hd: dither %s, SIMD pixels %lu, constant-colour pixels %lu\\n\", g_dither ? \"on\" : \"off\", "
          "(unsigned long)st->simd_pixels, (unsigned long)st->constant_pixels);\n"
+         "            papp_log(\"karting_hd: smooth triangles: %lu triangle-band pairs, %lu rows, %lu pixels; "
+         "preparing %.1f Mcycles, rows %.1f Mcycles\\n\", (unsigned long)st->prof_calls, (unsigned long)st->prof_rows, "
+         "(unsigned long)st->prof_px, st->cyc_setup / 1e6, st->cyc_rows / 1e6);\n"
          "            papp_log(\"karting_hd: raster on both cores: background %.1f, triangles %.1f, writing out %.1f ms; "
          "geometry on both: objects %.1f (shadows %.1f, transform %.1f, light %.1f) ms; primitive chunks %d, %d in SRAM; "
          "HUD: boxes %.1f, shading %.1f, text %.1f ms\\n\", st->t_bg_us / 1000.0, st->t_tris_us / 1000.0, st->t_copy_us / 1000.0, "
@@ -65,6 +68,7 @@ def main():
     {
         e3d_params *par = e3d_params_get(e);
         par->simd_raster = par->fast_dither = par->cache_setup = g_quality == 1;
+        par->profile = true;
     }
     e3d_params_get(e)->dither = g_dither;
     g_view_d = 440.f;"""),
@@ -171,7 +175,7 @@ def main():
     edit("build.py", [('"""Space Karting PAPP:  python game/spacekarting/build.py -> build/spacekarting/spacekarting.papp"""',
                        '"""Karting HD PAPP:  python game/karting_hd/build.py -> build/karting_hd/karting_hd.papp"""'),
                       ('papp_common.build("spacekarting", HERE, SOURCES)', 'papp_common.build("karting_hd", HERE, SOURCES)')])
-    (DST / "version.txt").write_text("0.5.0\n")
+    (DST / "version.txt").write_text("0.6.0\n")
     print(DST)
 
 

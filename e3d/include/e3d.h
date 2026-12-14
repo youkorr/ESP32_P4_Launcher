@@ -165,6 +165,7 @@ typedef struct {
     bool simd_raster;             /* opt-in exact 32-bit depth batches */
     bool fast_dither;             /* opt-in exact safe-span unrolled scalar dither */
     bool cache_setup;             /* opt-in per-worker multiband triangle setup cache */
+    bool profile;                 /* count CPU cycles in the smooth-shaded triangles (e3d_stats cyc_*) */
     bool fast_fog;                /* skip exactly transparent/opaque fog blends */
     bool precompute_setup;        /* bounded per-geometry-worker triangle setup arena */
     bool constant_spans;          /* exact constant RGB span path */
@@ -269,6 +270,8 @@ typedef struct {
     int t_copy_us;                /* in raster: writing the bands out, CPU time over both cores */
     int t_bg_us;                  /* in raster: background rows and buffer clears, both cores */
     int t_tris_us;                /* in raster: drawing the primitives, both cores */
+    uint64_t cyc_setup, cyc_rows; /* e3d_params.profile: smooth triangles, preparing and their rows */
+    uint32_t prof_calls, prof_rows, prof_px;
 } e3d_stats;
 const e3d_stats *e3d_get_stats(e3d_t *e);
 
