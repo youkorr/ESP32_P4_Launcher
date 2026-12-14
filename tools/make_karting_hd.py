@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Karting HD: Gil's Space Karting with its 3D view drawn at twice the size (640x480 in an 800x480
 frame) and rounder karts, the HUD unchanged in layout and drawn at twice the size. MODE in the
-pause menu picks HD (every pixel drawn) or HD FAST (e3d's interleaved columns).
+pause menu picks HD (every pixel drawn), or the 3D drawn at 75% or 67% and stretched.
 
   python3 tools/make_karting_hd.py      -> game/karting_hd, then python3 game/karting_hd/build.py
 """
@@ -37,24 +37,25 @@ def main():
         ("papp_surface_cfg_t cfg = { .width = W, .height = H,", "papp_surface_cfg_t cfg = { .width = FBW, .height = FBH,"),
         ("fb[i] = papp_alloc(sizeof(uint16_t) * W * H,", "fb[i] = papp_alloc(sizeof(uint16_t) * FBW * FBH,"),
         ("e3d_t *e = e3d_create(VW, H, 2);", "e3d_t *e = e3d_create(VW * HD, H * HD, 2);"),
-        ("e3d_begin(e, px + VX, W);",
-         "e3d_set_previous(e, fb[cur ^ 1] + VX * HD);   /* HD FAST: the other buffer holds the last frame */\n"
-         "        e3d_begin(e, px + VX * HD, FBW);"),
+        ("e3d_begin(e, px + VX, W);", "e3d_begin(e, px + VX * HD, FBW);"),
         ("        int x = tp[i].x, y = tp[i].y;", "        int x = tp[i].x / HD, y = tp[i].y / HD;"),
         ("gm_ctx_t c = { g_surf, W, H, g_pres_buf, gm_click };", "gm_ctx_t c = { g_surf, FBW, FBH, g_pres_buf, gm_click };"),
         ("title_logo(px, W, W, H, 38, 5, logo_space,", "title_logo(px, FBW, FBW, FBH, 38 * HD, 5 * HD, logo_space,"),
         ("title_logo(px, W, W, H, 74, 5, logo_karting,", "title_logo(px, FBW, FBW, FBH, 74 * HD, 5 * HD, logo_karting,"),
         ('static const char *const k_modes[] = { "STANDARD", "HIGH FPS" };',
-         'static const char *const k_modes[] = { "HD", "HD FAST" };'),
+         'static const char *const k_modes[] = { "HD", "HD 75%", "HD 67%" };'),
+        ('GM_OPT("MODE", k_modes, 2, &q)', 'GM_OPT("MODE", k_modes, 3, &q)'),
+        ("            g_quality = v ? 1 : 0;", "            g_quality = v >= 0 && v <= 2 ? v : 0;"),
         ("        if (now - log_t >= 5000000) {\n            const e3d_stats *st = e3d_get_stats(e);",
          "        if (now - log_t >= 5000000) {\n            const e3d_stats *st = e3d_get_stats(e);\n"
          "            papp_log(\"karting_hd: mode %s, 3D %dx%d, writing out %.1f ms, tile buffers in PSRAM %d\\n\",\n"
-         "                     e3d_interleave(e) ? \"HD FAST\" : \"HD\", VW * HD, H * HD, st->t_copy_us / 1000.0, st->tile_bufs_psram);"),
+         "                     k_modes[g_quality], VW * HD * e3d_render_scale(e) / 100, H * HD * e3d_render_scale(e) / 100, st->t_copy_us / 1000.0, st->tile_bufs_psram);"),
         ("""    e3d_set_quality(e, g_quality ? E3D_QUALITY_FAST : E3D_QUALITY_STANDARD);
     e3d_params_get(e)->dither = g_dither;
     g_view_d = g_quality ? 330.f : 440.f;""",
-         """    /* HD: every pixel; HD FAST: every other column a frame, the rest kept from the last */
-    e3d_set_interleave(e, g_quality != 0);
+         """    /* HD: the 3D view drawn at 640x480; 75% and 67%: drawn smaller and stretched on the way out
+       (e3d's render scale), the HUD still at 800x480 */
+    e3d_set_render_scale(e, g_quality == 2 ? 67 : g_quality == 1 ? 75 : 100);
     e3d_params_get(e)->dither = g_dither;
     g_view_d = 440.f;"""),
     ])
@@ -75,8 +76,8 @@ def main():
     ])
     edit("hud.c", [
         ("    e3d_text(px, W, W, H, x + 1, y + 1, s, 0x0000, scale);\n    e3d_text(px, W, W, H, x, y, s, col, scale);",
-         "    e3d_text(px, FBW, FBW, FBH, HD * x + HD, HD * y + HD, s, 0x0000, HD * scale);\n"
-         "    e3d_text(px, FBW, FBW, FBH, HD * x, HD * y, s, col, HD * scale);"),
+         "    e3d_text_fast(px, FBW, FBW, FBH, HD * x + HD, HD * y + HD, s, 0x0000, HD * scale);\n"
+         "    e3d_text_fast(px, FBW, FBW, FBH, HD * x, HD * y, s, col, HD * scale);"),
         ("""    int x1 = x + w, y1 = y + h;
     if (x < 0)
         x = 0;
@@ -134,7 +135,7 @@ def main():
     edit("build.py", [('"""Space Karting PAPP:  python game/spacekarting/build.py -> build/spacekarting/spacekarting.papp"""',
                        '"""Karting HD PAPP:  python game/karting_hd/build.py -> build/karting_hd/karting_hd.papp"""'),
                       ('papp_common.build("spacekarting", HERE, SOURCES)', 'papp_common.build("karting_hd", HERE, SOURCES)')])
-    (DST / "version.txt").write_text("0.2.0\n")
+    (DST / "version.txt").write_text("0.3.0\n")
     print(DST)
 
 

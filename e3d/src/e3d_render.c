@@ -2589,6 +2589,14 @@ E3D_FAST static void raster_band(e3d_t *e, tile_t *tl, int band)
             for (int x = 0; x < W; x++)
                 row[x] = tl->line[2 * x + e->phase];
         }
+    } else if (e->bg_fn && W != e->w0) {
+        /* render scale: the game's rows are at the target's width; take the columns drawn */
+        for (int y = y0; y < y1; y++) {
+            uint16_t *row = tl->c + (y - y0) * W;
+            e->bg_fn(tl->line, y * e->h0 / e->h, e->w0, e->bg_ctx);
+            for (int x = 0; x < W; x++)
+                row[x] = tl->line[(2 * x + 1) * e->w0 / (2 * W)];
+        }
     } else if (e->bg_fn) {
         for (int y = y0; y < y1; y++)
             e->bg_fn(tl->c + (y - y0) * W, y * e->h0 / e->h, W, e->bg_ctx);
