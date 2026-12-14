@@ -36,7 +36,9 @@
 #include "esp_a2dp_api.h"
 #include "esp_a2dp_legacy_api.h"
 #include "freertos/FreeRTOS.h"
+#include "freertos/task.h"
 #include "freertos/timers.h"
+#include "lx_net.h"
 
 static const char *TAG = "lx_bt_spk";
 
@@ -192,6 +194,102 @@ static void audio_off(void)
              (unsigned long)s_dropped, (unsigned long)s_short);
 }
 
+/* ── Wi-Fi beside Bluetooth (lx_bt task) ────────────────────────────────── */
+
+/* The C6's Wi-Fi and the dongle share 2.4 GHz and nothing coordinates the two chips. A speaker's
+ * stream hops over all 79 Bluetooth channels, 23 of them under a 20 MHz Wi-Fi channel. The dongle
+ * is told which (HCI Set AFH Host Channel Classification, Core Vol 4 Part E 7.3.46): a link it is
+ * the central of then hops over the other 56 and stays out of the Wi-Fi channel. Asked again when
+ * the Wi-Fi channel changes; a classification is a hint, the controller may still assess channels
+ * itself. At least 20 channels must stay: 56 do. */
+static volatile bool s_stack;           /* Bluedroid up on a dongle */
+static int s_afh_ch = -1;               /* Wi-Fi channel the map was made for, -1 = none sent */
+
+static void afh_job(void *a)
+{
+    (void)a;
+    if (!s_stack) return;
+    int ch = lx_net_channel();
+    if (ch == s_afh_ch) return;
+    int fc = ch >= 1 && ch <= 13 ? 2407 + 5 * ch : ch == 14 ? 2484 : 0;   /* Wi-Fi centre, MHz */
+    esp_bt_gap_afh_channels map;
+    memset(map, 0, sizeof(map));
+    int left = 0;
+    for (int k = 0; k < 79; k++) {                  /* Bluetooth channel k: 2402 + k MHz */
+        int f = 2402 + k;
+        if (fc && f >= fc - 11 && f <= fc + 11) continue;   /* 0: bad */
+        map[k / 8] |= (uint8_t)(1u << (k % 8));            /* 1: unknown, usable */
+        left++;
+    }
+    esp_err_t e = esp_bt_gap_set_afh_channels(map);
+    if (e != ESP_OK) {
+        ESP_LOGW(TAG, "AFH map not sent: %s", esp_err_to_name(e));
+        return;
+    }
+    s_afh_ch = ch;
+    if (fc) ESP_LOGI(TAG, "AFH: Bluetooth kept off Wi-Fi channel %d (%d-%d MHz), %d of 79 channels left",
+                     ch, fc - 11, fc + 11, left);
+    else ESP_LOGI(TAG, "AFH: no Wi-Fi channel in use, all 79 Bluetooth channels allowed");
+}
+
+/* Every 10 s, what each task took of a core: with the speaker playing a game loses about 3 frames
+ * a second, and which of Bluedroid's tasks, the USB host's or the mixer's takes them is the
+ * question. Needs FreeRTOS run-time stats (sdkconfig: USE_TRACE_FACILITY, GENERATE_RUN_TIME_STATS). */
+#if configUSE_TRACE_FACILITY && configGENERATE_RUN_TIME_STATS
+#define CPU_TASKS 72
+static EXT_RAM_BSS_ATTR TaskStatus_t s_ts[CPU_TASKS];
+static EXT_RAM_BSS_ATTR TaskHandle_t s_cpu_h[CPU_TASKS];
+static EXT_RAM_BSS_ATTR configRUN_TIME_COUNTER_TYPE s_cpu_t[CPU_TASKS];
+static int s_cpu_n;
+static configRUN_TIME_COUNTER_TYPE s_cpu_total;
+static uint32_t s_cpu_acl, s_cpu_taken;
+
+static void cpu_log(void)
+{
+    configRUN_TIME_COUNTER_TYPE total;
+    int n = (int)uxTaskGetSystemState(s_ts, CPU_TASKS, &total);
+    if (n <= 0) return;
+    uint32_t acl = lx_bt_usb_sent(), taken = s_taken;
+    configRUN_TIME_COUNTER_TYPE dt = total - s_cpu_total;
+    if (s_cpu_total && dt) {
+        /* each task's share since last time, the biggest first */
+        int idx[CPU_TASKS], m = 0;
+        static configRUN_TIME_COUNTER_TYPE d[CPU_TASKS];
+        for (int i = 0; i < n; i++) {
+            configRUN_TIME_COUNTER_TYPE was = 0;
+            for (int j = 0; j < s_cpu_n; j++)
+                if (s_cpu_h[j] == s_ts[i].xHandle) { was = s_cpu_t[j]; break; }
+            d[i] = s_ts[i].ulRunTimeCounter - was;
+            idx[m++] = i;
+        }
+        for (int a = 1; a < m; a++)
+            for (int b = a; b > 0 && d[idx[b]] > d[idx[b - 1]]; b--) { int t = idx[b]; idx[b] = idx[b - 1]; idx[b - 1] = t; }
+        char line[400];
+        int k = snprintf(line, sizeof(line), "CPU over %.1f s, %% of one core:", dt / 1e6);
+        for (int a = 0; a < m && a < 12 && k < (int)sizeof(line) - 40; a++) {
+            int i = idx[a];
+            float pc = 100.f * (float)d[i] / (float)dt;
+            if (pc < 0.5f) break;
+            BaseType_t core = xTaskGetCoreID(s_ts[i].xHandle);
+            k += snprintf(line + k, sizeof(line) - k, " %s %.1f%s", s_ts[i].pcTaskName, pc,
+                          core == 0 ? "(0)" : core == 1 ? "(1)" : "");
+        }
+        ESP_LOGI(TAG, "%s", line);
+        if (s_playing)
+            ESP_LOGI(TAG, "speaker: %lu ACL packets sent, %lu frames taken in %.1f s; %lu dropped, %lu short so far",
+                     (unsigned long)(acl - s_cpu_acl), (unsigned long)(taken - s_cpu_taken), dt / 1e6,
+                     (unsigned long)s_dropped, (unsigned long)s_short);
+    }
+    for (int i = 0; i < n; i++) { s_cpu_h[i] = s_ts[i].xHandle; s_cpu_t[i] = s_ts[i].ulRunTimeCounter; }
+    s_cpu_n = n;
+    s_cpu_total = total;
+    s_cpu_acl = acl;
+    s_cpu_taken = taken;
+}
+#else
+static void cpu_log(void) {}
+#endif
+
 /* ── Connection (lx_bt task) ────────────────────────────────────────────── */
 
 static void set_err(const char *e)
@@ -243,6 +341,8 @@ static void release_job(void *a)
 static void retry_job(void *a)
 {
     (void)a;
+    afh_job(NULL);
+    cpu_log();
     if (s_state == LX_BT_SPK_CONNECTING && !s_linked &&
         esp_timer_get_time() - s_connect_t > CONNECT_MS * 1000LL) {
         ESP_LOGW(TAG, "no answer to the connect request: trying again");
@@ -312,6 +412,10 @@ static void a2d_cb(esp_a2d_cb_event_t ev, esp_a2d_cb_param_t *p)
     case ESP_A2D_AUDIO_CFG_EVT:
         if (p->audio_cfg.mcc.type == ESP_A2D_MCT_SBC) {
             uint8_t f = p->audio_cfg.mcc.cie.sbc_info.samp_freq;
+            ESP_LOGI(TAG, "SBC: frequency 0x%x, channel mode 0x%x, blocks 0x%x, subbands 0x%x, allocation 0x%x, bitpool %u-%u",
+                     f, p->audio_cfg.mcc.cie.sbc_info.ch_mode, p->audio_cfg.mcc.cie.sbc_info.block_len,
+                     p->audio_cfg.mcc.cie.sbc_info.num_subbands, p->audio_cfg.mcc.cie.sbc_info.alloc_mthd,
+                     p->audio_cfg.mcc.cie.sbc_info.min_bitpool, p->audio_cfg.mcc.cie.sbc_info.max_bitpool);
             s_rate = f & ESP_A2D_SBC_CIE_SF_48K ? 48000 : f & ESP_A2D_SBC_CIE_SF_44K ? 44100 :
                      f & ESP_A2D_SBC_CIE_SF_32K ? 32000 : 16000;
         }
@@ -503,6 +607,10 @@ static void gap_cb(esp_bt_gap_cb_event_t ev, esp_bt_gap_cb_param_t *p)
     case ESP_BT_GAP_CFM_REQ_EVT:
         esp_bt_gap_ssp_confirm_reply(p->cfm_req.bda, true);
         break;
+    case ESP_BT_GAP_SET_AFH_CHANNELS_EVT:
+        if (p->set_afh_channels.stat == ESP_BT_STATUS_SUCCESS) ESP_LOGI(TAG, "AFH: the dongle took the channel map");
+        else ESP_LOGW(TAG, "AFH: the dongle refused the channel map (status %d)", p->set_afh_channels.stat);
+        break;
     default:
         break;
     }
@@ -525,11 +633,15 @@ void lx_bt_speaker_stack_up(void)
     /* Connectable, so a speaker that reconnects by itself when switched on finds us; only the
      * chosen speaker is kept (a2d_cb). Never discoverable. */
     esp_bt_gap_set_scan_mode(ESP_BT_CONNECTABLE, ESP_BT_NON_DISCOVERABLE);
+    s_stack = true;
+    s_afh_ch = -1;
+    afh_job(NULL);
     if (s_on && s_saved) lx_bt_post(connect_job, NULL);
 }
 
 void lx_bt_speaker_stack_down(void)
 {
+    s_stack = false;
     audio_off();
     if (s_linked) esp_a2d_source_disconnect(s_addr);
     esp_a2d_source_deinit();

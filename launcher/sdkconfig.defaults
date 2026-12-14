@@ -103,3 +103,7 @@ CONFIG_ESP_NETIF_SET_DNS_PER_DEFAULT_NETIF=y
 # L2 cache lines of 128 bytes instead of 64: PSRAM is read and written in longer bursts.
 # Costs no internal RAM (the cache's size stays 128 KB). A test.
 CONFIG_CACHE_L2_CACHE_LINE_128B=y
+
+# test/bt-audio: what each task takes of a core, in the log every 10 s (lx_bt_speaker.c cpu_log)
+CONFIG_FREERTOS_USE_TRACE_FACILITY=y
+CONFIG_FREERTOS_GENERATE_RUN_TIME_STATS=y
