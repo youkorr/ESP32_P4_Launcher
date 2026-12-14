@@ -43,21 +43,39 @@ def main():
         ("title_logo(px, W, W, H, 38, 5, logo_space,", "title_logo(px, FBW, FBW, FBH, 38 * HD, 5 * HD, logo_space,"),
         ("title_logo(px, W, W, H, 74, 5, logo_karting,", "title_logo(px, FBW, FBW, FBH, 74 * HD, 5 * HD, logo_karting,"),
         ('static const char *const k_modes[] = { "STANDARD", "HIGH FPS" };',
-         'static const char *const k_modes[] = { "HD", "HD 75%", "HD 67%" };'),
-        ('GM_OPT("MODE", k_modes, 2, &q)', 'GM_OPT("MODE", k_modes, 3, &q)'),
-        ("            g_quality = v ? 1 : 0;", "            g_quality = v >= 0 && v <= 2 ? v : 0;"),
+         'static const char *const k_modes[] = { "HD", "HD SHOW 1/2" };'),
+        
         ("        if (now - log_t >= 5000000) {\n            const e3d_stats *st = e3d_get_stats(e);",
          "        if (now - log_t >= 5000000) {\n            const e3d_stats *st = e3d_get_stats(e);\n"
          "            papp_log(\"karting_hd: mode %s, 3D %dx%d, writing out %.1f ms, tile buffers in PSRAM %d\\n\",\n"
-         "                     k_modes[g_quality], VW * HD * e3d_render_scale(e) / 100, H * HD * e3d_render_scale(e) / 100, st->t_copy_us / 1000.0, st->tile_bufs_psram);"),
+         "                     k_modes[g_quality], VW * HD, H * HD, st->t_copy_us / 1000.0, st->tile_bufs_psram);\n"
+         "            papp_log(\"karting_hd: raster on both cores: background %.1f, triangles %.1f, writing out %.1f ms; "
+         "geometry on both: objects %.1f (shadows %.1f, transform %.1f, light %.1f) ms; primitive chunks %d, %d in SRAM; "
+         "HUD: boxes %.1f, shading %.1f, text %.1f ms\\n\", st->t_bg_us / 1000.0, st->t_tris_us / 1000.0, st->t_copy_us / 1000.0, "
+         "st->t_geo_work_us / 1000.0, st->t_geo_shadow_us / 1000.0, st->t_geo_xform_us / 1000.0, st->t_geo_light_us / 1000.0, "
+         "st->prim_chunks, st->prim_chunks_sram, hud_t_fill / 1000.0, hud_t_shade / 1000.0, hud_t_text / 1000.0);"),
         ("""    e3d_set_quality(e, g_quality ? E3D_QUALITY_FAST : E3D_QUALITY_STANDARD);
     e3d_params_get(e)->dither = g_dither;
     g_view_d = g_quality ? 330.f : 440.f;""",
-         """    /* HD: the 3D view drawn at 640x480; 75% and 67%: drawn smaller and stretched on the way out
-       (e3d's render scale), the HUD still at 800x480 */
-    e3d_set_render_scale(e, g_quality == 2 ? 67 : g_quality == 1 ? 75 : 100);
+         """    /* HD SHOW 1/2 is a measurement: every frame drawn, every other one shown, to see what the
+       display's own reading of the frame costs the drawing */
+    e3d_set_render_scale(e, 100);
     e3d_params_get(e)->dither = g_dither;
     g_view_d = 440.f;"""),
+    ])
+    edit("main.c", [
+        ("""        papp_sem_take(g_pres_done, PAPP_WAIT_FOREVER);
+        g_pres_buf = px;
+        papp_sem_give(g_pres_go);
+        cur ^= 1;""", """        static unsigned shown;
+        if (g_quality == 0 || (++shown & 1)) {   /* HD SHOW 1/2: hand over every other frame */
+            papp_sem_take(g_pres_done, PAPP_WAIT_FOREVER);
+            g_pres_buf = px;
+            papp_sem_give(g_pres_go);
+            cur ^= 1;
+        }"""),
+        ("        int64_t t3 = papp_time_us();", "        int64_t t3 = papp_time_us();\n        hud_t_fill = hud_t_shade = hud_t_text = 0;"),
+        ("#include \"sk.h\"", "#include \"sk.h\"\nextern int64_t hud_t_fill, hud_t_shade, hud_t_text;   /* HUD time, last 5 s frame */"),
     ])
     edit("render.c", [
         ("static uint16_t s_col[VW];", "static uint16_t s_col[VW * HD];"),
@@ -75,9 +93,22 @@ def main():
          "    par->constant_spans = true;\n    par->fast_fog = true;"),
     ])
     edit("hud.c", [
+        ("void text_at(uint16_t *px, int x, int y, const char *s, uint16_t col, int scale)\n{",
+         "int64_t hud_t_fill, hud_t_shade, hud_t_text;\n"
+         "void text_at(uint16_t *px, int x, int y, const char *s, uint16_t col, int scale)\n{\n    int64_t t0 = papp_time_us();"),
         ("    e3d_text(px, W, W, H, x + 1, y + 1, s, 0x0000, scale);\n    e3d_text(px, W, W, H, x, y, s, col, scale);",
          "    e3d_text_fast(px, FBW, FBW, FBH, HD * x + HD, HD * y + HD, s, 0x0000, HD * scale);\n"
-         "    e3d_text_fast(px, FBW, FBW, FBH, HD * x, HD * y, s, col, HD * scale);"),
+         "    e3d_text_fast(px, FBW, FBW, FBH, HD * x, HD * y, s, col, HD * scale);\n    hud_t_text += papp_time_us() - t0;"),
+        ("""void fill(uint16_t *px, int x, int y, int w, int h, uint16_t col)
+{""", """void fill(uint16_t *px, int x, int y, int w, int h, uint16_t col)
+{
+    int64_t t0 = papp_time_us();"""),
+        ("""            r[i] = col;
+    }
+}""", """            r[i] = col;
+    }
+    hud_t_fill += papp_time_us() - t0;
+}"""),
         ("""    int x1 = x + w, y1 = y + h;
     if (x < 0)
         x = 0;
@@ -104,6 +135,7 @@ def main():
         return;
     if (x0 < 0)""", """    if (keep >= 8)
         return;
+    int64_t t0 = papp_time_us();
     x0 *= HD;
     y0 *= HD;
     x1 *= HD;
@@ -120,6 +152,14 @@ def main():
         y1 = FBH;
     for (int y = y0; y < y1; y++) {
         uint16_t *r = px + y * FBW;"""),
+        ("""        if (x < x1)
+            r[x] = (uint16_t)shade2(r[x], keep);
+    }
+}""", """        if (x < x1)
+            r[x] = (uint16_t)shade2(r[x], keep);
+    }
+    hud_t_shade += papp_time_us() - t0;
+}"""),
     ])
     # rounder karts close up: the tub, the pods and the nozzle, the helmet
     edit("gfx.c", [("#define RMAX_K 10", "#define RMAX_K 24"),
@@ -135,7 +175,7 @@ def main():
     edit("build.py", [('"""Space Karting PAPP:  python game/spacekarting/build.py -> build/spacekarting/spacekarting.papp"""',
                        '"""Karting HD PAPP:  python game/karting_hd/build.py -> build/karting_hd/karting_hd.papp"""'),
                       ('papp_common.build("spacekarting", HERE, SOURCES)', 'papp_common.build("karting_hd", HERE, SOURCES)')])
-    (DST / "version.txt").write_text("0.3.0\n")
+    (DST / "version.txt").write_text("0.4.0\n")
     print(DST)
 
 

@@ -116,6 +116,7 @@ typedef struct {
     uint32_t setup_hits, setup_misses;
     uint32_t prepared_uses, constant_pixels;
     int64_t copy_us;               /* this frame: writing bands out to the target */
+    int64_t bg_us, tris_us;        /* this frame: the background rows and clears, the primitives */
 } tile_t;
 
 typedef struct {
@@ -2579,6 +2580,7 @@ E3D_FAST static void interleave_band(e3d_t *e, tile_t *tl, int y0, int y1)
 E3D_FAST static void raster_band(e3d_t *e, tile_t *tl, int band)
 {
     int W = e->w, y0 = band * TILE_H, y1 = y0 + TILE_H > e->h ? e->h : y0 + TILE_H, n = (y1 - y0) * W;
+    int64_t tb = now_us();
     tl->y0 = y0;
     tl->y1 = y1;
     if (e->bg_fn && e->interleave) {
@@ -2617,6 +2619,8 @@ E3D_FAST static void raster_band(e3d_t *e, tile_t *tl, int band)
     }
     fill32(tl->z, 0, sizeof(int32_t) * (size_t)n);
     fill32(tl->s, 0, (size_t)n);
+    int64_t tt = now_us();
+    tl->bg_us += tt - tb;
     for (int l = 0; l < NLAYERS; l++)
         for (int k = 0; k < e->threads; k++) {
             const bin_t *bin = &e->geo[k].bins[band * NLAYERS + l];
@@ -2637,6 +2641,7 @@ E3D_FAST static void raster_band(e3d_t *e, tile_t *tl, int band)
                 }
             }
         }
+    tl->tris_us += now_us() - tt;
     if (fog_on(e))
         fog_tile(e, tl);
     if (e->aa_tiled) {
@@ -2966,6 +2971,7 @@ void e3d_end(e3d_t *e)
     e->next_seam=0;
     e->tile[0].simd_pixels=e->tile[1].simd_pixels=0;
     e->tile[0].copy_us=e->tile[1].copy_us=0;
+    e->tile[0].bg_us=e->tile[1].bg_us=e->tile[0].tris_us=e->tile[1].tris_us=0;
     for(int k=0;k<e->threads;k++){
         e->tile[k].setup_hits=e->tile[k].setup_misses=0;
         e->tile[k].prepared_uses=e->tile[k].constant_pixels=0;
@@ -3007,6 +3013,8 @@ void e3d_end(e3d_t *e)
     e->st_frame.t_geom_us = (int)(t1 - e->t0);
     e->st_frame.t_raster_us = (int)(t2 - t1);
     e->st_frame.t_copy_us = (int)(e->tile[0].copy_us + e->tile[1].copy_us);
+    e->st_frame.t_bg_us = (int)(e->tile[0].bg_us + e->tile[1].bg_us);
+    e->st_frame.t_tris_us = (int)(e->tile[0].tris_us + e->tile[1].tris_us);
     e->st = e->st_frame;
     e->prev = NULL;
     e->material_frame_active=false;

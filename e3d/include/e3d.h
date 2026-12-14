@@ -267,6 +267,8 @@ typedef struct {
     uint32_t setup_hits, setup_misses, setup_workers; /* cache diagnostics */
     uint32_t prepared_tris, prepared_uses, constant_pixels;
     int t_copy_us;                /* in raster: writing the bands out, CPU time over both cores */
+    int t_bg_us;                  /* in raster: background rows and buffer clears, both cores */
+    int t_tris_us;                /* in raster: drawing the primitives, both cores */
 } e3d_stats;
 const e3d_stats *e3d_get_stats(e3d_t *e);
 
