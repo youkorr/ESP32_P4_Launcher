@@ -39,7 +39,10 @@
 #define SRAM_RESERVE (40 * 1024)
 #define DMA_RESERVE  (48 * 1024)   /* of that, DMA-capable: SD card transfers and Wi-Fi buffers */
 #define NEAR    2.0f               /* view-space x of the near plane */
+/* rows in a band; a build may set it (8 at 640 wide halves a band's internal RAM) */
+#ifndef TILE_H
 #define TILE_H  16
+#endif
 #define FOG_ZN  2048               /* fog factors by 1/x: 6 mantissa bits of each power of two */
 
 enum { M_FLAT, M_GOURAUD, M_FLOOR, M_SHADOW, M_LINE, M_GLOW };
@@ -92,6 +95,9 @@ typedef struct {
     uint16_t *line;                /* render scale: one row stretched to the target width */
     int y0, y1;
     int in_psram;                  /* buffers that went to PSRAM, for e3d_stats */
+    int64_t bg_us, tris_us, copy_us;   /* this frame: e3d_stats t_bg_us, t_tris_us, t_copy_us */
+    uint64_t cyc_setup, cyc_rows;      /* this frame, e3d_params.profile: e3d_stats cyc_*, prof_* */
+    uint32_t prof_calls, prof_rows, prof_px;
 } tile_t;
 
 typedef struct {
@@ -356,6 +362,7 @@ void e3d_set_render_scale(e3d_t *e, int percent)
         e->xmap[x] = (uint16_t)(x * e->w / e->w0);
 }
 int e3d_render_scale(const e3d_t *e) { return e->scale; }
+int e3d_tile_height(void) { return TILE_H; }
 
 void e3d_set_quality(e3d_t *e, e3d_quality_t q)
 {
@@ -1612,8 +1619,21 @@ static inline void span_c(float c, int32_t d, int n, int32_t *ci, int32_t *di)
     if (xs < 0) xs = 0;                                                    \
     if (xe > W) xe = W
 
+static inline uint32_t cycles(void)
+{
+#if defined(E3D_HOST)
+    return 0;
+#else
+    uint32_t c;
+    __asm__ volatile("rdcycle %0" : "=r"(c));
+    return c;
+#endif
+}
+
 E3D_FAST static void raster_tri(const e3d_t *e, const prim_t *p, tile_t *tl)
 {
+    const bool prof = e->par.profile;
+    const uint32_t c0 = prof ? cycles() : 0;
     int i0 = 0, i1 = 1, i2 = 2, t;
     if (p->y[i1] < p->y[i0]) { t = i0; i0 = i1; i1 = t; }
     if (p->y[i2] < p->y[i0]) { t = i0; i0 = i2; i2 = t; }
@@ -1722,11 +1742,19 @@ E3D_FAST static void raster_tri(const e3d_t *e, const prim_t *p, tile_t *tl)
      * row. Measured on the board at 640x480, a row cost 143 cycles before its first pixel and a
      * pixel 18, for rows of 9 pixels on average: the knee test, the switches and the registers
      * they took (spilled to the stack) were half of every row. */
+    uint32_t c1 = 0;
+    if (prof) {
+        c1 = cycles();
+        tl->cyc_setup += c1 - c0;
+        tl->prof_calls++;
+        tl->prof_rows += (uint32_t)(ye - ys);
+    }
     if (tame && !dither) {
         uint16_t *const cbase = tl->c;
         int32_t *const zbase = tl->z;
         uint8_t *const sbase = tl->s;
         const bool floor_rows = mode == M_FLOOR, one_colour = dr == 0 && dg == 0 && db == 0;
+        uint32_t npx = 0;
         int y = ys, stop = ys < ym && ym < ye ? ym : ye;
 #define FAST_ROWS(PIXELS)                                                                              \
         for (;;) {                                                                                     \
@@ -1741,6 +1769,7 @@ E3D_FAST static void raster_tri(const e3d_t *e, const prim_t *p, tile_t *tl)
                 int n = xe - xs;                                                                       \
                 if (n <= 0)                                                                            \
                     continue;                                                                          \
+                npx += (uint32_t)n;                                                                    \
                 float dx = (float)xs + 0.5f - x0;                                                      \
                 int32_t w = (int32_t)(wr + dwdx * dx);                                                 \
                 int32_t cr = (int32_t)(rr + drdx * dx), cg = (int32_t)(gr + dgdx * dx),                \
@@ -1793,6 +1822,10 @@ E3D_FAST static void raster_tri(const e3d_t *e, const prim_t *p, tile_t *tl)
             })
         }
 #undef FAST_ROWS
+        if (prof) {
+            tl->prof_px += npx;
+            tl->cyc_rows += cycles() - c1;
+        }
         return;
     }
     for (int y = ys; y < ye; y++, xa += dxa, xb += dxb, row0 += W, wr += dwdy, rr += drdy, gr += dgdy, br += dbdy) {
@@ -1800,6 +1833,8 @@ E3D_FAST static void raster_tri(const e3d_t *e, const prim_t *p, tile_t *tl)
         int n = xe - xs;
         if (n <= 0)
             continue;
+        if (prof)
+            tl->prof_px += (uint32_t)n;
         uint16_t *fb = tl->c + row0 + xs;
         int32_t *zb = tl->z + row0 + xs;
         float dx = (float)xs + 0.5f - x0;
@@ -1863,6 +1898,8 @@ E3D_FAST static void raster_tri(const e3d_t *e, const prim_t *p, tile_t *tl)
                 }
         }
     }
+    if (prof)
+        tl->cyc_rows += cycles() - c1;
 }
 #undef ROW_SPAN
 
@@ -2016,6 +2053,7 @@ E3D_FAST static void raster_band(e3d_t *e, tile_t *tl, int band)
     int W = e->w, y0 = band * TILE_H, y1 = y0 + TILE_H > e->h ? e->h : y0 + TILE_H, n = (y1 - y0) * W;
     tl->y0 = y0;
     tl->y1 = y1;
+    int64_t tb = now_us();
     if (e->bg_fn && W != e->w0) {
         /* render scale: a game's rows are for the target's width (Space Karting's skyline looks up
          * a table made for it), so the row is drawn at that width and the columns drawn are taken */
@@ -2045,6 +2083,8 @@ E3D_FAST static void raster_band(e3d_t *e, tile_t *tl, int band)
     }
     fill32(tl->z, 0, sizeof(int32_t) * (size_t)n);
     fill32(tl->s, 0, (size_t)n);
+    int64_t tt = now_us();
+    tl->bg_us += tt - tb;
     for (int l = 0; l < NLAYERS; l++)
         for (int k = 0; k < e->threads; k++) {
             const bin_t *bin = &e->geo[k].bins[band * NLAYERS + l];
@@ -2059,8 +2099,10 @@ E3D_FAST static void raster_band(e3d_t *e, tile_t *tl, int band)
                     raster_tri(e, p, tl);
             }
         }
+    tl->tris_us += now_us() - tt;
     if (fog_on(e))
         fog_tile(e, tl);
+    int64_t tc = now_us();
     if (e->w != e->w0 || e->h != e->h0) {
         /* render scale: stretch each drawn row to the target's width, then write it to every
          * target row that shows it */
@@ -2083,6 +2125,7 @@ E3D_FAST static void raster_band(e3d_t *e, tile_t *tl, int band)
         for (int y = y0; y < y1; y++)
             memcpy(e->fb + y * e->stride, tl->c + (y - y0) * W, sizeof(uint16_t) * (size_t)W);
     }
+    tl->copy_us += now_us() - tc;
 }
 
 static void raster(e3d_t *e, int tid)
@@ -2155,6 +2198,20 @@ void e3d_end(e3d_t *e)
         e->st_frame.t_geo_light_us += g->t_light;
     }
     e->st_frame.tile_bufs_psram = e->tile[0].in_psram + e->tile[1].in_psram;
+    for (int k = 0; k < 2; k++) {
+        tile_t *tl = &e->tile[k];
+        e->st_frame.t_bg_us += (int)tl->bg_us;
+        e->st_frame.t_tris_us += (int)tl->tris_us;
+        e->st_frame.t_copy_us += (int)tl->copy_us;
+        e->st_frame.cyc_setup += tl->cyc_setup;
+        e->st_frame.cyc_rows += tl->cyc_rows;
+        e->st_frame.prof_calls += tl->prof_calls;
+        e->st_frame.prof_rows += tl->prof_rows;
+        e->st_frame.prof_px += tl->prof_px;
+        tl->bg_us = tl->tris_us = tl->copy_us = 0;
+        tl->cyc_setup = tl->cyc_rows = 0;
+        tl->prof_calls = tl->prof_rows = tl->prof_px = 0;
+    }
     e->st_frame.t_geom_us = (int)(t1 - e->t0);
     e->st_frame.t_raster_us = (int)(t2 - t1);
     e->st = e->st_frame;

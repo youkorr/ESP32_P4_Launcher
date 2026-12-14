@@ -157,6 +157,8 @@ typedef struct {
     float sky_light, ground_light, fill_light;
     bool  dither;                 /* true: smooth shading keeps its in-between shades in RGB565
                                      through a fixed 4x4 pattern instead of bands; false (default) */
+    bool  profile;                /* count CPU cycles in smooth-shaded triangles (e3d_stats cyc_*,
+                                     prof_*); false (default) */
 } e3d_params;
 
 typedef struct e3d e3d_t;
@@ -214,8 +216,17 @@ typedef struct {
      * and of it the planar shadows, transforming the vertices and lighting them; the rest
      * is building and clipping the triangles */
     int t_geo_work_us, t_geo_shadow_us, t_geo_xform_us, t_geo_light_us;
+    /* where the raster goes, CPU time added over both cores: the background rows and buffer
+     * clears, the primitives, and writing the bands out to the target */
+    int t_bg_us, t_tris_us, t_copy_us;
+    /* with e3d_params.profile, smooth-shaded triangles in CPU cycles over both cores: setting a
+     * triangle up for a band, then its rows; and how many triangle-band pairs, rows and pixels */
+    uint64_t cyc_setup, cyc_rows;
+    uint32_t prof_calls, prof_rows, prof_px;
 } e3d_stats;
 const e3d_stats *e3d_get_stats(e3d_t *e);
+/* the band height the engine was built with (TILE_H) */
+int e3d_tile_height(void);
 
 /* 5x7 text for overlays: A-Z 0-9 and . : - / % + space. scale >= 1. */
 void e3d_text(uint16_t *pixels, int stride, int w, int h, int x, int y, const char *s,
