@@ -1,0 +1,49 @@
+name: Check the PRs for Gil - every board
+on:
+  push:
+    branches: [ci/gil-prs]
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    container:
+      image: espressif/idf:v5.5.6
+    strategy:
+      fail-fast: false
+      matrix:
+        board: [elecrow_p4_aio, guition_p4_43, guition_p4_43_v3, guition_p4_7, guition_p4_7_v3,
+                m5stack_tab5, waveshare_p4_35, waveshare_p4_7b, waveshare_p4_rpi_dsi]
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          submodules: recursive
+      - name: Configure
+        shell: bash
+        run: |
+          . /opt/esp/idf/export.sh
+          git config --global --add safe.directory "$GITHUB_WORKSPACE"
+          cd launcher
+          idf.py -B build -DLX_BOARD=${{ matrix.board }} reconfigure
+      - name: 128-byte L2 cache lines reached the resolved sdkconfig
+        shell: bash
+        run: |
+          cfg=launcher/sdkconfig.${{ matrix.board }}
+          [ -f "$cfg" ] || cfg=launcher/build/config/sdkconfig
+          grep -x "CONFIG_CACHE_L2_CACHE_LINE_128B=y" "$cfg" && grep "^CONFIG_CACHE_L2_CACHE_LINE_SIZE=" "$cfg"
+      - name: Build
+        shell: bash
+        run: |
+          . /opt/esp/idf/export.sh
+          cd launcher
+          idf.py -B build build
+          cd build
+          mkdir -p ../../dist
+          python -m esptool --chip esp32p4 merge_bin -o ../../dist/launcher_${{ matrix.board }}_l2_128_full.bin @flash_args
+      - uses: actions/upload-artifact@v4
+        if: matrix.board == 'waveshare_p4_7b'
+        with:
+          name: gil-prs-${{ matrix.board }}
+          path: dist/
+          if-no-files-found: error
