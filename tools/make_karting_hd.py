@@ -6,6 +6,7 @@ pause menu picks HD (every pixel drawn), or the 3D drawn at 75% or 67% and stret
   python3 tools/make_karting_hd.py      -> game/karting_hd, then python3 game/karting_hd/build.py
 """
 import shutil
+import sys
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
@@ -194,15 +195,20 @@ def main():
                       ('papp_common.build("spacekarting", HERE, SOURCES)', 'papp_common.build("karting_hd", HERE, SOURCES)'),
                       ("import papp_common  # noqa: E402",
                        "import papp_common  # noqa: E402\n\n"
-                       "# bands of 8 rows instead of 16: at 640 wide a 16-row band's colour, depth and stencil\n"
-                       "# (73 KB) is more than a core's data cache holds; an 8-row one (37 KB) is not\n"
+                       "# bands of 8 rows instead of 16: at 640 wide a band's colour, depth and stencil take\n"
+                       "# 37 KB of internal RAM instead of 73. Measured on the board, the cost of a pixel did\n"
+                       "# not change; what the freed RAM buys is more of the triangle lists kept internal\n"
                        "_flags = papp_common.engine_cflags\n"
                        "def _engine_cflags():\n"
                        "    f = _flags()\n"
                        "    f.setdefault(os.path.join(papp_common.ENGINE, 'src', 'e3d_render.c'), []).append('-DTILE_H=8')\n"
                        "    return f\n"
                        "papp_common.engine_cflags = _engine_cflags")])
-    (DST / "version.txt").write_text("0.7.0\n")
+    # the race HUD: side bars at the layout's size, copied doubled only where they changed
+    sys.path.insert(0, str(Path(__file__).resolve().parent))
+    from karting_hd_hud import hud_bars
+    hud_bars(DST)
+    (DST / "version.txt").write_text("0.8.0\n")
     print(DST)
 
 
