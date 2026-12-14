@@ -1,7 +1,7 @@
 name: Launcher 0.46.0 + Portall RX engine - Waveshare 7B
 on:
   push:
-    branches: [portall/launcher-046-rx, test/triple-buffer, test/smooth]
+    branches: [portall/launcher-046-rx, test/triple-buffer, test/smooth, test/l2-line128]
   workflow_dispatch:
 permissions:
   contents: read
@@ -45,7 +45,8 @@ jobs:
             CONFIG_WIFI_RMT_DYNAMIC_RX_BUFFER_NUM=64 \
             CONFIG_WIFI_RMT_RX_BA_WIN=64 \
             CONFIG_LWIP_TCP_WND_DEFAULT=512000 \
-            CONFIG_LWIP_WND_SCALE=y ; do
+            CONFIG_LWIP_WND_SCALE=y \
+            $( [ "$GITHUB_REF_NAME" = test/l2-line128 ] && echo CONFIG_CACHE_L2_CACHE_LINE_128B=y ) ; do
             if grep -qx "$want" "$cfg"; then echo "ok   $want"; else echo "MISSING $want (got: $(grep "^${want%%=*}=" "$cfg"))"; fail=1; fi
           done
           exit $fail
@@ -62,6 +63,6 @@ jobs:
           cp ../sdkconfig.$BOARD ../../dist/ 2>/dev/null || cp config/sdkconfig ../../dist/
       - uses: actions/upload-artifact@v4
         with:
-          name: launcher-046-${{ github.ref_name == 'test/smooth' && 'smooth' || github.ref_name == 'test/triple-buffer' && 'triple-buffer' || 'portall-rx' }}-${{ env.BOARD }}
+          name: launcher-046-${{ github.ref_name == 'test/l2-line128' && 'l2-line128' || github.ref_name == 'test/smooth' && 'smooth' || github.ref_name == 'test/triple-buffer' && 'triple-buffer' || 'portall-rx' }}-${{ env.BOARD }}
           path: dist/
           if-no-files-found: error
