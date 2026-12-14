@@ -1,0 +1,62 @@
+name: Test - Gil's 128-byte fix with the triple buffer (7B 64 vs 128, every board)
+on:
+  push:
+    branches: [test/l2-fix]
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    container:
+      image: espressif/idf:v5.5.6
+    strategy:
+      fail-fast: false
+      matrix:
+        board: [elecrow_p4_aio, guition_p4_43, guition_p4_43_v3, guition_p4_7, guition_p4_7_v3,
+                m5stack_tab5, waveshare_p4_35, waveshare_p4_7b, waveshare_p4_rpi_dsi]
+        line: [128]
+        include:
+          # The same code with 64-byte lines, on the board the measurement is made on
+          - board: waveshare_p4_7b
+            line: 64
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          submodules: recursive
+      - name: 64-byte lines - take the 128 line out of the defaults
+        if: matrix.line == 64
+        shell: bash
+        run: |
+          sed -i '/^CONFIG_CACHE_L2_CACHE_LINE_128B=y$/d' launcher/sdkconfig.defaults
+          ! grep -n "CACHE_L2_CACHE_LINE_128B" launcher/sdkconfig.defaults
+      - name: Configure
+        shell: bash
+        run: |
+          . /opt/esp/idf/export.sh
+          git config --global --add safe.directory "$GITHUB_WORKSPACE"
+          cd launcher
+          idf.py -B build -DLX_BOARD=${{ matrix.board }} reconfigure
+      - name: The resolved sdkconfig has the line size asked for
+        shell: bash
+        run: |
+          cfg=launcher/sdkconfig.${{ matrix.board }}
+          [ -f "$cfg" ] || cfg=launcher/build/config/sdkconfig
+          grep -x "CONFIG_CACHE_L2_CACHE_LINE_${{ matrix.line }}B=y" "$cfg"
+          grep -x "CONFIG_CACHE_L2_CACHE_LINE_SIZE=${{ matrix.line }}" "$cfg"
+      - name: Build
+        shell: bash
+        run: |
+          . /opt/esp/idf/export.sh
+          cd launcher
+          idf.py -B build build
+          cd build
+          mkdir -p ../../dist
+          python -m esptool --chip esp32p4 merge_bin -o ../../dist/launcher_${{ matrix.board }}_l2fix_${{ matrix.line }}_full.bin @flash_args
+          cp ../sdkconfig.${{ matrix.board }} ../../dist/ 2>/dev/null || cp config/sdkconfig ../../dist/
+      - uses: actions/upload-artifact@v4
+        if: matrix.board == 'waveshare_p4_7b'
+        with:
+          name: launcher-l2fix-${{ matrix.line }}-${{ matrix.board }}
+          path: dist/
+          if-no-files-found: error
