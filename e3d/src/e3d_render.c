@@ -63,6 +63,9 @@ typedef union {
     uint32_t u[9];
 } prim_t;
 _Static_assert(sizeof(prim_t) == 36, "prim_t size");
+/* raster_tri reads the nine colours as three words (u[6], u[7] and u[8]'s low byte) */
+_Static_assert(offsetof(prim_t, r) == 24 && offsetof(prim_t, g) == 27 && offsetof(prim_t, b) == 30, "prim_t colours");
+_Static_assert(__BYTE_ORDER__ == __ORDER_LITTLE_ENDIAN__, "prim_t colours: little-endian words");
 
 /* A layer's primitives, in chunks taken from the thread's pool. Chunks in
  * internal SRAM come first in the pool: writing a primitive there is several
@@ -1638,18 +1641,100 @@ E3D_FAST static void raster_tri(const e3d_t *e, const prim_t *p, tile_t *tl)
      * corners'. With the corners clear of 0 and of the top by a margin, and no gradient so steep
      * that rounding could carry a colour out, nothing needs clamping: decided once here instead
      * of three clamps on every row. (Mallow's K60E colour shortcut.) */
-    int lo = 255, hi = 0;
-    for (int k = 0; k < 3; k++) {
-        int a = p->r[k], b = p->g[k], c = p->b[k];
-        lo = a < lo ? a : lo; lo = b < lo ? b : lo; lo = c < lo ? c : lo;
-        hi = a > hi ? a : hi; hi = b > hi ? b : hi; hi = c > hi ? c : hi;
-    }
+    /* lowest >= 2 and highest <= 253 (245 with a dither step of up to 7.5) over the nine corner
+     * colours, which are nine bytes in a row in the primitive: the question asked of three words
+     * at once (a byte below n, n <= 128: (x - n*0x01010101) & ~x & 0x80808080), not as a min and
+     * a max of nine. The answer is the same; it was a fifth of a small triangle's setup. */
     const float steep = 512.f * 65536.f;
     bool dither = e->par.dither;
-    bool tame = lo >= 2 && fabsf(drdx) < steep && fabsf(dgdx) < steep && fabsf(dbdx) < steep &&
-                fabsf(drdy) < steep && fabsf(dgdy) < steep && fabsf(dbdy) < steep &&
-                hi <= (dither ? 255 - 8 - 2 : 255 - 2);   /* a dither step up to 7.5, 2 for rounding */
+    const uint32_t ones = 0x01010101u, tops = 0x80808080u;
+    uint32_t c0w = p->u[6], c1w = p->u[7], c2w = (p->u[8] & 0xFFu) | 0x80808000u;   /* r0..2 g0..2 b0..2 */
+    uint32_t low = ((c0w - 2u * ones) & ~c0w) | ((c1w - 2u * ones) & ~c1w) | ((c2w - 2u * ones) & ~c2w);
+    uint32_t top = dither ? 255u - (255u - 8u - 2u) : 255u - (255u - 2u);   /* ~byte below this: too high */
+    uint32_t n0 = ~c0w, n1 = ~c1w, n2 = ~c2w;
+    uint32_t high = ((n0 - top * ones) & ~n0) | ((n1 - top * ones) & ~n1) | ((n2 - top * ones) & ~n2);
+    bool tame = !((low | high) & tops) && fabsf(drdx) < steep && fabsf(dgdx) < steep && fabsf(dbdx) < steep &&
+                fabsf(drdy) < steep && fabsf(dgdy) < steep && fabsf(dbdy) < steep;
 
+    /* The common case on its own: smooth or floor rows whose colours need no clamp, with no
+     * dither. Every value is the one the general loop below computes, in the same
+     * operations, so the pixels are the same; what goes is the work that does not depend on the
+     * row. Measured on the board at 640x480, a row cost 143 cycles before its first pixel and a
+     * pixel 18, for rows of 9 pixels on average: the knee test, the switches and the registers
+     * they took (spilled to the stack) were half of every row. */
+    if (tame && !dither) {
+        uint16_t *const cbase = tl->c;
+        int32_t *const zbase = tl->z;
+        uint8_t *const sbase = tl->s;
+        const bool floor_rows = mode == M_FLOOR, one_colour = dr == 0 && dg == 0 && db == 0;
+        int y = ys, stop = ys < ym && ym < ye ? ym : ye;
+#define FAST_ROWS(PIXELS)                                                                              \
+        for (;;) {                                                                                     \
+            for (; y < stop; y++, xa += dxa, xb += dxb, row0 += W, wr += dwdy, rr += drdy, gr += dgdy, \
+                             br += dbdy) {                                                             \
+                int32_t l = xa < xb ? xa : xb, r = xa < xb ? xb : xa;                                  \
+                int xs = (l + 0x7FFF) >> 16, xe = (r + 0x7FFF) >> 16;                                  \
+                if (xs < 0)                                                                            \
+                    xs = 0;                                                                            \
+                if (xe > W)                                                                            \
+                    xe = W;                                                                            \
+                int n = xe - xs;                                                                       \
+                if (n <= 0)                                                                            \
+                    continue;                                                                          \
+                float dx = (float)xs + 0.5f - x0;                                                      \
+                int32_t w = (int32_t)(wr + dwdx * dx);                                                 \
+                int32_t cr = (int32_t)(rr + drdx * dx), cg = (int32_t)(gr + dgdx * dx),                \
+                        cb = (int32_t)(br + dbdx * dx);                                                \
+                uint16_t *fb = cbase + row0 + xs;                                                      \
+                int32_t *zb = zbase + row0 + xs;                                                       \
+                PIXELS                                                                                 \
+            }                                                                                          \
+            if (stop == ye)                                                                            \
+                break;                                                                                 \
+            xb = fx16(x1 + ((float)y + 0.5f - y1) * s12);   /* the knee, as ROW_SPAN finds it */      \
+            dxb = fx16(s12);                                                                           \
+            stop = ye;                                                                                 \
+        }
+        if (one_colour && floor_rows) {
+            FAST_ROWS({
+                const uint16_t c = pack565(cr, cg, cb);
+                uint8_t *sb = sbase + row0 + xs;
+                for (int i = 0; i < n; i++, w += dw) {
+                    zb[i] = w;
+                    sb[i] = 1;
+                    fb[i] = c;
+                }
+            })
+        } else if (one_colour) {
+            FAST_ROWS({
+                const uint16_t c = pack565(cr, cg, cb);
+                for (int i = 0; i < n; i++, w += dw)
+                    if (w > zb[i]) {
+                        zb[i] = w;
+                        fb[i] = c;
+                    }
+            })
+        } else if (floor_rows) {
+            FAST_ROWS({
+                uint8_t *sb = sbase + row0 + xs;
+                for (int i = 0; i < n; i++, w += dw, cr += dr, cg += dg, cb += db) {
+                    zb[i] = w;
+                    sb[i] = 1;
+                    fb[i] = pack565(cr, cg, cb);
+                }
+            })
+        } else {
+            FAST_ROWS({
+                for (int i = 0; i < n; i++, w += dw, cr += dr, cg += dg, cb += db)
+                    if (w > zb[i]) {
+                        zb[i] = w;
+                        fb[i] = pack565(cr, cg, cb);
+                    }
+            })
+        }
+#undef FAST_ROWS
+        return;
+    }
     for (int y = ys; y < ye; y++, xa += dxa, xb += dxb, row0 += W, wr += dwdy, rr += drdy, gr += dgdy, br += dbdy) {
         ROW_SPAN();
         int n = xe - xs;
