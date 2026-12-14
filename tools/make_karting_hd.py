@@ -44,7 +44,7 @@ def main():
         ("title_logo(px, W, W, H, 38, 5, logo_space,", "title_logo(px, FBW, FBW, FBH, 38 * HD, 5 * HD, logo_space,"),
         ("title_logo(px, W, W, H, 74, 5, logo_karting,", "title_logo(px, FBW, FBW, FBH, 74 * HD, 5 * HD, logo_karting,"),
         ('static const char *const k_modes[] = { "STANDARD", "HIGH FPS" };',
-         'static const char *const k_modes[] = { "HD", "HD SIMD" };'),
+         'static const char *const k_modes[] = { "HD", "HD PREP 3" };'),
         
         ("        if (now - log_t >= 5000000) {\n            const e3d_stats *st = e3d_get_stats(e);",
          "        if (now - log_t >= 5000000) {\n            const e3d_stats *st = e3d_get_stats(e);\n"
@@ -52,7 +52,8 @@ def main():
          "                     k_modes[g_quality], VW * HD, H * HD, st->t_copy_us / 1000.0, st->tile_bufs_psram);\n"
          "            papp_log(\"karting_hd: dither %s, SIMD pixels %lu, constant-colour pixels %lu\\n\", g_dither ? \"on\" : \"off\", "
          "(unsigned long)st->simd_pixels, (unsigned long)st->constant_pixels);\n"
-         "            papp_log(\"karting_hd: bands of %d rows\\n\", e3d_tile_height());\n"
+         "            papp_log(\"karting_hd: bands of %d rows; triangles set up ahead %lu, used %lu times\\n\", e3d_tile_height(), "
+         "(unsigned long)st->prepared_tris, (unsigned long)st->prepared_uses);\n"
          "            papp_log(\"karting_hd: smooth triangles: %lu triangle-band pairs, %lu rows, %lu pixels; "
          "preparing %.1f Mcycles, rows %.1f Mcycles\\n\", (unsigned long)st->prof_calls, (unsigned long)st->prof_rows, "
          "(unsigned long)st->prof_px, st->cyc_setup / 1e6, st->cyc_rows / 1e6);\n"
@@ -64,12 +65,12 @@ def main():
         ("""    e3d_set_quality(e, g_quality ? E3D_QUALITY_FAST : E3D_QUALITY_STANDARD);
     e3d_params_get(e)->dither = g_dither;
     g_view_d = g_quality ? 330.f : 440.f;""",
-         """    /* HD SIMD: Codex's exact raster switches on top (32-bit depth batches with the P4's SIMD,
-       the unrolled dither, the setup cache); each leaves every pixel as it was */
+         """    /* HD sets up ahead every triangle over 2 bands or more; HD PREP 3 only those over 3 or more,
+       as before. Both draw the same pixels: what differs is where the setup time goes. */
     e3d_set_render_scale(e, 100);
     {
         e3d_params *par = e3d_params_get(e);
-        par->simd_raster = par->fast_dither = par->cache_setup = g_quality == 1;
+        par->prepare_bands = g_quality == 1 ? 3 : 2;
         par->profile = true;
     }
     e3d_params_get(e)->dither = g_dither;
@@ -208,7 +209,7 @@ def main():
     sys.path.insert(0, str(Path(__file__).resolve().parent))
     from karting_hd_hud import hud_bars
     hud_bars(DST)
-    (DST / "version.txt").write_text("0.8.0\n")
+    (DST / "version.txt").write_text("0.9.0\n")
     print(DST)
 
 
