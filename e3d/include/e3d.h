@@ -168,6 +168,7 @@ typedef struct {
     bool profile;                 /* count CPU cycles in the smooth-shaded triangles (e3d_stats cyc_*) */
     bool fast_fog;                /* skip exactly transparent/opaque fog blends */
     bool precompute_setup;        /* bounded per-geometry-worker triangle setup arena */
+    uint8_t prepare_bands;        /* precompute_setup: for triangles over this many bands or more (0: 3) */
     bool constant_spans;          /* exact constant RGB span path */
     uint8_t aa;                   /* 0 off, 1 frame AA, 2 tiled AA (fallback to 1) */
 } e3d_params;
