@@ -585,11 +585,23 @@ static inline prim_t *push(geo_t *g, int layer)
     return &l->ch[n / CHUNK][n % CHUNK];
 }
 
-/* bins are small and hot: SRAM when it can */
+/* bins are small and hot: SRAM while that leaves DMA_RESERVE of it, as for the tile buffers.
+ * There are a target's bands x 4 layers x 2 workers of them, growing with no limit: 480 at
+ * 640x480 in 8-row bands, where taken from SRAM unchecked they used up the internal RAM the SD
+ * card reads and writes through, and a game could no longer save */
+static void *bin_buf(size_t n)
+{
+#ifndef E3D_HOST
+    if (e3d_port_dma_free() < DMA_RESERVE + n + 1024)
+        return e3d_port_ext_alloc(n);
+#endif
+    return alloc_fast(n);
+}
+
 static bool bin_grow(bin_t *bin)
 {
     int cap = bin->cap ? bin->cap * 2 : 64;
-    uint16_t *q = alloc_fast(sizeof(*q) * (size_t)cap);
+    uint16_t *q = bin_buf(sizeof(*q) * (size_t)cap);
     if (!q)
         return false;
     if (bin->i) {
