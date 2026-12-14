@@ -1,0 +1,139 @@
+#!/usr/bin/env python3
+"""Karting HD: Gil's Space Karting with its 3D view drawn at twice the size (640x480 in an 800x480
+frame) and rounder karts, the HUD unchanged in layout and drawn at twice the size. MODE in the
+pause menu picks HD (every pixel drawn) or HD FAST (e3d's interleaved columns).
+
+  python3 tools/make_karting_hd.py      -> game/karting_hd, then python3 game/karting_hd/build.py
+"""
+import shutil
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parent.parent
+SRC, DST = ROOT / "game/spacekarting", ROOT / "game/karting_hd"
+
+
+def edit(name, pairs):
+    p = DST / name
+    s = p.read_text()
+    for a, b in pairs:
+        n = s.count(a)
+        if n != 1:
+            raise SystemExit(f"{name}: {n} matches for {a!r}")
+        s = s.replace(a, b)
+    p.write_text(s)
+
+
+def main():
+    if DST.exists():
+        shutil.rmtree(DST)
+    shutil.copytree(SRC, DST)
+    edit("sk.h", [("#define VR (VX + VW)",
+                   "#define VR (VX + VW)\n"
+                   "#define HD 2              /* the frame and the 3D view: HD times the layout above */\n"
+                   "#define FBW (W * HD)\n#define FBH (H * HD)")])
+    edit("main.c", [
+        ('.id = "giltal.spacekarting", .name = "Space Karting"', '.id = "youkorr.karting_hd", .name = "Karting HD"'),
+        ('#define DATA_DIR "/sd/data/spacekarting"', '#define DATA_DIR "/sd/data/karting_hd"'),
+        ("papp_surface_cfg_t cfg = { .width = W, .height = H,", "papp_surface_cfg_t cfg = { .width = FBW, .height = FBH,"),
+        ("fb[i] = papp_alloc(sizeof(uint16_t) * W * H,", "fb[i] = papp_alloc(sizeof(uint16_t) * FBW * FBH,"),
+        ("e3d_t *e = e3d_create(VW, H, 2);", "e3d_t *e = e3d_create(VW * HD, H * HD, 2);"),
+        ("e3d_begin(e, px + VX, W);", "e3d_begin(e, px + VX * HD, FBW);"),
+        ("        int x = tp[i].x, y = tp[i].y;", "        int x = tp[i].x / HD, y = tp[i].y / HD;"),
+        ("gm_ctx_t c = { g_surf, W, H, g_pres_buf, gm_click };", "gm_ctx_t c = { g_surf, FBW, FBH, g_pres_buf, gm_click };"),
+        ("title_logo(px, W, W, H, 38, 5, logo_space,", "title_logo(px, FBW, FBW, FBH, 38 * HD, 5 * HD, logo_space,"),
+        ("title_logo(px, W, W, H, 74, 5, logo_karting,", "title_logo(px, FBW, FBW, FBH, 74 * HD, 5 * HD, logo_karting,"),
+        ('static const char *const k_modes[] = { "STANDARD", "HIGH FPS" };',
+         'static const char *const k_modes[] = { "HD", "HD FAST" };'),
+        ("        if (now - log_t >= 5000000) {\n            const e3d_stats *st = e3d_get_stats(e);",
+         "        if (now - log_t >= 5000000) {\n            const e3d_stats *st = e3d_get_stats(e);\n"
+         "            papp_log(\"karting_hd: mode %s, 3D %dx%d\\n\", e3d_interleave(e) ? \"HD FAST\" : \"HD\", VW * HD, H * HD);"),
+        ("""    e3d_set_quality(e, g_quality ? E3D_QUALITY_FAST : E3D_QUALITY_STANDARD);
+    e3d_params_get(e)->dither = g_dither;
+    g_view_d = g_quality ? 330.f : 440.f;""",
+         """    /* HD: every pixel; HD FAST: every other column a frame, the rest kept from the last */
+    e3d_set_interleave(e, g_quality != 0);
+    e3d_params_get(e)->dither = g_dither;
+    g_view_d = 440.f;"""),
+    ])
+    edit("render.c", [
+        ("static uint16_t s_col[VW];", "static uint16_t s_col[VW * HD];"),
+        ("static uint16_t s_sky[H], s_mesa_c[H];", "static uint16_t s_sky[H * HD], s_mesa_c[H * HD];"),
+        ("s_horizon = (int)(H * 0.5f - FOCAL * tanf(", "s_horizon = (int)(H * HD * 0.5f - FOCAL * HD * tanf("),
+        ("    for (int y = 0; y < H; y++) {\n        float u", "    for (int y = 0; y < H * HD; y++) {\n        float u"),
+        ("/ 22.f, 0, 1)", "/ (22.f * HD), 0, 1)"),
+        ("    for (int x = 0; x < VW; x++) {\n        float a = heading_deg + atanf(((float)x + 0.5f - VW * 0.5f) / FOCAL) * DEG;",
+         "    for (int x = 0; x < VW * HD; x++) {\n        float a = heading_deg + atanf(((float)x + 0.5f - VW * HD * 0.5f) / (FOCAL * HD)) * DEG;"),
+        ("if (up > 20) {", "if (up > 20 * HD) {"),
+        ("row[x] = s_far[s_col[x]] >= up ? mc : sky;", "row[x] = HD * s_far[s_col[x]] >= up ? mc : sky;"),
+        ("    e3d_set_focal(e, FOCAL);", "    e3d_set_focal(e, FOCAL * HD);"),
+        # Codex's exact speed-ups (precomputed setup, constant spans, table fog): pixel-identical
+        ("    par->fog_keep_bg = true;", "    par->fog_keep_bg = true;\n    par->precompute_setup = true;\n"
+         "    par->constant_spans = true;\n    par->fast_fog = true;"),
+    ])
+    edit("hud.c", [
+        ("    e3d_text(px, W, W, H, x + 1, y + 1, s, 0x0000, scale);\n    e3d_text(px, W, W, H, x, y, s, col, scale);",
+         "    e3d_text(px, FBW, FBW, FBH, HD * x + HD, HD * y + HD, s, 0x0000, HD * scale);\n"
+         "    e3d_text(px, FBW, FBW, FBH, HD * x, HD * y, s, col, HD * scale);"),
+        ("""    int x1 = x + w, y1 = y + h;
+    if (x < 0)
+        x = 0;
+    if (y < 0)
+        y = 0;
+    if (x1 > W)
+        x1 = W;
+    if (y1 > H)
+        y1 = H;
+    uint32_t c2""", """    x *= HD;
+    y *= HD;
+    int x1 = x + w * HD, y1 = y + h * HD;
+    if (x < 0)
+        x = 0;
+    if (y < 0)
+        y = 0;
+    if (x1 > FBW)
+        x1 = FBW;
+    if (y1 > FBH)
+        y1 = FBH;
+    uint32_t c2"""),
+        ("        uint16_t *r = px + j * W;", "        uint16_t *r = px + j * FBW;"),
+        ("""    if (keep >= 8)
+        return;
+    if (x0 < 0)""", """    if (keep >= 8)
+        return;
+    x0 *= HD;
+    y0 *= HD;
+    x1 *= HD;
+    y1 *= HD;
+    if (x0 < 0)"""),
+        ("""    if (x1 > W)
+        x1 = W;
+    if (y1 > H)
+        y1 = H;
+    for (int y = y0; y < y1; y++) {
+        uint16_t *r = px + y * W;""", """    if (x1 > FBW)
+        x1 = FBW;
+    if (y1 > FBH)
+        y1 = FBH;
+    for (int y = y0; y < y1; y++) {
+        uint16_t *r = px + y * FBW;"""),
+    ])
+    # rounder karts close up: the tub, the pods and the nozzle, the helmet
+    edit("gfx.c", [("#define RMAX_K 10", "#define RMAX_K 24"),
+                   ("    float sec[RMAX_S * RMAX_K][2];\n    uint32_t rgb[RMAX_S * RMAX_K];",
+                    "    static float sec[RMAX_S * RMAX_K][2];   /* meshes are built once, never in the loop */\n"
+                    "    static uint32_t rgb[RMAX_S * RMAX_K];")])
+    edit("kart.c", [
+        ("b_round(xs, rs, yc, 6, 8, 0.6f, d->body", "b_round(xs, rs, yc, 6, 24, 0.6f, d->body"),
+        ("b_round(xs, rs, yc, 3, 6, 1.f, d->dark,", "b_round(xs, rs, yc, 3, 16, 1.f, d->dark,"),
+        ("b_round(xs, rs, yc, 2, 6, 1.f, 0x505458", "b_round(xs, rs, yc, 2, 16, 1.f, 0x505458"),
+        ("0.3f, 8, 5, d->helmet", "0.3f, 16, 10, d->helmet"),
+    ])
+    edit("build.py", [('"""Space Karting PAPP:  python game/spacekarting/build.py -> build/spacekarting/spacekarting.papp"""',
+                       '"""Karting HD PAPP:  python game/karting_hd/build.py -> build/karting_hd/karting_hd.papp"""'),
+                      ('papp_common.build("spacekarting", HERE, SOURCES)', 'papp_common.build("karting_hd", HERE, SOURCES)')])
+    (DST / "version.txt").write_text("0.1.0\n")
+    print(DST)
+
+
+if __name__ == "__main__":
+    main()

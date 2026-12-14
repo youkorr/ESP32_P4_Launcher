@@ -179,7 +179,12 @@ struct e3d {
     e3d_camera cam;
     e3d_light light;
     e3d_params par;
-    float focal;
+    float focal;                   /* the lens across: the drawn width over the target's */
+    float focal_y;                 /* and down; they differ while interleaving */
+    float jx;                      /* interleave: this frame's sideways shift, in drawn pixels */
+    bool interleave;               /* every other column a frame, the rest from the last frame */
+    int phase;                     /* which columns this frame draws: 0 even, 1 odd */
+    uint16_t *hist;                /* interleave: last frame's drawn columns, w by h0 */
     e3d_mat view;
     float vlight[3];               /* the light in view space */
     int shin_n;                    /* shininess as a whole number, 0 if it is not */
@@ -308,6 +313,7 @@ e3d_t *e3d_create(int width, int height, int threads)
         return NULL;
     }
     e->focal = e->focal0 = (float)width / 42.44f * 35.f;
+    e->focal_y = e->focal;
     e->scale = 100;
     e->par = (e3d_params){
         .ambient = 0.35f, .diffuse = 0.95f, .specular = 0.85f, .shininess = 24.f,
@@ -412,6 +418,8 @@ void e3d_destroy(e3d_t *e)
     tile_free(&e->tile[0]);
     tile_free(&e->tile[1]);
     free(e->xmap);
+    if (e->hist)
+        e3d_port_ext_free(e->hist);
     free(e);
 }
 
@@ -438,6 +446,7 @@ void e3d_set_focal(e3d_t *e, float f)
 {
     e->focal0 = f;
     e->focal = f * (float)e->w / (float)e->w0;
+    e->focal_y = f * (float)e->h / (float)e->h0;
 }
 
 void e3d_set_render_scale(e3d_t *e, int percent)
@@ -448,11 +457,48 @@ void e3d_set_render_scale(e3d_t *e, int percent)
     e->h = (e->h0 * percent + 50) / 100;
     e->nbands = (e->h + TILE_H - 1) / TILE_H;
     e->focal = e->focal0 * (float)e->w / (float)e->w0;
+    e->focal_y = e->focal0 * (float)e->h / (float)e->h0;
     e->scale = percent;
+    e->interleave = false;
+    e->jx = 0.f;
     for (int x = 0; x < e->w0; x++)
         e->xmap[x] = (uint16_t)(x * e->w / e->w0);
 }
 int e3d_render_scale(const e3d_t *e) { return e->scale; }
+
+/* Interleaved columns: each frame draws every other column of the target, even columns one
+ * frame and odd the next, by drawing at half the width with the lens shifted half a drawn
+ * pixel. The column not drawn comes from the last frame, kept only inside the range of the
+ * two columns drawn either side of it: where nothing moved that is the real pixel, so the
+ * picture has the target's full detail; where something moved, the old value is pulled back
+ * to its neighbours and the edge is half the detail for a frame, never a ghost. Rows are
+ * all drawn, so a band needs nothing from another. About half the pixels to draw. */
+bool e3d_set_interleave(e3d_t *e, bool on)
+{
+    if (!on || (e->w0 & 1) || e->w0 < 64) {
+        if (on)
+            return false;
+        if (e->interleave)
+            e3d_set_render_scale(e, 100);
+        return true;
+    }
+    if (!e->hist) {
+        size_t n = (size_t)(e->w0 / 2) * (size_t)e->h0 * sizeof(uint16_t);
+        e->hist = e3d_port_ext_alloc(n);
+        if (!e->hist)
+            return false;
+        memset(e->hist, 0, n);
+    }
+    e->w = e->w0 / 2;
+    e->h = e->h0;
+    e->nbands = (e->h + TILE_H - 1) / TILE_H;
+    e->focal = e->focal0 * 0.5f;
+    e->focal_y = e->focal0;
+    e->scale = 100;
+    e->interleave = true;
+    return true;
+}
+bool e3d_interleave(const e3d_t *e) { return e->interleave; }
 
 void e3d_set_quality(e3d_t *e, e3d_quality_t q)
 {
@@ -605,6 +651,11 @@ void e3d_begin(e3d_t *e, uint16_t *pixels, int stride)
     e->fb = pixels;
     e->stride = stride;
     e->material_frame_active=(pixels!=NULL);
+    if (e->interleave) {
+        /* drawn pixel i samples the target's column 2i + phase: shift by +1/4 or -1/4 */
+        e->phase ^= 1;
+        e->jx = 0.25f - 0.5f * (float)e->phase;
+    }
 #ifndef E3D_HOST
     /* One more SRAM chunk a frame, for the thread with fewer, while the
      * internal heap keeps SRAM_RESERVE free for the launcher and the app, and
@@ -748,8 +799,8 @@ static inline int16_t row_clamp(float y, int h)
 static inline void project_vert(const e3d_t *e, const float v[3], float out[3])
 {
     float w = 1.f / v[0];
-    out[0] = clampxy((float)e->w * 0.5f + v[2] * w * e->focal);
-    out[1] = clampxy((float)e->h * 0.5f - v[1] * w * e->focal);
+    out[0] = clampxy((float)e->w * 0.5f + e->jx + v[2] * w * e->focal);
+    out[1] = clampxy((float)e->h * 0.5f - v[1] * w * e->focal_y);
     out[2] = w;
 }
 
@@ -1087,7 +1138,7 @@ E3D_FAST static void xform_verts(const e3d_t *e, geo_t *g, const e3d_mat *vm, co
     const float b00 = vm->m[0][0], b01 = vm->m[0][1], b02 = vm->m[0][2], b03 = vm->m[0][3];
     const float b10 = vm->m[1][0], b11 = vm->m[1][1], b12 = vm->m[1][2], b13 = vm->m[1][3];
     const float b20 = vm->m[2][0], b21 = vm->m[2][1], b22 = vm->m[2][2], b23 = vm->m[2][3];
-    const float cx = (float)e->w * 0.5f, cy = (float)e->h * 0.5f, f = e->focal;
+    const float cx = (float)e->w * 0.5f + e->jx, cy = (float)e->h * 0.5f, f = e->focal, fy = e->focal_y;
     float (*vp)[3] = g->vpos;
     sv_t *sv = g->sv;
     uint8_t *cl = g->clip;
@@ -1101,7 +1152,7 @@ E3D_FAST static void xform_verts(const e3d_t *e, geo_t *g, const e3d_mat *vm, co
         vp[i][2] = v2;
         int c = C_NEAR;
         if (v0 >= NEAR) {
-            float w = 1.f / v0, k = w * f, X = cx + v2 * k, Y = cy - v1 * k;
+            float w = 1.f / v0, X = cx + v2 * (w * f), Y = cy - v1 * (w * fy);
             c = screen_code(e, X, Y);
             if (!(c & C_GB)) {
                 sv[i].w = (int32_t)(w * WONE);
@@ -1118,7 +1169,7 @@ static bool sphere_visible(const e3d_t *e, const float c[3], float r)
 {
     if (c[0] + r < NEAR)
         return false;
-    float tx = (float)e->w * 0.5f / e->focal, ty = (float)e->h * 0.5f / e->focal;
+    float tx = (float)e->w * 0.5f / e->focal, ty = (float)e->h * 0.5f / e->focal_y;
     float kx = sqrtf(1.f + tx * tx), ky = sqrtf(1.f + ty * ty);
     if (c[2] - c[0] * tx > r * kx || -c[2] - c[0] * tx > r * kx)
         return false;
@@ -1161,7 +1212,7 @@ E3D_FAST static void draw_shadow(e3d_t *e, geo_t *g, const e3d_object *o)
     const float q10 = q[1][0], q11 = q[1][1], q12 = q[1][2], q13 = q[1][3];
     const float q20 = q[2][0], q21 = q[2][1], q22 = q[2][2], q23 = q[2][3];
     const float q30 = q[3][0], q31 = q[3][1], q32 = q[3][2], q33 = q[3][3];
-    const float cx = (float)e->w * 0.5f, cy = (float)e->h * 0.5f, f = e->focal;
+    const float cx = (float)e->w * 0.5f + e->jx, cy = (float)e->h * 0.5f, f = e->focal, fy = e->focal_y;
     const float lo = e->par.shadow_y + 0.01f - e->light.pos[1];   /* the vertex above the floor... */
     const float (*pos)[3] = (const float (*)[3])mesh->pos;
     sv_t *sv = g->ssv;
@@ -1176,7 +1227,7 @@ E3D_FAST static void draw_shadow(e3d_t *e, geo_t *g, const e3d_object *o)
         if (hw < -1.f && hw > lo) {                  /* ...and below the light */
             c = C_NEAR;
             if (hx <= NEAR * hw) {                   /* view x = hx / hw >= NEAR (hw < 0) */
-                float iw = 1.f / hx, k = f * iw, X = cx + hz * k, Y = cy - hy * k;
+                float iw = 1.f / hx, X = cx + hz * (f * iw), Y = cy - hy * (fy * iw);
                 c = screen_code(e, X, Y);
                 if (!(c & C_GB)) {
                     sv[i].w = (int32_t)(hw * iw * WONE);
@@ -2449,12 +2500,66 @@ E3D_FAST static void copy_block(void *dst, const void *src, size_t n)
     memcpy(dst, src, n);
 }
 
+/* h kept within the range of a and b, each of red, green and blue on its own */
+static inline uint16_t clamp565(uint16_t h, uint16_t a, uint16_t b)
+{
+    int hr = h >> 11, hg = (h >> 5) & 63, hb = h & 31;
+    int ar = a >> 11, ag = (a >> 5) & 63, ab = a & 31;
+    int br = b >> 11, bg = (b >> 5) & 63, bb = b & 31;
+    int lo, hi;
+    lo = ar < br ? ar : br; hi = ar ^ br ^ lo; hr = hr < lo ? lo : hr > hi ? hi : hr;
+    lo = ag < bg ? ag : bg; hi = ag ^ bg ^ lo; hg = hg < lo ? lo : hg > hi ? hi : hg;
+    lo = ab < bb ? ab : bb; hi = ab ^ bb ^ lo; hb = hb < lo ? lo : hb > hi ? hi : hb;
+    return (uint16_t)(hr << 11 | hg << 5 | hb);
+}
+
+/* interleave: this frame's columns go out as drawn, the others from the last frame, kept
+ * between the drawn columns either side; this frame's are kept for the next */
+E3D_FAST static void interleave_band(e3d_t *e, tile_t *tl, int y0, int y1)
+{
+    const int W = e->w;
+    for (int y = y0; y < y1; y++) {
+        const uint16_t *c = tl->c + (y - y0) * W;
+        uint16_t *h = e->hist + (size_t)y * W;
+        uint16_t *o = e->fb + (size_t)y * e->stride;
+        if (e->phase == 0) {
+            for (int i = 0; i < W - 1; i++) {
+                uint16_t a = c[i], b = c[i + 1], old = h[i];
+                o[2 * i] = a;
+                o[2 * i + 1] = (old == a || old == b) ? old : clamp565(old, a, b);
+                h[i] = a;
+            }
+            o[2 * W - 2] = c[W - 1];
+            o[2 * W - 1] = c[W - 1];
+            h[W - 1] = c[W - 1];
+        } else {
+            o[0] = c[0];
+            o[1] = c[0];
+            h[0] = c[0];
+            for (int i = 1; i < W; i++) {
+                uint16_t a = c[i - 1], b = c[i], old = h[i];
+                o[2 * i] = (old == a || old == b) ? old : clamp565(old, a, b);
+                o[2 * i + 1] = b;
+                h[i] = b;
+            }
+        }
+    }
+}
+
 E3D_FAST static void raster_band(e3d_t *e, tile_t *tl, int band)
 {
     int W = e->w, y0 = band * TILE_H, y1 = y0 + TILE_H > e->h ? e->h : y0 + TILE_H, n = (y1 - y0) * W;
     tl->y0 = y0;
     tl->y1 = y1;
-    if (e->bg_fn) {
+    if (e->bg_fn && e->interleave) {
+        /* the game draws its background at the target's width: keep this frame's columns */
+        for (int y = y0; y < y1; y++) {
+            uint16_t *row = tl->c + (y - y0) * W;
+            e->bg_fn(tl->line, y, e->w0, e->bg_ctx);
+            for (int x = 0; x < W; x++)
+                row[x] = tl->line[2 * x + e->phase];
+        }
+    } else if (e->bg_fn) {
         for (int y = y0; y < y1; y++)
             e->bg_fn(tl->c + (y - y0) * W, y * e->h0 / e->h, W, e->bg_ctx);
     } else if (e->bg && W == e->w0 && e->h == e->h0) {
@@ -2502,7 +2607,9 @@ E3D_FAST static void raster_band(e3d_t *e, tile_t *tl, int band)
         e->aa_local_us[tl==&e->tile[1]]+=now_us()-t;
         return;
     }
-    if (e->w != e->w0 || e->h != e->h0) {
+    if (e->interleave) {
+        interleave_band(e, tl, y0, y1);
+    } else if (e->w != e->w0 || e->h != e->h0) {
         /* render scale: stretch each drawn row to the target's width, then write it to every
          * target row that shows it */
         int W0 = e->w0, H0 = e->h0, H = e->h;

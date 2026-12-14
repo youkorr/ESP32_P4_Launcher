@@ -214,6 +214,11 @@ void e3d_set_focal(e3d_t *e, float f);
  * out; the lens follows, so the picture keeps its framing. Call between frames. */
 void e3d_set_render_scale(e3d_t *e, int percent);
 int  e3d_render_scale(const e3d_t *e);
+/* Interleaved columns: draw every other column each frame and keep the rest from the last one
+ * (see e3d_render.c). Needs an even width; costs a w/2 by h history buffer. Off by default;
+ * e3d_set_render_scale turns it off. False if it could not be turned on. */
+bool e3d_set_interleave(e3d_t *e, bool on);
+bool e3d_interleave(const e3d_t *e);
 
 /* Quality. STANDARD (default) is the full picture. FAST trades looks for speed, for games
  * to offer as a "High FPS" setting the player can switch at any time between frames:
