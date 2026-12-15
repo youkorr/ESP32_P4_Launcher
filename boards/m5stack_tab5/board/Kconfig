@@ -1,0 +1,7 @@
+config LX_TAB5_ILI9881C_60MHZ
+    bool "Tab5: use a 60 MHz pixel clock for the ILI9881C"
+    default n
+    help
+        Use this to test a Tab5 with the original ILI9881C panel that
+        stays black at 75 MHz. This lowers the nominal refresh rate from
+        60 Hz to 48 Hz. The ST7121 and ST7123 timings are unchanged.

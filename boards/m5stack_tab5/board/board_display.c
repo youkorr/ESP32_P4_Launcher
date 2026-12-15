@@ -147,10 +147,17 @@ static esp_err_t st712x_init(esp_lcd_dsi_bus_handle_t dsi, esp_lcd_panel_io_hand
 
 static esp_err_t ili9881c_init(esp_lcd_dsi_bus_handle_t dsi, esp_lcd_panel_io_handle_t io)
 {
+    /* 940 x 1324 total: about 60 Hz at 75 MHz or 48 Hz at 60 MHz. */
+#ifdef CONFIG_LX_TAB5_ILI9881C_60MHZ
+    const int dpi_mhz = 60;
+#else
+    const int dpi_mhz = 75;
+#endif
+    ESP_LOGI(TAG, "ILI9881C DPI clock: %d MHz", dpi_mhz);
     esp_lcd_dpi_panel_config_t dpi_cfg = {
         .virtual_channel = 0,
         .dpi_clk_src = MIPI_DSI_DPI_CLK_SRC_DEFAULT,
-        .dpi_clock_freq_mhz = 75,               /* 940 x 1324 total: 60 Hz (60 MHz gave 48 Hz) */
+        .dpi_clock_freq_mhz = dpi_mhz,
         .pixel_format = LCD_COLOR_PIXEL_FORMAT_RGB565,
         .num_fbs = NUM_FBS,
         .video_timing = {
