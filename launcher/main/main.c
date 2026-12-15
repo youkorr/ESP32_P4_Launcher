@@ -166,6 +166,7 @@ void app_main(void)
         nvs_flash_init();
     }
 
+    ESP_LOGI(TAG, "boot: reset cause %d, starting board init", (int)esp_reset_reason());
     crumb("bsp_init");
     ESP_ERROR_CHECK(bsp_init());
     ESP_LOGI(TAG, "board: %s", bsp_info()->name);
@@ -224,5 +225,7 @@ void app_main(void)
     if (home_start() != ESP_OK)
         ESP_LOGE(TAG, "home screen failed to start");
     crumb("ready");
-    ESP_LOGI(TAG, "ready");
+    ESP_LOGI(TAG, "ready, internal free=%u, largest internal DMA block=%u",
+             (unsigned)heap_caps_get_free_size(MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT),
+             (unsigned)heap_caps_get_largest_free_block(MALLOC_CAP_INTERNAL | MALLOC_CAP_DMA | MALLOC_CAP_8BIT));
 }

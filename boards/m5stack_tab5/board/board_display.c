@@ -194,6 +194,7 @@ esp_err_t bsp_display_init(void)
 {
     if (s_panel) return ESP_OK;
     board_panel_t type = board_panel();
+    ESP_LOGI(TAG, "Tab5 panel: %s", board_panel_name());
     backlight_init();
 
     esp_ldo_channel_handle_t ldo = NULL;
@@ -230,7 +231,7 @@ esp_err_t bsp_display_init(void)
         memset(s_fbs[i], 0, bytes);
         esp_cache_msync(s_fbs[i], bytes, ESP_CACHE_MSYNC_FLAG_DIR_C2M);
     }
-    bsp_display_show(0);
+    ESP_RETURN_ON_ERROR(bsp_display_show(0), TAG, "initial scanout");
     bsp_display_backlight(100);
     board_set_cap(BSP_CAP_DISPLAY);
 

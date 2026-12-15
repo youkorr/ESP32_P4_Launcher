@@ -30,6 +30,10 @@ set(LX_NET_DEFAULTS "")
 if(LX_BOARD_CFG MATCHES "CONFIG_ESP_HOSTED_HOST_TRANSPORT_BUS_SDIO=y" AND LX_BOARD_DEPS_NET MATCHES "third_party/espressif__esp_hosted")
     set(LX_NET_DEFAULTS "${LX_ROOT}/boards/sdio_network.defaults;")
 endif()
+# This experimental branch only changes the RX path for the two test boards.
+if(LX_BOARD STREQUAL "m5stack_tab5" OR LX_BOARD STREQUAL "waveshare_p4_7b")
+    string(APPEND LX_NET_DEFAULTS "${LX_ROOT}/boards/ortho_rx_v6.defaults;")
+endif()
 set(SDKCONFIG_DEFAULTS "${CMAKE_CURRENT_LIST_DIR}/sdkconfig.defaults;${LX_NET_DEFAULTS}${LX_SDKCONFIG_BOARD}")
 set(SDKCONFIG "${CMAKE_CURRENT_LIST_DIR}/sdkconfig.${LX_BOARD}")
 # The component manager's "newer versions?" check solves each manifest alone, so it sees
