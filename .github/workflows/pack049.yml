@@ -21,13 +21,14 @@ jobs:
           pattern: launcher-049-*
           path: /tmp/fw
       - run: |
+          trap 'echo "::error::Failed on $BASH_COMMAND"' ERR
           curl -fsSL https://raw.githubusercontent.com/youkorr/PortallGames/4eb842beb77097aee4ac4e54868b25f1e53a91e1/downloads/PortallPad-SD-061.zip -o /tmp/pad.zip
           echo 'fc5264934b187aab31a915cd361f3046e9c571c6309211d59847356e2cf5f0e6  /tmp/pad.zip' | sha256sum -c -
           unzip /tmp/pad.zip -d /tmp/s061
-          python3 firmware-test/pack.py
+          python3 firmware-test/pack.py 2> /tmp/report || { echo "::error::$(tail -4 /tmp/report | tr "\n" " ")"; exit 1; }
           cd firmware-test
           for z in *.zip; do unzip -t "$z"; done
           sha256sum *.zip > SHA256SUMS
-          git add *.zip SHA256SUMS
+          git add -f *.zip SHA256SUMS
           git -c user.name=github-actions -c user.email=github-actions[bot]@users.noreply.github.com commit -m 'SD test bundles from run 50094422231 [skip ci]'
           git push origin HEAD:refs/heads/test/shield-049-sd
