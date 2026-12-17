@@ -1,0 +1,34 @@
+name: Package verified Shield USB FULL images
+on:
+  push:
+    branches: [test/shield-049-usb]
+permissions:
+  contents: write
+  actions: read
+jobs:
+  package:
+    if: github.repository == 'youkorr/ESP32_P4_Launcher'
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          sparse-checkout: |
+            firmware-test
+      - uses: actions/download-artifact@v4
+        with:
+          run-id: 50094422231
+          github-token: ${{ github.token }}
+          pattern: launcher-049-*
+          path: /tmp/fw
+      - run: |
+          mkdir USB
+          for dir in /tmp/fw/launcher-049-*; do
+            (cd "$dir" && sha256sum -c SHA256SUMS)
+            cp "$dir"/*_full.bin USB/
+          done
+          cd USB
+          test "$(ls *.bin | wc -l)" = 4
+          sha256sum *.bin > SHA256SUMS
+          git add --sparse -f *.bin SHA256SUMS
+          git -c user.name=github-actions -c user.email=github-actions[bot]@users.noreply.github.com commit -m 'Verified merged USB images from build 50094422231 [skip ci]'
+          git push origin HEAD:refs/heads/test/shield-049-usb
