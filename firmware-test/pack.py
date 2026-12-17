@@ -11,7 +11,7 @@ for z in dirs:
  b=(z/name).read_bytes()
  assert sha(b)+'  '+name in (z/'SHA256SUMS').read_bytes().decode()
  assert b[48:80].split(b'\0')[0].decode()=='0.49.0-sh.'+p+'.1' and b[80:112].split(b'\0')[0].decode()=='launcher_'+board
- cfg=(z/'sdkconfig.'+board).read_bytes().decode().splitlines()
+ cfg=(z/('sdkconfig.'+board)).read_bytes().decode().splitlines()
  assert ('CONFIG_PORTALL_P4_RX_ENGINE=y' in cfg)==(p=='rx6')
  print(tag,len(b),sha(b),flush=True)
  with zipfile.ZipFile(dest,'w',8) as out:
