@@ -27,7 +27,7 @@
 
 static const char *TAG = "lx_hidpad";
 
-enum { K_HID, K_SONY, K_SWITCH, K_NONE, K_WII, K_SHIELD };
+enum { K_HID, K_SONY, K_SWITCH, K_NONE, K_WII, K_SHIELD, K_COUNT };
 
 struct lx_hidpad {
     int      player;
@@ -296,8 +296,13 @@ lx_hidpad_t *lx_input_hidpad_open(const char *name, uint16_t vid, uint16_t pid, 
         free(h);
         return NULL;
     }
-    static const char *const kinds[] = { "HID descriptor", "Sony", "Switch Pro", "unknown format", "Wii" };
-    ESP_LOGI(TAG, "player %d: %s, read as %s", h->player + 1, name, kinds[h->kind]);
+    static const char *const kinds[] = {
+        [K_HID] = "HID descriptor", [K_SONY] = "Sony", [K_SWITCH] = "Switch Pro",
+        [K_NONE] = "unknown format", [K_WII] = "Wii", [K_SHIELD] = "NVIDIA SHIELD P2920"
+    };
+    _Static_assert(sizeof(kinds) / sizeof(kinds[0]) == K_COUNT, "Missing HID pad label");
+    const char *label = (unsigned)h->kind < K_COUNT ? kinds[h->kind] : NULL;
+    ESP_LOGI(TAG, "player %d: %s, read as %s", h->player + 1, name ? name : "pad", label ? label : "unknown format");
     return h;
 }
 

@@ -1,7 +1,7 @@
 name: Shield 0.49.0 - Tab5 V1 and Waveshare 7B
 on:
   push:
-    branches: [experimental/shield-049]
+    branches: [test/shield-049-fix2]
   workflow_dispatch:
 permissions:
   contents: read
@@ -18,7 +18,7 @@ jobs:
     env:
       BOARD: ${{ matrix.board }}
       PROFILE: ${{ matrix.profile }}
-      VERSION: 0.49.0-sh.${{ matrix.profile }}.1
+      VERSION: 0.49.0-sh.${{ matrix.profile }}.2
     steps:
       - uses: actions/checkout@v4
         with:
@@ -87,3 +87,29 @@ jobs:
           name: launcher-049-${{ matrix.board }}-${{ matrix.profile }}
           path: dist/
           if-no-files-found: error
+  publish:
+    needs: build
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+      actions: read
+    if: github.repository == 'youkorr/ESP32_P4_Launcher' && github.ref == 'refs/heads/test/shield-049-fix2'
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: launcher-049-*
+          path: /tmp/fw
+      - run: |
+          mkdir USB2
+          for dir in /tmp/fw/launcher-049-*; do
+            (cd "$dir" && sha256sum -c SHA256SUMS)
+            cp "$dir"/*_full.bin USB2/
+          done
+          cd USB2
+          test "$(ls *.bin | wc -l)" = 4
+          for f in *.bin; do mv "$f" "${f%_full.bin}_fix2_full.bin"; done
+          sha256sum *.bin > SHA256SUMS
+          git add -f *.bin SHA256SUMS
+          git -c user.name=github-actions -c user.email=github-actions[bot]@users.noreply.github.com commit -m 'Shield fix2 USB images [skip ci]'
+          git push origin HEAD:refs/heads/test/shield-049-fix2
