@@ -1,0 +1,89 @@
+name: Shield 0.49.0 - Tab5 V1 and Waveshare 7B
+on:
+  push:
+    branches: [experimental/shield-049]
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  build:
+    name: ${{ matrix.board }} / ${{ matrix.profile }}
+    runs-on: ubuntu-latest
+    container: espressif/idf:v5.5.6
+    strategy:
+      fail-fast: false
+      matrix:
+        board: [m5stack_tab5, waveshare_p4_7b]
+        profile: [base, rx6]
+    env:
+      BOARD: ${{ matrix.board }}
+      PROFILE: ${{ matrix.profile }}
+      VERSION: 0.49.0-sh.${{ matrix.profile }}.1
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Configure from a clean build directory
+        shell: bash
+        run: |
+          . /opt/esp/idf/export.sh
+          git config --global --add safe.directory "$GITHUB_WORKSPACE"
+          rx=OFF
+          if [[ "$PROFILE" == rx6 ]]; then rx=ON; fi
+          sed -i "s/0[.]49[.]0/$VERSION/" components/lx_common/include/lx_common.h
+          cd launcher
+          idf.py -B build -DLX_BOARD="$BOARD" -DLX_SHIELD_RX6="$rx" reconfigure
+      - name: Check resolved settings before compiling
+        shell: bash
+        run: |
+          cfg=launcher/sdkconfig.$BOARD
+          check() { grep -Fxq "$1" "$cfg" || { echo "::error::Missing $1 in $cfg"; exit 1; }; }
+          check CONFIG_ESP32P4_SELECTS_REV_LESS_V3=y
+          check CONFIG_EH_HOST_PORT_DMA_PREFER_SPIRAM=y
+          check CONFIG_LWIP_TCP_WND_DEFAULT=512000
+          check CONFIG_WIFI_RMT_STATIC_TX_BUFFER_NUM=32
+          if [[ "$PROFILE" == rx6 ]]; then
+            while read -r setting; do check "$setting"; done < <(grep '^CONFIG_' boards/shield_rx6.defaults)
+          else
+            check '# CONFIG_PORTALL_P4_RX_ENGINE is not set'
+          fi
+      - name: Build, merge and verify the images
+        shell: bash
+        run: |
+          . /opt/esp/idf/export.sh
+          cd launcher
+          idf.py -B build build
+          cd build
+          mkdir -p ../../dist
+          target="launcher_${BOARD}"
+          out="../../dist/${target}_049_${PROFILE}"
+          cp "$target.bin" "$out.bin"
+          python -m esptool --chip esp32p4 merge_bin -o "${out}_full.bin" @flash_args
+          python -m esptool --chip esp32p4 image_info "$out.bin"
+          python - "$out" "$target" "$VERSION" <<'PY'
+          import json, pathlib, sys
+          path, name, version = sys.argv[1:]
+          img = pathlib.Path(path + ".bin").read_bytes()
+          full = pathlib.Path(path + "_full.bin").read_bytes()
+          assert img[0] == 0xe9 and img[32:36] == bytes.fromhex("3254cdab")
+          assert img[48:80].split(b"\0")[0].decode() == version
+          assert img[80:112].split(b"\0")[0].decode() == name
+          for addr, file in json.load(open("flasher_args.json"))["flash_files"].items():
+              offset = int(addr, 0)
+              data = pathlib.Path(file).read_bytes()
+              if offset == 0x2000:  # esptool can change the bootloader's flash header and digest
+                  assert full[offset] == 0xe9
+              else:
+                  assert full[offset:offset+len(data)] == data, file
+          assert img in full
+          print(name, version, len(img), len(full))
+          PY
+          cp ../sdkconfig.$BOARD flasher_args.json ../../dist/
+          cp ../../tools/speedtest_local_server.py ../../dist/
+          cd ../../dist
+          sha256sum *.bin | tee SHA256SUMS
+      - uses: actions/upload-artifact@v4
+        with:
+          name: launcher-049-${{ matrix.board }}-${{ matrix.profile }}
+          path: dist/
+          if-no-files-found: error
