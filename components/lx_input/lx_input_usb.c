@@ -8,6 +8,7 @@
  */
 #include "lx_input.h"
 #include "lx_input_priv.h"
+#include "lx_shield.h"
 #include "lx_hid_parse.h"
 
 #include <stdio.h>
@@ -474,6 +475,15 @@ static void sony_out(void *ctx, const lx_pad_out_state_t *s)
 
 static void parse_pad(dev_t *d, const uint8_t *p, int len)
 {
+    if (lx_shield_id(d->vid, d->pid)) {
+        lx_pad_state_t state;
+        if (len >= 23 && lx_shield_decode(p, (size_t)len, &state)) {
+            lx_input_pad_update(d->player, state.b, state.lx, state.ly, state.rx, state.ry, state.lt, state.rt);
+        } else if (d->has_layout && len > 0 && p[0] == 1) {
+            parse_hid(d, p, len);
+        }
+        return;
+    }
     if (d->fmt == FMT_UNKNOWN) {
         if (len < 4) return;
         d->fmt = detect_format(d, p, len);
@@ -682,6 +692,7 @@ static void ds3_enable(hid_host_device_handle_t h)
 
 static void product_name(hid_host_device_handle_t h, uint16_t vid, uint16_t pid, char *out, size_t len)
 {
+    if (lx_shield_id(vid, pid)) { snprintf(out, len, "NVIDIA SHIELD P2920"); return; }
     if (vid == 0x054C && pid == 0x0268) { snprintf(out, len, "DualShock 3"); return; }
     if (vid == 0x054C && (pid == 0x05C4 || pid == 0x09CC)) { snprintf(out, len, "DualShock 4"); return; }
     if (vid == 0x054C && pid == 0x0CE6) { snprintf(out, len, "DualSense"); return; }

@@ -199,6 +199,7 @@ static void let_go(void)
 
 static const char *model_name(uint16_t vid, uint16_t pid)
 {
+    if (vid == 0x0955 && pid == 0x7214) return "NVIDIA SHIELD P2920";
     if (vid == 0x054C && (pid == 0x05C4 || pid == 0x09CC)) return "DualShock 4";
     if (vid == 0x054C && (pid == 0x0CE6 || pid == 0x0DF2)) return "DualSense";
     if (vid == 0x057E && pid == 0x2009) return "Switch Pro Controller";
