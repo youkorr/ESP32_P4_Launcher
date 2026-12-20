@@ -1,0 +1,7 @@
+{
+  "author": "youkorr",
+  "description": "Stream your own legally obtained games over Wi-Fi from the PortallRetro Docker server. No games or BIOS included",
+  "category": "games",
+  "license": "MIT",
+  "source": "https://github.com/youkorr/PortallGames/tree/claude/eloquent-wright-8rxrli/console/portallretro"
+}
