@@ -141,7 +141,7 @@ static int s_dw, s_dh;                    /* landscape display size */
 static SemaphoreHandle_t s_go, s_idle;
 static struct { lx_surface_t *s; const void *src; } s_job;
 /* Panel surface timing (test build): where an app's present + lock time goes, every 2 s */
-static struct { int64_t go, p_idle, p_lock, w_wake, w_lock, l_idle, l_lock, l_back, l_all; uint32_t np, nw, nl; } s_pt;
+static struct { int64_t go, p_give, p_idle, p_lock, w_wake, w_lock, l_idle, l_lock, l_back, l_all; uint32_t np, nw, nl; } s_pt;
 
 static void wait_idle(void)
 {
@@ -987,9 +987,9 @@ static void app_stats(lx_surface_t *s, int64_t t1)
                  s->w, s->h, n * 1e6 / (t1 - since), (s->t_ppa - ppa0) / 1000.0 / n,
                  (s->t_wait - wait0) / 1000.0 / n, bsp_display_fb_count(), s->panel ? ", panel" : "");
         if (s->panel && s_pt.np && s_pt.nw && s_pt.nl)
-            ESP_LOGI(TAG, "panel timing: present idle %.2f + lock %.2f; worker wake %.2f + lock %.2f; "
+            ESP_LOGI(TAG, "panel timing: present idle %.2f + lock %.2f + give %.2f; worker wake %.2f + lock %.2f; "
                      "lock() %.2f = idle %.2f + lock %.2f + back_fb %.2f ms",
-                     s_pt.p_idle / 1000.0 / s_pt.np, s_pt.p_lock / 1000.0 / s_pt.np,
+                     s_pt.p_idle / 1000.0 / s_pt.np, s_pt.p_lock / 1000.0 / s_pt.np, s_pt.p_give / 1000.0 / s_pt.np,
                      s_pt.w_wake / 1000.0 / s_pt.nw, s_pt.w_lock / 1000.0 / s_pt.nw,
                      s_pt.l_all / 1000.0 / s_pt.nl, s_pt.l_idle / 1000.0 / s_pt.nl,
                      s_pt.l_lock / 1000.0 / s_pt.nl, s_pt.l_back / 1000.0 / s_pt.nl);
@@ -1028,8 +1028,10 @@ static esp_err_t present_pixels(lx_surface_t *s, const void *pixels)
         s_pt.p_lock += lock_wait;
         s_pt.np++;
         s_pt.go = esp_timer_get_time();
+        int64_t g0 = s_pt.go;
         xSemaphoreGive(s_lock);
         xSemaphoreGive(s_go);
+        s_pt.p_give += esp_timer_get_time() - g0;   /* the worker or anything above the app runs first */
         return ESP_OK;
     }
     if (!s_idle || s->nbuf < 2) {

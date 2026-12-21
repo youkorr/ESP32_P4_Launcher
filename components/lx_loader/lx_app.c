@@ -49,7 +49,7 @@ static const char *TAG = "lx_app";
 #define MAX_INTERNAL_STACK  (32 * 1024)
 #define MAX_IMAGE_SIZE      (24 * 1024 * 1024)
 #define APP_TASK_PRIO       5
-#define APP_TASK_CORE       0
+#define APP_TASK_CORE       1           /* test build: off core 0, where the Wi-Fi traffic is handled */
 
 typedef struct {
     char            path[128];
