@@ -14,7 +14,9 @@
 #include <string.h>
 #include <sys/stat.h>
 #include "driver/ppa.h"
+#include "esp_async_memcpy.h"
 #include "esp_cache.h"
+#include "esp_memory_utils.h"
 
 #include "esp_heap_caps.h"
 #include "esp_log.h"
@@ -71,7 +73,8 @@ static bool IRAM_ATTR strip_done_cb(ppa_client_handle_t c, ppa_event_data_t *e, 
     return woke == pdTRUE;
 }
 
-static bool strip_init(void)
+/* The non-blocking SRM client and its "done", for blit_yuv's strips and present_job's bands (both under s_lock) */
+static bool strip_client(void)
 {
     if (!s_strip_done) s_strip_done = xSemaphoreCreateBinary();
     if (!s_strip_done) return false;
@@ -85,10 +88,179 @@ static bool strip_init(void)
             return false;
         }
     }
+    return true;
+}
+
+static bool strip_init(void)
+{
+    if (!strip_client()) return false;
     for (int i = 0; i < 2; i++)
         if (!s_strip[i]) s_strip[i] = heap_caps_aligned_alloc(LX_CACHE_LINE, STRIP_BYTES, MALLOC_CAP_INTERNAL | MALLOC_CAP_DMA);
     return s_strip[0] && s_strip[1];
 }
+/* A scaled app picture (Fluide: 816x480 onto the 7B) is read by the PPA out of PSRAM in 16x16 macro blocks,
+ * and that read, not the scaling, is most of the copy's time. So it goes through internal RAM a band of whole
+ * rows at a time: the AXI GDMA copies the next band while the PPA scales the one before from internal RAM.
+ * Measured with youkorr/ppa-alternative- on a Waveshare 7B: 1024x600 turned 180 straight from PSRAM 31.6 ms,
+ * through bands of 32 rows 12.4 ms. A band is a multiple of 16 rows, so each one scales to whole rows and the
+ * bands add up to the plain copy's rows. Anything this cannot take is the plain copy. */
+#define BAND_ROWS_MAX 32
+#define BAND_ROWS_MIN 16
+#define BAND_WAIT_MS  100
+static uint8_t *s_band[2];
+static size_t s_band_bytes;
+static int s_band_rows;                    /* rows a band holds, at width s_band_w; 0: none */
+static int s_band_w;
+static bool s_band_broken;                 /* a copy or a scale never finished: bands no more, never freed */
+static async_memcpy_handle_t s_copier;
+static SemaphoreHandle_t s_band_copied;
+static uint32_t s_banded, s_plain;         /* scaled pictures each way, for app_stats */
+
+static bool IRAM_ATTR band_copied_cb(async_memcpy_handle_t m, async_memcpy_event_t *e, void *arg)
+{
+    BaseType_t woke = pdFALSE;
+    xSemaphoreGiveFromISR(s_band_copied, &woke);
+    return woke == pdTRUE;
+}
+
+static void band_free(void)
+{
+    if (s_band_broken) return;              /* a copy may still land in them */
+    for (int i = 0; i < 2; i++) {
+        heap_caps_free(s_band[i]);
+        s_band[i] = NULL;
+    }
+    s_band_bytes = 0;
+    s_band_rows = s_band_w = 0;
+}
+
+/* rows of a picture scaled by q/16, as the driver works it out */
+static int scaled(int q, int n)
+{
+    return (q >> 4) * n + (q & 15) * n / 16;
+}
+
+/* DIG-734: a block whose last macro block leaves the PPA's DMA short of its FIFO never finishes unless the
+ * driver bypasses the macro-block order, which it does strictly below the FIFO's depth. As
+ * ppa-alternative- judges it, it is needed below twice the depth: a block in between is not sent. */
+static bool band_safe(int w, int h, int qx, int qy)
+{
+    const int fifo = 12 * 128, wdiv = 64;   /* dma2d_fifo_depth_bits; 16-bit pixels */
+    int w_out = scaled(qx, w), w_left = w_out % wdiv ? w_out % wdiv : wdiv;
+    for (int mb = 16; mb <= 32; mb += 16) {
+        int hl = h % mb ? h % mb : mb;
+        int left = w_left * scaled(qy, hl) * 16;
+        if ((w_out > wdiv || h > mb) && left >= fifo && left < 2 * fifo) return false;
+    }
+    return true;
+}
+
+static bool band_setup(int w)
+{
+    if (s_band_broken) return false;
+    if (s_band_rows && s_band_w == w) return true;
+    band_free();
+    if (!s_band_copied) s_band_copied = xSemaphoreCreateCounting(4, 0);
+    if (!s_band_copied || !strip_client()) return false;
+    for (int burst = 64; burst >= 16 && !s_copier; burst /= 2) {
+        async_memcpy_config_t cfg = ASYNC_MEMCPY_DEFAULT_CONFIG();
+        cfg.backlog = 2;
+        cfg.dma_burst_size = burst;
+        if (esp_async_memcpy_install_gdma_axi(&cfg, &s_copier) != ESP_OK) s_copier = NULL;
+    }
+    if (!s_copier) {
+        ESP_LOGW(TAG, "bands: no AXI GDMA copier, plain copies");
+        s_band_broken = true;               /* not asked again */
+        return false;
+    }
+    size_t line = (size_t)w * 2;
+    for (int rows = BAND_ROWS_MAX; rows >= BAND_ROWS_MIN; rows /= 2) {
+        size_t bytes = line * rows;
+        if (bytes % LX_CACHE_LINE) continue;
+        s_band[0] = heap_caps_aligned_alloc(LX_CACHE_LINE, bytes, MALLOC_CAP_INTERNAL | MALLOC_CAP_DMA);
+        s_band[1] = s_band[0] ? heap_caps_aligned_alloc(LX_CACHE_LINE, bytes, MALLOC_CAP_INTERNAL | MALLOC_CAP_DMA) : NULL;
+        if (s_band[1]) {
+            s_band_bytes = bytes;
+            s_band_rows = rows;
+            s_band_w = w;
+            ESP_LOGI(TAG, "bands: %dx%d rows through internal RAM (2 x %u KB), %u KB internal left", w, rows,
+                     (unsigned)(bytes / 1024), (unsigned)(heap_caps_get_free_size(MALLOC_CAP_INTERNAL) / 1024));
+            return true;
+        }
+        heap_caps_free(s_band[0]);
+        s_band[0] = NULL;
+    }
+    ESP_LOGW(TAG, "bands: no room in internal RAM for %d-pixel rows, plain copies", w);
+    return false;
+}
+
+/* whole: the plain copy of s's picture src. ESP_ERR_NOT_SUPPORTED when it wrote nothing; another error
+ * after it may have written some, and the caller makes the plain copy over it. Called with s_lock. */
+static esp_err_t scale_banded(lx_surface_t *s, const uint8_t *src, const ppa_srm_oper_config_t *whole)
+{
+    int qx = (int)(s->sx * PPA_SCALE_Q + 0.5f), qy = (int)(s->sy * PPA_SCALE_Q + 0.5f);
+    ppa_srm_rotation_angle_t rot = whole->rotation_angle;
+    if ((rot != PPA_SRM_ROTATION_ANGLE_0 && rot != PPA_SRM_ROTATION_ANGLE_180) || !esp_ptr_external_ram(src) ||
+        ((uintptr_t)src % LX_CACHE_LINE) || !band_setup(s->w))
+        return ESP_ERR_NOT_SUPPORTED;
+    int n = s_band_rows, h = s->h, bands = h / n, full = bands * n;
+    if (bands < 2 || !band_safe(s->w, n, qx, qy) || (full < h && !band_safe(s->w, h - full, qx, qy)))
+        return ESP_ERR_NOT_SUPPORTED;
+    int sh = scaled(qy, h), oy = whole->out.block_offset_y;
+    size_t line = (size_t)s->w * 2;
+
+    ppa_srm_oper_config_t op = *whole;
+    op.mode = PPA_TRANS_MODE_NON_BLOCKING;
+    xSemaphoreTake(s_strip_done, 0);        /* no stale give */
+    while (xSemaphoreTake(s_band_copied, 0) == pdTRUE) {}
+    if (esp_async_memcpy(s_copier, s_band[0], (void *)src, s_band_bytes, band_copied_cb, NULL) != ESP_OK)
+        return ESP_ERR_NOT_SUPPORTED;
+    esp_err_t err = ESP_OK;
+    bool busy = false;
+    for (int i = 0; i < bands; i++) {
+        if (xSemaphoreTake(s_band_copied, pdMS_TO_TICKS(BAND_WAIT_MS)) != pdTRUE) {
+            err = ESP_ERR_TIMEOUT;
+            s_band_broken = true;
+            break;
+        }
+        /* band i is in; the PPA is done with band i-1, the one band i+1 goes into */
+        if (busy && xSemaphoreTake(s_strip_done, pdMS_TO_TICKS(BAND_WAIT_MS)) != pdTRUE) {
+            err = ESP_ERR_TIMEOUT;
+            s_band_broken = true;
+            busy = false;
+            break;
+        }
+        busy = false;
+        int r0 = i * n, o0 = scaled(qy, r0), o1 = scaled(qy, r0 + n);
+        op.in.buffer = s_band[i & 1];
+        op.in.pic_h = op.in.block_h = n;
+        op.in.block_offset_y = 0;
+        op.out.block_offset_y = rot == PPA_SRM_ROTATION_ANGLE_180 ? oy + sh - o1 : oy + o0;
+        err = ppa_do_scale_rotate_mirror(s_srm_strip, &op);
+        if (err != ESP_OK) break;
+        busy = true;
+        if (i + 1 < bands &&
+            esp_async_memcpy(s_copier, s_band[(i + 1) & 1], (void *)(src + (size_t)(r0 + n) * line), s_band_bytes,
+                             band_copied_cb, NULL) != ESP_OK) {
+            err = ESP_FAIL;
+            break;
+        }
+    }
+    if (busy && xSemaphoreTake(s_strip_done, pdMS_TO_TICKS(BAND_WAIT_MS)) != pdTRUE) {
+        err = ESP_ERR_TIMEOUT;
+        s_band_broken = true;
+    }
+    if (err == ESP_OK && full < h) {        /* the rows short of a band: straight from PSRAM */
+        op = *whole;
+        op.in.block_offset_y = full;
+        op.in.block_h = h - full;
+        op.out.block_offset_y = rot == PPA_SRM_ROTATION_ANGLE_180 ? oy : oy + scaled(qy, full);
+        err = ppa_do_scale_rotate_mirror(s_srm, &op);
+    }
+    if (err != ESP_OK) ESP_LOGW(TAG, "bands: %s, plain copy%s", esp_err_to_name(err), s_band_broken ? "; bands off" : "");
+    return err == ESP_OK ? ESP_OK : ESP_FAIL;
+}
+
 static lx_surface_t *s_surface;           /* v1: one surface at a time */
 #define MAX_FBS 3
 static bool s_fb_clean[MAX_FBS];          /* fb holds only black outside the surface rect */
@@ -340,6 +512,7 @@ static void destroy_locked(lx_surface_t *s)
         heap_caps_free(s_strip[i]);
         s_strip[i] = NULL;
     }
+    band_free();
     if (s->frames > 1) {
         int64_t dt = esp_timer_get_time() - s->t_first;
         ESP_LOGI(TAG, "surface %dx%d: %lu frames, %.1f fps, PPA %.2f + flip wait %.2f ms/frame", s->w, s->h,
@@ -959,7 +1132,12 @@ static esp_err_t present_job(lx_surface_t *s, const void *src)
         .mode = PPA_TRANS_MODE_BLOCKING,
     };
     int64_t t0 = esp_timer_get_time();
-    esp_err_t err = ppa_do_scale_rotate_mirror(s_srm, &op);
+    esp_err_t err = scale_banded(s, src, &op);
+    if (err == ESP_OK) s_banded++;
+    else {
+        err = ppa_do_scale_rotate_mirror(s_srm, &op);
+        s_plain++;
+    }
     int64_t t1 = esp_timer_get_time();
     if (err == ESP_OK) {
         if (s_fps_on) fps_draw(fb, t1);
@@ -983,9 +1161,12 @@ static void app_stats(lx_surface_t *s, int64_t t1)
     if (s->frames == 1) { since = t1; ppa0 = s->t_ppa; wait0 = s->t_wait; frames0 = 1; }
     else if (t1 - since >= 2000000) {
         uint32_t n = s->frames - frames0;
-        ESP_LOGI(TAG, "app %dx%d: %.1f pictures/s, PPA %.1f ms, waiting %.1f ms a picture, %d framebuffers%s",
+        ESP_LOGI(TAG, "app %dx%d: %.1f pictures/s, PPA %.1f ms, waiting %.1f ms a picture, %d framebuffers%s"
+                 ", %lu through bands of %d rows, %lu plain",
                  s->w, s->h, n * 1e6 / (t1 - since), (s->t_ppa - ppa0) / 1000.0 / n,
-                 (s->t_wait - wait0) / 1000.0 / n, bsp_display_fb_count(), s->panel ? ", panel" : "");
+                 (s->t_wait - wait0) / 1000.0 / n, bsp_display_fb_count(), s->panel ? ", panel" : "",
+                 (unsigned long)s_banded, s_band_rows, (unsigned long)s_plain);
+        s_banded = s_plain = 0;
         if (s->panel && s_pt.np && s_pt.nw && s_pt.nl)
             ESP_LOGI(TAG, "panel timing: present idle %.2f + lock %.2f + give %.2f; worker wake %.2f + lock %.2f; "
                      "lock() %.2f = idle %.2f + lock %.2f + back_fb %.2f ms",
