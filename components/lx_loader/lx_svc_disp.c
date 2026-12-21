@@ -4,6 +4,28 @@
  */
 #include "lx_services.h"
 #include "lx_comp.h"
+#include "esp_timer.h"
+#include "esp_log.h"
+#include "freertos/FreeRTOS.h"
+#include "freertos/task.h"
+
+/* Test build: an app's time at the DISP boundary, every 2 s. present and lock from entry to return,
+ * and the app's own time between them (present -> lock, lock -> next present). */
+static struct { int64_t pres, lock, gap, work, since, pres_end, lock_end; uint32_t np, nl, ng, nw; } s_dt;
+
+static void disp_timing(int64_t now)
+{
+    if (!s_dt.since) s_dt.since = now;
+    if (now - s_dt.since < 2000000 || !s_dt.np || !s_dt.nl) return;
+    ESP_LOGI("lx_disp", "disp timing: present %.2f, then app %.2f, lock %.2f, then app %.2f ms "
+             "(%lu presents, app task prio %u core %d)",
+             s_dt.pres / 1000.0 / s_dt.np, s_dt.ng ? s_dt.gap / 1000.0 / s_dt.ng : 0.0,
+             s_dt.lock / 1000.0 / s_dt.nl, s_dt.nw ? s_dt.work / 1000.0 / s_dt.nw : 0.0,
+             (unsigned long)s_dt.np, (unsigned)uxTaskPriorityGet(NULL), (int)xPortGetCoreID());
+    int64_t pres_end = s_dt.pres_end, lock_end = s_dt.lock_end;
+    s_dt = (typeof(s_dt)){ 0 };
+    s_dt.since = now; s_dt.pres_end = pres_end; s_dt.lock_end = lock_end;
+}
 
 static void disp_info(papp_disp_info_t *out)
 {
@@ -36,9 +58,13 @@ static void disp_surface_destroy(papp_surface_t *s)
 
 static void *disp_lock(papp_surface_t *s, int *stride_px)
 {
+    int64_t t0 = esp_timer_get_time();
+    if (s_dt.pres_end) { s_dt.gap += t0 - s_dt.pres_end; s_dt.ng++; s_dt.pres_end = 0; }
     SVC_ENTER();
     void *p = lx_comp_lock((lx_surface_t *)s, stride_px);
     SVC_LEAVE();
+    int64_t t1 = esp_timer_get_time();
+    s_dt.lock += t1 - t0; s_dt.nl++; s_dt.lock_end = t1;
     return p;
 }
 
@@ -46,11 +72,16 @@ static void *disp_lock(papp_surface_t *s, int *stride_px)
  * video thread would present back to back and never be seen outside a service. */
 static int disp_present(papp_surface_t *s, uint32_t flags)
 {
+    int64_t t0 = esp_timer_get_time();
+    if (s_dt.lock_end) { s_dt.work += t0 - s_dt.lock_end; s_dt.nw++; s_dt.lock_end = 0; }
     lx_overlay_poll();
     if (lx_svc_exit_flag) return -1;
     SVC_ENTER();
     int r = lx_comp_present((lx_surface_t *)s) == ESP_OK ? 0 : -1;
     SVC_LEAVE();
+    int64_t t1 = esp_timer_get_time();
+    s_dt.pres += t1 - t0; s_dt.np++; s_dt.pres_end = t1;
+    disp_timing(t1);
     return r;
 }
 
