@@ -173,7 +173,7 @@ static int codc_jpeg_decode(const void *jpg, size_t len, uint16_t *out, int stri
         if (direct) s_jt.direct++; else s_jt.cpu++;
         if (!s_jt.since) s_jt.since = t2;
         if (t2 - s_jt.since >= 2000000) {
-            ESP_LOGD(TAG, "jpeg: %u decodes in 2 s, %u px each, engine %.1f ms, copy %.1f ms (%u straight into "
+            ESP_LOGI(TAG, "jpeg: %u decodes in 2 s, %u px each, engine %.1f ms, copy %.1f ms (%u straight into "
                      "the app's buffer, %u copied), %s %dx%d, out %p stride %d",
                      (unsigned)s_jt.n, (unsigned)(s_jt.px / s_jt.n), s_jt.engine_us / 1000.0 / s_jt.n,
                      s_jt.copy_us / 1000.0 / s_jt.n, (unsigned)s_jt.direct, (unsigned)s_jt.cpu,
