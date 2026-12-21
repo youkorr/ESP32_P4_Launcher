@@ -140,6 +140,8 @@ static int s_dw, s_dh;                    /* landscape display size */
  * while it works, so everything else that takes s_lock is ordered with it. */
 static SemaphoreHandle_t s_go, s_idle;
 static struct { lx_surface_t *s; const void *src; } s_job;
+/* Panel surface timing (test build): where an app's present + lock time goes, every 2 s */
+static struct { int64_t go, p_idle, p_lock, w_wake, w_lock, l_idle, l_lock, l_back, l_all; uint32_t np, nw, nl; } s_pt;
 
 static void wait_idle(void)
 {
@@ -162,11 +164,20 @@ static void present_worker(void *arg)
 {
     for (;;) {
         xSemaphoreTake(s_go, portMAX_DELAY);
+        int64_t w0 = esp_timer_get_time();
+        bool timed = s_pt.go != 0;
         /* the flip first, without s_lock: a vsync wait under it held the app's blit_yuv / blit / fill
          * (their CPU work included) for up to a frame. present_job waits again under the lock: at once,
          * unless another flip came in between */
         if (bsp_display_fb_count() < 3) bsp_display_wait_flip(FLIP_WAIT_MS);
         xSemaphoreTake(s_lock, portMAX_DELAY);
+        if (timed) {
+            int64_t w1 = esp_timer_get_time();
+            s_pt.w_wake += w0 - s_pt.go;
+            s_pt.w_lock += w1 - w0;
+            s_pt.nw++;
+            s_pt.go = 0;
+        }
         if (s_job.s && s_job.s == s_surface) present_job(s_job.s, s_job.src);
         s_job.s = NULL;
         xSemaphoreGive(s_lock);
@@ -390,8 +401,11 @@ uint16_t *lx_comp_lock(lx_surface_t *s, int *stride_px)
     if (!s || s != s_surface) return NULL;
     if (stride_px) *stride_px = s->w;
     if (s->panel) {
+        int64_t l0 = esp_timer_get_time();
         wait_idle();                          /* the last present is shown or waiting for its flip */
+        int64_t l1 = esp_timer_get_time();
         xSemaphoreTake(s_lock, portMAX_DELAY);
+        int64_t l2 = esp_timer_get_time();
         if (s != s_surface) {
             xSemaphoreGive(s_lock);
             return NULL;
@@ -401,6 +415,12 @@ uint16_t *lx_comp_lock(lx_surface_t *s, int *stride_px)
             s_panel_fb = s->cur;
         }
         xSemaphoreGive(s_lock);
+        int64_t l3 = esp_timer_get_time();
+        s_pt.l_idle += l1 - l0;
+        s_pt.l_lock += l2 - l1;
+        s_pt.l_back += l3 - l2;
+        s_pt.l_all += l3 - l0;
+        s_pt.nl++;
     }
     return s->buf[s->cur];
 }
@@ -966,6 +986,16 @@ static void app_stats(lx_surface_t *s, int64_t t1)
         ESP_LOGI(TAG, "app %dx%d: %.1f pictures/s, PPA %.1f ms, waiting %.1f ms a picture, %d framebuffers%s",
                  s->w, s->h, n * 1e6 / (t1 - since), (s->t_ppa - ppa0) / 1000.0 / n,
                  (s->t_wait - wait0) / 1000.0 / n, bsp_display_fb_count(), s->panel ? ", panel" : "");
+        if (s->panel && s_pt.np && s_pt.nw && s_pt.nl)
+            ESP_LOGI(TAG, "panel timing: present idle %.2f + lock %.2f; worker wake %.2f + lock %.2f; "
+                     "lock() %.2f = idle %.2f + lock %.2f + back_fb %.2f ms",
+                     s_pt.p_idle / 1000.0 / s_pt.np, s_pt.p_lock / 1000.0 / s_pt.np,
+                     s_pt.w_wake / 1000.0 / s_pt.nw, s_pt.w_lock / 1000.0 / s_pt.nw,
+                     s_pt.l_all / 1000.0 / s_pt.nl, s_pt.l_idle / 1000.0 / s_pt.nl,
+                     s_pt.l_lock / 1000.0 / s_pt.nl, s_pt.l_back / 1000.0 / s_pt.nl);
+        int64_t go = s_pt.go;
+        memset(&s_pt, 0, sizeof(s_pt));
+        s_pt.go = go;
         since = t1; ppa0 = s->t_ppa; wait0 = s->t_wait; frames0 = s->frames;
     }
 }
@@ -981,6 +1011,7 @@ static esp_err_t present_pixels(lx_surface_t *s, const void *pixels)
     if (s_idle) xSemaphoreTake(s_idle, portMAX_DELAY);     /* the previous frame is out */
     int64_t waited = esp_timer_get_time() - t_w;
     xSemaphoreTake(s_lock, portMAX_DELAY);
+    int64_t lock_wait = esp_timer_get_time() - t_w - waited;
     esp_err_t err = ESP_ERR_INVALID_ARG;
     if (s != s_surface) goto fail;
     s->t_wait += waited;
@@ -993,6 +1024,10 @@ static esp_err_t present_pixels(lx_surface_t *s, const void *pixels)
         s_panel_fb = -1;
         s_job.s = s;
         s_job.src = s->buf[s->cur];
+        s_pt.p_idle += waited;
+        s_pt.p_lock += lock_wait;
+        s_pt.np++;
+        s_pt.go = esp_timer_get_time();
         xSemaphoreGive(s_lock);
         xSemaphoreGive(s_go);
         return ESP_OK;

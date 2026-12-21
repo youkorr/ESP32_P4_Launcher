@@ -18,7 +18,7 @@ jobs:
     env:
       BOARD: ${{ matrix.board }}
       PROFILE: ${{ matrix.profile }}
-      VERSION: 0.49.0-sh.${{ matrix.profile }}.3fb5
+      VERSION: 0.49.0-sh.${{ matrix.profile }}.3fb6
     steps:
       - uses: actions/checkout@v4
         with:
@@ -101,14 +101,14 @@ jobs:
           pattern: launcher-049-*
           path: /tmp/fw
       - run: |
-          mkdir USB7
+          mkdir USB8
           for dir in /tmp/fw/launcher-049-*; do
             (cd "$dir" && sha256sum -c SHA256SUMS)
-            cp "$dir"/*_full.bin USB7/
+            cp "$dir"/*_full.bin USB8/
           done
-          cd USB7
+          cd USB8
           test "$(ls *.bin | wc -l)" = 1
-          for f in *.bin; do mv "$f" "${f%_full.bin}_fix2_3fb5_panel_full.bin"; done
+          for f in *.bin; do mv "$f" "${f%_full.bin}_fix2_3fb6_timing_full.bin"; done
           sha256sum *.bin > SHA256SUMS
           git add -f *.bin SHA256SUMS
           git -c user.name=github-actions -c user.email=github-actions[bot]@users.noreply.github.com commit -m 'Shield fix2 + three framebuffers + panel surfaces, 7B image [skip ci]'
