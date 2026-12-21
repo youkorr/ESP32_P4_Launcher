@@ -258,8 +258,8 @@ typedef struct {
 /* ── DISP interface ─────────────────────────────────────────────────────── */
 
 #define PAPP_IF_DISP      PAPP_FOURCC('D', 'I', 'S', 'P')
-#define PAPP_IF_DISP_VER  5      /* v2: touch_read(NULL) = display coordinates; v3: present_ext; v4: blit;
-                                    v5: blit_yuv */
+#define PAPP_IF_DISP_VER  6      /* v2: touch_read(NULL) = display coordinates; v3: present_ext; v4: blit;
+                                    v5: blit_yuv; v6: panel surfaces (PAPP_SURF_PANEL) */
 
 enum { PAPP_PIXFMT_RGB565 = 1 };
 
@@ -273,8 +273,13 @@ enum {
 typedef struct {
     uint16_t width, height;      /* landscape, as the app sees it            */
     uint16_t refresh_hz;
-    uint16_t reserved;
+    uint8_t  panel_rot;          /* v6: quarter turns clockwise the launcher turns a picture by
+                                    for the panel (0..3); 0 before                              */
+    uint8_t  caps;               /* v6: PAPP_DISP_CAP_*; 0 before                               */
 } papp_disp_info_t;
+
+/* v6: surfaces with PAPP_SURF_PANEL can be made (three framebuffers, panel turned 0 or 180) */
+#define PAPP_DISP_CAP_PANEL  (1u << 0)
 
 typedef struct {
     uint16_t width, height;
@@ -282,8 +287,17 @@ typedef struct {
     uint8_t  scale;              /* PAPP_SCALE_*                             */
     uint8_t  buffers;            /* 1: content persists between frames;
                                     2: lock() alternates, draw the whole frame */
-    uint32_t reserved[4];
+    uint32_t flags;              /* v6: PAPP_SURF_*; 0 before (was reserved)  */
+    uint32_t reserved[3];
 } papp_surface_cfg_t;
+
+/* v6, with PAPP_DISP_CAP_PANEL: the surface is the panel itself, nothing is copied. width x height must
+ * be the display's (as papp_disp_info gives it); the pixels are in the panel's orientation, i.e. the app
+ * draws the picture turned by panel_rot quarter turns (180: upside down). lock() hands out a framebuffer
+ * that is neither on the panel nor waiting for its flip (it may wait for a flip first), and present()
+ * shows it at the next refresh. Draw the whole picture every time: the three framebuffers take turns.
+ * Ignored (an ordinary surface) without PAPP_DISP_CAP_PANEL or at another size. */
+#define PAPP_SURF_PANEL      (1u << 0)
 
 /* DISP v4 blit: a picture drawn by the PPA, the P4's picture engine (sprites) */
 enum {

@@ -10,7 +10,9 @@ static void disp_info(papp_disp_info_t *out)
     SVC_ENTER();
     int w = 0, h = 0;
     lx_comp_display_size(&w, &h);
-    *out = (papp_disp_info_t){ .width = w, .height = h, .refresh_hz = 60 };
+    *out = (papp_disp_info_t){ .width = w, .height = h, .refresh_hz = 60,
+                               .panel_rot = (uint8_t)((bsp_info()->display_rot / 90) & 3),
+                               .caps = lx_comp_panel_surfaces() ? PAPP_DISP_CAP_PANEL : 0 };
     SVC_LEAVE();
 }
 
@@ -18,8 +20,9 @@ static papp_surface_t *disp_surface_create(const papp_surface_cfg_t *cfg)
 {
     if (!cfg || cfg->format != PAPP_PIXFMT_RGB565 || cfg->scale > PAPP_SCALE_NONE) return NULL;
     SVC_ENTER();
-    lx_surface_t *s = lx_comp_surface_create(cfg->width, cfg->height, (lx_scale_t)cfg->scale,
-                                             cfg->buffers ? cfg->buffers : 1);
+    lx_surface_t *s = lx_comp_surface_create_ex(cfg->width, cfg->height, (lx_scale_t)cfg->scale,
+                                                cfg->buffers ? cfg->buffers : 1,
+                                                (cfg->flags & PAPP_SURF_PANEL) ? LX_SURF_PANEL : 0);
     SVC_LEAVE();
     return (papp_surface_t *)s;
 }
