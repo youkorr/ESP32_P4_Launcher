@@ -26,7 +26,9 @@
 static const char *TAG = "lx_comp";
 
 
-#define MAX_BUFFERS   2
+#define MAX_BUFFERS   2           /* an app's own buffers */
+#define MAX_FBS       3           /* a panel surface's buffers are the framebuffers */
+_Static_assert(MAX_FBS >= MAX_BUFFERS, "buf[] holds an app's own buffers too");
 #define FLIP_WAIT_MS  100
 #define PPA_SCALE_Q   16          /* PPA scale has 4 fractional bits */
 
@@ -35,7 +37,7 @@ struct lx_surface {
     lx_scale_t scale;
     bool panel;                   /* LX_SURF_PANEL: buf[] are the framebuffers, cur the one lock() gave */
     int nbuf, cur;
-    uint16_t *buf[MAX_BUFFERS];
+    uint16_t *buf[MAX_FBS];       /* MAX_BUFFERS of the app's own, or the framebuffers */
     size_t alloc;                 /* bytes of each buffer, past the picture's own rows: see create */
     lx_rect_t dst;                /* landscape rect on the display */
     float sx, sy;                 /* quantised PPA scale factors   */
@@ -151,7 +153,7 @@ static void wait_idle(void)
 bool lx_comp_panel_surfaces(void)
 {
     int rot = bsp_info()->display_rot;
-    return s_lock && s_idle && bsp_display_fb_count() >= 3 && (rot == 0 || rot == 180);
+    return s_lock && s_idle && bsp_display_fb_count() == MAX_FBS && (rot == 0 || rot == 180);
 }
 
 static esp_err_t present_job(lx_surface_t *s, const void *src);
@@ -277,7 +279,7 @@ lx_surface_t *lx_comp_surface_create_ex(int w, int h, lx_scale_t scale, int buff
         /* The framebuffers themselves: the JPEG engine decodes straight into the one lock() gives
          * (whole 8-row blocks: a 4:2:2 or 4:4:4 picture of 600 rows ends exactly at its end). */
         s->panel = true;
-        s->nbuf = bsp_display_fb_count();
+        s->nbuf = MAX_FBS;                /* lx_comp_panel_surfaces: exactly MAX_FBS framebuffers */
         for (int i = 0; i < s->nbuf; i++) s->buf[i] = bsp_display_fb(i);
         s->alloc = (size_t)w * h * 2;
         s->sx = s->sy = 1.0f;
