@@ -18,7 +18,7 @@ jobs:
     env:
       BOARD: ${{ matrix.board }}
       PROFILE: ${{ matrix.profile }}
-      VERSION: 0.52.0-${{ matrix.profile }}.yuv3
+      VERSION: 0.52.0-${{ matrix.profile }}.yuv4
     steps:
       - uses: actions/checkout@v4
         with:
@@ -101,14 +101,14 @@ jobs:
           pattern: launcher-052-*
           path: /tmp/fw
       - run: |
-          mkdir USB14
+          mkdir USB15
           for dir in /tmp/fw/launcher-052-*; do
             (cd "$dir" && sha256sum -c SHA256SUMS)
-            cp "$dir"/*_full.bin USB14/
+            cp "$dir"/*_full.bin USB15/
           done
-          cd USB14
+          cd USB15
           test "$(ls *.bin | wc -l)" = 1
-          for f in *.bin; do mv "$f" "${f%_full.bin}_yuv3_full.bin"; done
+          for f in *.bin; do mv "$f" "${f%_full.bin}_yuv4_full.bin"; done
           sha256sum *.bin > SHA256SUMS
           git add -f *.bin SHA256SUMS
           git -c user.name=github-actions -c user.email=github-actions[bot]@users.noreply.github.com commit -m '0.52.0 RX6 + YUV panel test, 7B image [skip ci]'

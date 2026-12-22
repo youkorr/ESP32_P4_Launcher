@@ -44,7 +44,7 @@ static uint8_t tp_byte(float v)
     return v < 0 ? 0 : v > 255 ? 255 : (uint8_t)(v + .5f);
 }
 
-/* BT.601. Left half: 0-255 as JPEG. Right half: 16-235 and 16-240 as video. */
+/* BT.601, 0-255 as JPEG */
 static void tp_draw_uyvy(uint8_t *fb, int w, int h, int step)
 {
     for (int y = 0; y < h; y++)
@@ -54,12 +54,6 @@ static void tp_draw_uyvy(uint8_t *fb, int w, int h, int step)
             tp_colour(x + 1, y, w, h, step, b);
             float ya = .299f * a[0] + .587f * a[1] + .114f * a[2], yb = .299f * b[0] + .587f * b[1] + .114f * b[2];
             float u = ((a[2] - ya) + (b[2] - yb)) / 2 / 1.772f, v = ((a[0] - ya) + (b[0] - yb)) / 2 / 1.402f;
-            if (x >= w / 2) {
-                ya = 16 + ya * 219 / 255;
-                yb = 16 + yb * 219 / 255;
-                u = u * 224 / 255;
-                v = v * 224 / 255;
-            }
             uint8_t *p = &fb[((h - 1 - y) * w + w - 2 - x) * 2];    /* turned: the right pixel of the pair comes first */
             p[0] = tp_byte(128 + u);
             p[1] = tp_byte(yb);

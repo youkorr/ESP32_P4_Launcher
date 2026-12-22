@@ -3,7 +3,7 @@ set(LX_BOARD_SRC_DIR "${CMAKE_CURRENT_LIST_DIR}")
 idf_component_register(
     SRCS "${LX_BOARD_SRC_DIR}/board.c" "${LX_BOARD_SRC_DIR}/board_display.c" "${LX_BOARD_SRC_DIR}/board_yuv_test.c" "${LX_BOARD_SRC_DIR}/board_touch.c" "${LX_BOARD_SRC_DIR}/board_audio.c" "${LX_BOARD_SRC_DIR}/board_buttons.c" "${LX_BOARD_SRC_DIR}/board_rtc.c"
     INCLUDE_DIRS "${LX_BOARD_SRC_DIR}"
-    REQUIRES bsp fatfs vfs sdmmc esp_driver_sdmmc esp_driver_gpio esp_driver_ledc esp_lcd esp_hw_support esp_mm esp_driver_i2c esp_driver_i2s esp_driver_jpeg nvs_flash lx_gfx
+    REQUIRES bsp fatfs vfs sdmmc esp_driver_sdmmc esp_driver_gpio esp_driver_ledc esp_lcd esp_hw_support esp_mm esp_driver_i2c esp_driver_i2s esp_driver_jpeg nvs_flash lx_gfx esp_timer
     EMBED_FILES "${LX_BOARD_SRC_DIR}/yuv_test.jpg"
     WHOLE_ARCHIVE       # implements the bsp.h contract: link every file, callers sit in any component
 )
