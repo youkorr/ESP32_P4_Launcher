@@ -119,36 +119,31 @@ static void bridge_yuv(int order)
     mipi_dsi_brg_ll_set_yuv_convert_std(b, LCD_YUV_CONV_STD_BT601);
 }
 
-esp_err_t board_panel_renew(bool yuv, int order)
-{
-    bsp_display_backlight(0);
-    ESP_RETURN_ON_ERROR(esp_lcd_panel_del(s_panel), TAG, "DPI del");
-    s_panel = NULL;
-    ESP_RETURN_ON_ERROR(panel_new(s_bus, yuv), TAG, "DPI panel");
-    if (yuv) bridge_yuv(order);
-    ESP_RETURN_ON_ERROR(panel_start(), TAG, "panel start");
-    return panel_colmod(yuv);
-}
-
+/* Not by deleting the panel: esp_lcd 5.5 leaves its DMA channel running on freed memory. The DSI host's pattern
+ * generator takes over, as in bsp_display_scanout(), the frame DMA waits, and the formats change meanwhile. */
 esp_err_t board_panel_switch(bool yuv, int order)
 {
-    bsp_display_backlight(0);
-    ESP_RETURN_ON_ERROR(panel_colmod(yuv), TAG, "COLMOD");
-    dsi_brg_dev_t *b = MIPI_DSI_LL_GET_BRG(0);
     lcd_color_format_t out = yuv ? LCD_COLOR_FMT_RGB888 : LCD_COLOR_FMT_RGB565;
-    if (!bsp_display_wait_vsync(100)) return ESP_ERR_TIMEOUT;
-    /* In the blanking: the last line has been read. On chips before v3 the two calls share a field, output last. */
-    mipi_dsi_host_ll_dpi_set_color_coding(MIPI_DSI_LL_GET_HOST(0), out, 0);
+    dsi_brg_dev_t *b = MIPI_DSI_LL_GET_BRG(0);
+    bsp_display_backlight(0);
+    bsp_display_wait_vsync(100);
+    ESP_RETURN_ON_ERROR(esp_lcd_dpi_panel_set_pattern(s_panel, MIPI_DSI_PATTERN_BAR_HORIZONTAL), TAG, "pattern");
+    vTaskDelay(pdMS_TO_TICKS(40));
+    /* On chips before v3 the input and output calls share a field: output last */
     mipi_dsi_brg_ll_set_input_color_format(b, yuv ? LCD_COLOR_FMT_YUV422 : LCD_COLOR_FMT_RGB565);
     mipi_dsi_brg_ll_set_output_color_format(b, out, 0);
     if (yuv) bridge_yuv(order);
-    mipi_dsi_brg_ll_update_dpi_config(b);
-    return ESP_OK;
+    mipi_dsi_host_ll_dpi_set_color_coding(MIPI_DSI_LL_GET_HOST(0), out, 0);
+    ESP_RETURN_ON_ERROR(panel_colmod(yuv), TAG, "COLMOD");
+    vTaskDelay(pdMS_TO_TICKS(40));
+    return esp_lcd_dpi_panel_set_pattern(s_panel, MIPI_DSI_PATTERN_NONE);
 }
 
 esp_err_t bsp_display_init(void)
 {
     if (s_panel) return ESP_OK;
+    int test = board_yuv_test_stage();
+    bool yuv = test == 1;
     backlight_init();
 
     /* MIPI D-PHY power */
@@ -172,7 +167,8 @@ esp_err_t bsp_display_init(void)
     ESP_RETURN_ON_ERROR(esp_lcd_new_panel_io_dbi(bus, &dbi_cfg, &io), TAG, "DBI io");
     s_io = io;
 
-    ESP_RETURN_ON_ERROR(panel_new(bus, false), TAG, "DPI panel");
+    ESP_RETURN_ON_ERROR(panel_new(bus, yuv), TAG, "DPI panel");
+    if (yuv) bridge_yuv(LCD_YUV422_PACK_ORDER_UYVY);
 
     gpio_config_t rst = { .pin_bit_mask = 1ULL << BOARD_LCD_RST, .mode = GPIO_MODE_OUTPUT };
     ESP_RETURN_ON_ERROR(gpio_config(&rst), TAG, "LCD reset");
@@ -189,6 +185,7 @@ esp_err_t bsp_display_init(void)
     };
     for (size_t i = 0; i < sizeof(init) / sizeof(init[0]); i++)
         ESP_RETURN_ON_ERROR(esp_lcd_panel_io_tx_param(io, init[i][0], &init[i][1], 1), TAG, "EK79007 init");
+    if (yuv) ESP_RETURN_ON_ERROR(panel_colmod(true), TAG, "COLMOD");
     ESP_RETURN_ON_ERROR(esp_lcd_panel_io_tx_param(io, 0x11, NULL, 0), TAG, "sleep out");
     vTaskDelay(pdMS_TO_TICKS(120));
 
@@ -204,12 +201,12 @@ esp_err_t bsp_display_init(void)
     }
     bsp_display_show(0);
     ESP_RETURN_ON_ERROR(esp_lcd_panel_io_tx_param(io, 0x29, NULL, 0), TAG, "display on");
-    bsp_display_backlight(100);
+    if (!yuv) bsp_display_backlight(100);       /* zeros are green in YUV */
     board_set_cap(BSP_CAP_DISPLAY);
 
     ESP_LOGI(TAG, "EK79007 %dx%d up, %d framebuffers: %p %p %p", BOARD_LCD_H_RES, BOARD_LCD_V_RES, NUM_FBS,
              s_fbs[0], s_fbs[1], s_fbs[2]);
-    board_yuv_test();
+    if (test) board_yuv_test(test);
     return ESP_OK;
 }
 

@@ -1,12 +1,12 @@
 /*
  * Test build: does this panel take frame buffers in YUV 4:2:2? Dark gradients show as rings in RGB565.
- * Four pictures of 8 s at the first three starts after flashing, numbered by white squares:
- *   1  RGB565, as usual
- *   2  YUV 4:2:2, panel made anew. Left half in full range, right half in limited range
- *   3  RGB565 again, switched without making the panel anew
- *   4  YUV 4:2:2, switched the same way, picture decoded by the JPEG engine
- * then a new RGB565 panel for the launcher. The count is stored before the test: a black screen or a crash
- * ends with the fourth start at the latest.
+ * Pictures of 10 s, numbered by white squares, at the first starts after flashing:
+ *   first start:   1  YUV 4:2:2 from the panel's start. Left half in full range, right half in limited range.
+ *                     Then a restart, on purpose
+ *   second start:  2  RGB565, as usual
+ *                  3  YUV 4:2:2, switched live, picture decoded by the JPEG engine
+ *                  4  RGB565, switched back live, and on to the launcher
+ * twice over (four starts). The count is stored before each part: whatever happens, the fifth start is a plain one.
  */
 #include "board_internal.h"
 #include "board_pins.h"
@@ -14,7 +14,7 @@
 
 #include <string.h>
 #include "bsp.h"
-#include "esp_log.h"
+#include "esp_rom_sys.h"
 #include "esp_system.h"
 #include "esp_timer.h"
 #include "esp_cache.h"
@@ -25,25 +25,26 @@
 #include "freertos/FreeRTOS.h"
 #include "freertos/task.h"
 
-static const char *TAG = "yuv_test";
-
 #define W BOARD_LCD_H_RES
 #define H BOARD_LCD_V_RES
-#define STARTS 3
-#define SHOW_MS 8000
+#define STARTS 4
+#define SHOW_MS 10000
+/* To the console at once: the launcher keeps ESP_LOG for DevLink this early */
+#define SAY(fmt, ...) esp_rom_printf("YUVTEST " fmt "\n", ##__VA_ARGS__)
 
 extern const uint8_t jpg_start[] asm("_binary_yuv_test_jpg_start");
 extern const uint8_t jpg_end[] asm("_binary_yuv_test_jpg_end");
 
-static bool wanted(void)
+int board_yuv_test_stage(void)
 {
     nvs_handle_t n;
     uint8_t count = 0;
-    if (nvs_open("yuvtest", NVS_READWRITE, &n) != ESP_OK) return false;
+    if (nvs_open("yuvtest2", NVS_READWRITE, &n) != ESP_OK) return 0;
     nvs_get_u8(n, "starts", &count);
     bool go = count < STARTS && nvs_set_u8(n, "starts", count + 1) == ESP_OK && nvs_commit(n) == ESP_OK;
     nvs_close(n);
-    return go;
+    SAY("start %u, reset reason %d, %s", count + 1, esp_reset_reason(), go ? "test" : "no test");
+    return go ? count % 2 + 1 : 0;
 }
 
 static void show(int fb, int step)
@@ -51,7 +52,7 @@ static void show(int fb, int step)
     esp_err_t e = bsp_display_show(fb);
     vTaskDelay(pdMS_TO_TICKS(120));
     bsp_display_backlight(100);
-    ESP_LOGI(TAG, "picture %d: %s", step, esp_err_to_name(e));
+    SAY("picture %d: %s", step, esp_err_to_name(e));
     vTaskDelay(pdMS_TO_TICKS(SHOW_MS));
 }
 
@@ -63,7 +64,7 @@ static int pack_order(const uint8_t *p)
         if (p[i] > 200) u = i;
         else if (p[i] > 75 && p[i] < 140) v = i;
     }
-    ESP_LOGI(TAG, "blue pair: %u %u %u %u (U at %d, V at %d)", p[0], p[1], p[2], p[3], u, v);
+    SAY("blue pair: %u %u %u %u (U at %d, V at %d)", p[0], p[1], p[2], p[3], u, v);
     if (u == 0 && v == 2) return LCD_YUV422_PACK_ORDER_UYVY;
     if (u == 2 && v == 0) return LCD_YUV422_PACK_ORDER_VYUY;
     if (u == 1 && v == 3) return LCD_YUV422_PACK_ORDER_YUYV;
@@ -85,8 +86,8 @@ static int decode(uint16_t *fb)
         uint32_t got = 0;
         int64_t t = esp_timer_get_time();
         esp_err_t e = jpeg_decoder_process(dec, &c, in, len, (uint8_t *)fb, W * H * 2, &got);
-        ESP_LOGI(TAG, "JPEG to YUV 4:2:2: %s, %u bytes, %.2f ms", esp_err_to_name(e), (unsigned)got,
-                 (esp_timer_get_time() - t) / 1000.0);
+        SAY("JPEG to YUV 4:2:2: %s, %u bytes, %d us", esp_err_to_name(e), (unsigned)got,
+            (int)(esp_timer_get_time() - t));
         if (e == ESP_OK) order = pack_order((const uint8_t *)&fb[(H - 1 - TP_BLUE_Y) * W + ((W - 1 - TP_BLUE_X) & ~1)]);
     }
     if (dec) jpeg_del_decoder_engine(dec);
@@ -94,37 +95,30 @@ static int decode(uint16_t *fb)
     return order;
 }
 
-void board_yuv_test(void)
+void board_yuv_test(int stage)
 {
-    if (!wanted()) return;
-    esp_err_t e;
-    tp_draw_565(bsp_display_fb(0), W, H, 1);
-    show(0, 1);
-
-    e = board_panel_renew(true, LCD_YUV422_PACK_ORDER_UYVY);
-    ESP_LOGI(TAG, "new YUV panel: %s", esp_err_to_name(e));
-    if (e == ESP_OK) {
-        tp_draw_uyvy((uint8_t *)bsp_display_fb(0), W, H, 2);
-        show(0, 2);
-
-        tp_draw_565(bsp_display_fb(1), W, H, 3);
-        e = board_panel_switch(false, 0);
-        ESP_LOGI(TAG, "switch to RGB565: %s", esp_err_to_name(e));
-        show(1, 3);
-
-        int order = decode(bsp_display_fb(2));
-        if (order < 0) {                /* our own picture then, with its half in limited range */
-            tp_draw_uyvy((uint8_t *)bsp_display_fb(2), W, H, 4);
-            order = LCD_YUV422_PACK_ORDER_UYVY;
-        }
-        e = board_panel_switch(true, order);
-        ESP_LOGI(TAG, "switch to YUV, order %d: %s", order, esp_err_to_name(e));
-        show(2, 4);
+    if (stage == 1) {
+        tp_draw_uyvy((uint8_t *)bsp_display_fb(0), W, H, 1);
+        show(0, 1);
+        SAY("restart on purpose");
+        bsp_display_backlight(0);
+        esp_restart();
     }
-    e = board_panel_renew(false, 0);    /* the frame buffers come back black */
-    ESP_LOGI(TAG, "RGB565 panel for the launcher: %s", esp_err_to_name(e));
-    if (e != ESP_OK) esp_restart();
-    bsp_display_show(0);
-    vTaskDelay(pdMS_TO_TICKS(60));
-    bsp_display_backlight(100);
+    tp_draw_565(bsp_display_fb(1), W, H, 2);
+    show(1, 2);
+
+    int order = decode(bsp_display_fb(2));
+    if (order < 0) {                    /* our own picture then, with its half in limited range */
+        tp_draw_uyvy((uint8_t *)bsp_display_fb(2), W, H, 3);
+        order = LCD_YUV422_PACK_ORDER_UYVY;
+    }
+    esp_err_t e = board_panel_switch(true, order);
+    SAY("switch to YUV, order %d: %s", order, esp_err_to_name(e));
+    show(2, 3);
+
+    tp_draw_565(bsp_display_fb(0), W, H, 4);
+    e = board_panel_switch(false, 0);
+    SAY("switch to RGB565: %s", esp_err_to_name(e));
+    show(0, 4);
+    SAY("done");
 }
