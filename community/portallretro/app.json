@@ -1,0 +1,7 @@
+{
+  "author": "youkorr",
+  "description": "Play your own retro games over Wi-Fi. Needs the PortallRetro Docker server on a PC or NAS. No games or BIOS included",
+  "category": "games",
+  "license": "MIT",
+  "source": "https://github.com/youkorr/PortallGames/tree/claude/eloquent-wright-8rxrli/client"
+}

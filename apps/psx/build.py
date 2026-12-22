@@ -31,6 +31,10 @@ SRCS = ["../psx_run.c", "../psx_platform.c", "../psx_threads.c", "../psx_prof.c"
     C + "frontend/cspace.c", C + "frontend/libretro.c", C + "frontend/main.c", C + "frontend/plugin.c",
     "unai/unai_sprite.c", "unai/unai_fill.c",
     C + "deps/libchdr/deps/miniz-3.1.2/miniz.c",
+] + [C + "deps/libchdr/src/libchdr_" + f + ".c" for f in (  # CHD discs (libchdr 9ccd3a7, BSD-3-Clause)
+    "bitstream", "cdrom", "chd", "codec_cdfl", "codec_cdlz", "codec_cdzl", "codec_cdzs", "codec_flac",
+    "codec_huff", "codec_lzma", "codec_zlib", "codec_zstd", "flac", "huffman")] + [
+    C + "deps/libchdr/deps/lzma-26.02/src/LzmaDec.c", C + "deps/libchdr/deps/zstd-1.5.7/zstddeclib.c",
 ] + ["rv32rec/" + f for f in ("rv32rec.c", "rv32rec_gen.c", "rv32rec_decode.c", "rv32rec_rvc.c",
                               "rv32rec_gte.c")]
 
@@ -39,7 +43,7 @@ DEFS = ["HAVE_LIBRETRO", "HAVE_NO_LANGEXTRA", "NO_FRONTEND", "NO_DYLIB", "GPU_UN
         "P_HAVE_POSIX_MEMALIGN=0", "DISABLE_MEM_LUTS=0", "PCSX_VRAM_STRIDE=1056", "NDEBUG",
         "RV32REC", "RV32REC_CODE_KB=" + os.environ.get("PSX_CODE_KB", "4096"),
         "GTE_CTC2_HOOK=rv32rec_gte_ctc2", "PCSX_CPU0_STACK_REGS", "USE_ASYNC_GPU", "PSX_PAPP",
-        "PCSX_VRAM_COPY48"]
+        "PCSX_VRAM_COPY48", "HAVE_CHD", "Z7_ST", "ZSTD_DISABLE_ASM"]
 
 PER_FILE = {
     C + "deps/libchdr/deps/miniz-3.1.2/miniz.c": ["-DMINIZ_NO_STDIO", "-DMINIZ_NO_DEFLATE_APIS",
@@ -51,7 +55,8 @@ PER_FILE = {
 }
 
 INCLUDES = [os.path.join(HERE, "compat"), C + "include", C + "frontend", C + "deps/libretro-common/include",
-            C + "deps/libchdr/deps/miniz-3.1.2", "rv32rec", "unai", "spu", "vram", "mdec", "."]
+            C + "deps/libchdr/deps/miniz-3.1.2", C + "deps/libchdr/include", C + "deps/libchdr/deps/lzma-26.02/include",
+            C + "deps/libchdr/deps/zstd-1.5.7", "rv32rec", "unai", "spu", "vram", "mdec", "."]
 CFLAGS = ["-fomit-frame-pointer", "-include", os.path.join(HERE, "compat", "psx_regs.h")]
 OPT = "-O2"
 
@@ -128,7 +133,7 @@ def build_copy(kind, tag, srcs, defs, march, asm_flags, exports, out):
 OUT = os.path.join(emubuild.ROOT, "build", "apps", "psx")
 copy_objs = [build_copy(*v, OUT) for v in COPIES]
 build_emu("psx", CORE, SRCS, dict(id="emu.psx", name="PlayStation", root="/sd/roms/psx",
-                                  exts=".cue,.m3u,.pbp,.iso,.img,.bin,.mdf",
+                                  exts=".cue,.m3u,.chd,.pbp,.iso,.img,.bin,.mdf",
                                   save_dir="/sd/odroid/data/psx", run="psx_run", stack=96 * 1024),
           defines=DEFS, includes=INCLUDES, opt=OPT, cxx=True, cflags=CFLAGS, per_file=PER_FILE,
           extra_ldflags=copy_objs)

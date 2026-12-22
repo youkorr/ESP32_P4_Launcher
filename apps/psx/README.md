@@ -14,18 +14,20 @@ with its RV32 dynamic recompiler, as a launcher app (`emu.psx`).
 | `core/rv32rec/` | pcsx-esp32 `dd84609` `components/pcsx/rv32rec` (RV32 recompiler) | GPL-3.0-or-later (`core/COPYING`) |
 | `core/unai/`, `core/pie/`, `core/spu/`, `core/cspace/`, `core/vram/`, `core/mdec/` | pcsx-esp32 `dd84609` (fast sprite, fill and polygon paths with their PIE / RV32 assembly, SPU glue, the PIE kernels for frames, SPU mixing, VRAM lines and MDEC output) | GPL-3.0-or-later |
 | `core/core/deps/libretro-common/include` | 4 headers (libretro.h and its helpers) | MIT |
-| `core/core/deps/libchdr/deps/miniz-3.1.2` | miniz (PBP decompression) | MIT |
+| `core/core/deps/libchdr/deps/miniz-3.1.2` | miniz (PBP and CHD zlib decompression) | MIT |
+| `core/core/deps/libchdr/` (`include`, `src`, `deps/lzma-26.02`, `deps/zstd-1.5.7`) | rtissera/libchdr `9ccd3a7` (the commit pcsx_rearmed pins), CHD discs; build files, LZMA assembly and tests left out | BSD-3-Clause (`LICENSE.txt`); LZMA SDK public domain; zstd BSD |
 | `psx_run.c`, `psx_platform.c`, `psx_threads.c`, `psx_pie.c`, `compat/` | this port | GPL-3.0-or-later |
 
 `core/THIRD_PARTY_NOTICES.md` is pcsx-esp32's notice index. Left out of the copy: the other CPUs'
 recompilers (new_dynarec ARM, lightrec), the other GPU plugins (neon, gles, dfxvideo), libpicofe and the
-platform frontends, libchdr itself (no CHD support), the GPU's `PCSX_GPU_APPROX` pair forms (`*_ap.S`, `*_a2.S`, `lit8p`) and
+platform frontends, the GPU's `PCSX_GPU_APPROX` pair forms (`*_ap.S`, `*_a2.S`, `lit8p`) and
 pcsx-esp32's own ESP-IDF application (`main/`, `components/p4_*`), which this frontend replaces.
 
 ## On the card
 
-- Discs in `/sd/roms/psx`: `.cue` + `.bin`, `.pbp` (PSP eboot), `.iso`, `.img`, `.mdf`, `.m3u` (multi-disc).
-  No `.chd`. A `.cue` must name its `.bin` exactly as the file on the card.
+- Discs in `/sd/roms/psx`: `.cue` + `.bin`, `.chd`, `.pbp` (PSP eboot), `.iso`, `.img`, `.mdf`, `.m3u` (multi-disc).
+  A `.cue` whose `FILE` name is not on the card falls back to the `.bin` of the cue's own name. Launchers
+  after 0.52.0 list such a game once: the files a `.cue` or `.m3u` points to are left out of the browser.
 - BIOS: optional. `/sd/roms/psx/scph5501.bin` (or `scph1001`, `scph5500`, `scph5502`, `scph7001`,
   `scph101`, `psxonpsp660`, `.bin`) is used when present; without one the core's HLE BIOS runs
   (most games boot; no BIOS menus).

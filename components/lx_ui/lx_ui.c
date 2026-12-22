@@ -241,7 +241,7 @@ static void pretty(const char *name, bool is_dir, char *out, size_t len)
 
 static const char *const TAB_NAME[TAB_COUNT] = { "All", "Favorites", "Recent" };
 
-enum { E_DIR = 1, E_SAVE_KNOWN = 2, E_SAVE = 4 };
+enum { E_DIR = 1, E_SAVE_KNOWN = 2, E_SAVE = 4, E_HIDE = 8 };
 
 typedef struct {
     const char *name;            /* TAB_ALL: file name; other tabs: full path */
@@ -463,6 +463,73 @@ static void select_name(const char *name)
         if (strcmp(base_name(S.ents[S.view[i]].name), name) == 0) { S.sel = i; return; }
 }
 
+static bool has_ext(const char *name, const char *ext)
+{
+    const char *dot = strrchr(name, '.');
+    return dot && strcasecmp(dot, ext) == 0;
+}
+
+/* Marks (E_HIDE) the entries named n (a path: its last part counts) */
+static void hide_named(const char *n, size_t len)
+{
+    for (size_t i = len; i > 0; i--)
+        if (n[i - 1] == '/' || n[i - 1] == '\\') { len -= i; n += i; break; }
+    if (!len) return;
+    for (int i = 0; i < S.n; i++)
+        if (!(S.ents[i].flags & E_DIR) && strlen(S.ents[i].name) == len &&
+            strncasecmp(S.ents[i].name, n, len) == 0)
+            S.ents[i].flags |= E_HIDE;
+}
+
+/* One game, one line: a disc image's track files (Game.cue -> its FILE lines, and Game.bin/.img,
+ * which emulators open when the cue's own name is stale) and the discs of an .m3u playlist are
+ * left out of TAB_ALL's folder when the .cue/.m3u beside them is listed */
+static void hide_parts(void)
+{
+    char path[PATH_LEN], line[300];
+    int n = S.n;
+    for (int i = 0; i < n; i++) {
+        const char *name = S.ents[i].name;
+        bool cue = has_ext(name, ".cue"), m3u = has_ext(name, ".m3u");
+        if ((S.ents[i].flags & E_DIR) || (!cue && !m3u)) continue;
+        if (cue) {
+            const char *dot = strrchr(name, '.');
+            snprintf(line, sizeof(line), "%.*s.bin", (int)(dot - name), name);
+            hide_named(line, strlen(line));
+            snprintf(line, sizeof(line), "%.*s.img", (int)(dot - name), name);
+            hide_named(line, strlen(line));
+        }
+        snprintf(path, sizeof(path), "%s/%s", S.dir, name);
+        FILE *f = fopen(path, "r");
+        if (!f) continue;
+        for (int k = 0; k < 200 && fgets(line, sizeof(line), f); k++) {
+            char *p = line, *e;
+            while (*p == ' ' || *p == '\t' || *p == '\xef' || *p == '\xbb' || *p == '\xbf') p++;
+            if (cue) {
+                if (strncasecmp(p, "FILE", 4) != 0 || (p[4] != ' ' && p[4] != '\t')) continue;
+                p += 5;
+                while (*p == ' ' || *p == '\t') p++;
+                if (*p == '"') { p++; e = strchr(p, '"'); }
+                else e = strpbrk(p, " \t\r\n");
+                if (e) hide_named(p, e - p);
+            } else {
+                if (*p == '#') continue;
+                e = p + strcspn(p, "\r\n");
+                while (e > p && (e[-1] == ' ' || e[-1] == '\t')) e--;
+                hide_named(p, e - p);
+            }
+        }
+        fclose(f);
+    }
+    int k = 0;
+    for (int i = 0; i < S.n; i++) {
+        bool hide = S.ents[i].flags & E_HIDE;
+        S.ents[i].flags &= ~E_HIDE;
+        if (!hide) S.ents[k++] = S.ents[i];
+    }
+    S.n = k;
+}
+
 static void load_tab(void)
 {
     S.n = 0;
@@ -506,6 +573,7 @@ static void load_tab(void)
             }
         }
         for (int i = 0; i < S.n; i++) S.ents[i].name = S.pool + S.ents[i].off;
+        if (!s_real_names && !(S.on_usb && usb.present && !usb.mounted)) hide_parts();
     } else {
         const lines_t *l = S.tab == TAB_FAV ? &S.favs : &S.recents;
         size_t rl = strlen(S.root);

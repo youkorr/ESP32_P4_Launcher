@@ -150,7 +150,7 @@ components/lx_comp/       compositor: app surfaces → PPA scale/rotate → pane
                           framebuffer after the PPA (lx_gfx, cache lines of those rows dropped first), nothing when off
 components/lx_audio/      audio engine: per-stream rings → resample → mix → BSP codec (fixed rate)
 components/lx_ui/         launcher-drawn screens for apps: content browser (pick_file; PAPP_PICK_FILES_F = file manager mode: reopens on its last pick until reboot (apps/files: Files, "Open with <app>" = UI v5 open_app by extension or ROM folder); <root>/gamenames.txt "mslug=Metal Slug" = the
-                          names shown, sorted and searched: the Neo Geo set, SDcard/roms/neogeo, downloaded by the Store) + message box; UI v4 wifi() = Wi-Fi picker
+                          names shown, sorted and searched: the Neo Geo set, SDcard/roms/neogeo, downloaded by the Store; files a .cue (FILE lines + its own name .bin/.img) or .m3u in the folder points to are left out, hide_parts) + message box; UI v4 wifi() = Wi-Fi picker
                           (scan list, password keyboard, joins with lx_net_connect = saved to wifi.txt; lx_net_restore on fail/cancel);
                           UI v5 open_app(app id | /sd/apps path, arg) / open_store(id) = hand-off: queued + checked (lx_app.c), app exits
                           PAPP_EXIT_OPEN_APP, app manager starts the next one (or home opens the Store page); UI v6
