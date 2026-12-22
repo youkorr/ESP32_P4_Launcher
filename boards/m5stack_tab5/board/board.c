@@ -274,10 +274,11 @@ const bsp_c6_sdio_t *bsp_c6_sdio(void)
     return &c6;
 }
 
-/* Brownout detector level (bsp.h): IDF's default */
+/* Brownout detector level (bsp.h). Test build: 5 (about 2.42 V) as on the Waveshare 7B, not IDF's 7 (about 2.6 V):
+ * a Tab5 without its battery, on a PC's USB port, reset with reason 9 while playing */
 int bsp_brownout_level(void)
 {
-    return 7;
+    return 5;
 }
 
 /* Wi-Fi transmit power cap (bsp.h): 13 dBm. At 20 dBm the supply dipped while joining: brownout or watchdog
