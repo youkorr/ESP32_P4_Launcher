@@ -14,6 +14,7 @@
  */
 #include "lx_input.h"
 #include "lx_input_priv.h"
+#include "lx_shield.h"
 
 #include <math.h>
 #include <stdlib.h>
@@ -26,7 +27,7 @@
 
 static const char *TAG = "lx_hidpad";
 
-enum { K_HID, K_SONY, K_SWITCH, K_NONE, K_WII };
+enum { K_HID, K_SONY, K_SWITCH, K_NONE, K_WII, K_SHIELD, K_COUNT };
 
 struct lx_hidpad {
     int      player;
@@ -275,7 +276,8 @@ lx_hidpad_t *lx_input_hidpad_open(const char *name, uint16_t vid, uint16_t pid, 
     h->pid = pid;
     h->has_layout = desc && len && hid_layout_parse(desc, len, &h->layout);
     hid_state_init(&h->raw);
-    if (vid == 0x054C) h->kind = K_SONY;
+    if (lx_shield_id(vid, pid)) h->kind = K_SHIELD;
+    else if (vid == 0x054C) h->kind = K_SONY;
     else if (vid == 0x057E && pid == 0x2009) h->kind = K_SWITCH;
     else if (vid == 0x057E && (pid == 0x0306 || pid == 0x0330)) h->kind = K_WII;
     else h->kind = h->has_layout ? K_HID : K_NONE;
@@ -294,8 +296,13 @@ lx_hidpad_t *lx_input_hidpad_open(const char *name, uint16_t vid, uint16_t pid, 
         free(h);
         return NULL;
     }
-    static const char *const kinds[] = { "HID descriptor", "Sony", "Switch Pro", "unknown format", "Wii" };
-    ESP_LOGI(TAG, "player %d: %s, read as %s", h->player + 1, name, kinds[h->kind]);
+    static const char *const kinds[] = {
+        [K_HID] = "HID descriptor", [K_SONY] = "Sony", [K_SWITCH] = "Switch Pro",
+        [K_NONE] = "unknown format", [K_WII] = "Wii", [K_SHIELD] = "NVIDIA SHIELD P2920"
+    };
+    _Static_assert(sizeof(kinds) / sizeof(kinds[0]) == K_COUNT, "Missing HID pad label");
+    const char *label = (unsigned)h->kind < K_COUNT ? kinds[h->kind] : NULL;
+    ESP_LOGI(TAG, "player %d: %s, read as %s", h->player + 1, name ? name : "pad", label ? label : "unknown format");
     return h;
 }
 
@@ -319,6 +326,10 @@ void lx_input_hidpad_report(lx_hidpad_t *h, const uint8_t *p, size_t len)
     lx_pad_state_t s;
     bool ok = false;
     switch (h->kind) {
+    case K_SHIELD:
+        if (p[0] != 1) return;
+        ok = lx_shield_decode(p, len, &s);
+        break;
     case K_SONY:   ok = decode_sony(p, len, &s); break;
     case K_SWITCH: ok = decode_switch(p, len, &s); break;
     case K_HID:    ok = lx_pad_layout(&h->layout, h->pkind, &h->raw, p, len, &s); break;

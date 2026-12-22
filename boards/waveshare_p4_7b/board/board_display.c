@@ -1,5 +1,6 @@
 /*
- * BSP display — EK79007 1024x600 MIPI-DSI panel (2 lanes), double-buffered DPI, RGB565.
+ * BSP display — EK79007 1024x600 MIPI-DSI panel (2 lanes), triple-buffered DPI, RGB565.
+ * Three framebuffers: lx_comp draws the next picture while the panel still scans the last one.
  * Mounted upside down in the board: bsp_info's display_rot = 180 turns the picture.
  * Init commands, timing and the active-low backlight from Mallow's (youkorr) port, which ran on the
  * board (the panel's own init table, esp_lcd_ek79007's default, plus COLMOD 0x55 for RGB565).
@@ -15,6 +16,8 @@
 #include "esp_lcd_mipi_dsi.h"
 #include "esp_lcd_panel_io.h"
 #include "esp_lcd_panel_ops.h"
+#include "hal/mipi_dsi_host_ll.h"
+#include "hal/mipi_dsi_brg_ll.h"
 #include "driver/gpio.h"
 #include "driver/ledc.h"
 #include "freertos/FreeRTOS.h"
@@ -23,9 +26,11 @@
 
 static const char *TAG = "bsp_disp";
 
-#define NUM_FBS 2
+#define NUM_FBS 3
 
 static esp_lcd_panel_handle_t s_panel;
+static esp_lcd_dsi_bus_handle_t s_bus;
+static esp_lcd_panel_io_handle_t s_io;
 static uint16_t *s_fbs[NUM_FBS];
 static int s_visible;
 static volatile bool s_flip_pending, s_scan_off;
@@ -60,6 +65,87 @@ static void backlight_init(void)
     ledc_channel_config(&c);
 }
 
+/* RGB565 all the way, or (yuv) frame buffers in YUV 4:2:2 that the DSI bridge turns into 24-bit RGB: also
+ * 2 bytes per pixel, but 8 bits of luma instead of 5 or 6 per colour. */
+static esp_err_t panel_new(esp_lcd_dsi_bus_handle_t bus, bool yuv)
+{
+    esp_lcd_dpi_panel_config_t dpi_cfg = {
+        .dpi_clk_src = MIPI_DSI_DPI_CLK_SRC_DEFAULT,
+        .dpi_clock_freq_mhz = BOARD_PCLK_MHZ,
+        .virtual_channel = 0,
+        .pixel_format = LCD_COLOR_PIXEL_FORMAT_RGB565,
+        .in_color_format = yuv ? LCD_COLOR_FMT_YUV422 : 0,
+        .out_color_format = yuv ? LCD_COLOR_FMT_RGB888 : 0,
+        .num_fbs = NUM_FBS,
+        .video_timing = {
+            .h_size = BOARD_LCD_H_RES,
+            .v_size = BOARD_LCD_V_RES,
+            .hsync_pulse_width = BOARD_HPW,
+            .hsync_back_porch = BOARD_HBP,
+            .hsync_front_porch = BOARD_HFP,
+            .vsync_pulse_width = BOARD_VPW,
+            .vsync_back_porch = BOARD_VBP,
+            .vsync_front_porch = BOARD_VFP,
+        },
+    };
+    return esp_lcd_new_panel_dpi(bus, &dpi_cfg, &s_panel);
+}
+
+static esp_err_t panel_start(void)
+{
+    esp_lcd_dpi_panel_event_callbacks_t cbs = { .on_refresh_done = on_refresh_done };
+    ESP_RETURN_ON_ERROR(esp_lcd_dpi_panel_register_event_callbacks(s_panel, &cbs, NULL), TAG, "callbacks");
+    ESP_RETURN_ON_ERROR(esp_lcd_panel_init(s_panel), TAG, "DPI start");
+
+    void *fb0 = NULL, *fb1 = NULL, *fb2 = NULL;
+    ESP_RETURN_ON_ERROR(esp_lcd_dpi_panel_get_frame_buffer(s_panel, NUM_FBS, &fb0, &fb1, &fb2), TAG, "fbs");
+    s_fbs[0] = fb0;
+    s_fbs[1] = fb1;
+    s_fbs[2] = fb2;
+    return ESP_OK;
+}
+
+/* The panel's own pixel format. Sent while the video runs, as the display-on command. */
+static esp_err_t panel_colmod(bool yuv)
+{
+    uint8_t v = yuv ? 0x77 : 0x55;
+    return esp_lcd_panel_io_tx_param(s_io, 0x3A, &v, 1);
+}
+
+static void bridge_yuv(int order)
+{
+    dsi_brg_dev_t *b = MIPI_DSI_LL_GET_BRG(0);
+    mipi_dsi_brg_ll_set_yuv422_pack_order(b, order);
+    mipi_dsi_brg_ll_set_yuv_convert_std(b, LCD_YUV_CONV_STD_BT601);
+}
+
+esp_err_t board_panel_renew(bool yuv, int order)
+{
+    bsp_display_backlight(0);
+    ESP_RETURN_ON_ERROR(esp_lcd_panel_del(s_panel), TAG, "DPI del");
+    s_panel = NULL;
+    ESP_RETURN_ON_ERROR(panel_new(s_bus, yuv), TAG, "DPI panel");
+    if (yuv) bridge_yuv(order);
+    ESP_RETURN_ON_ERROR(panel_start(), TAG, "panel start");
+    return panel_colmod(yuv);
+}
+
+esp_err_t board_panel_switch(bool yuv, int order)
+{
+    bsp_display_backlight(0);
+    ESP_RETURN_ON_ERROR(panel_colmod(yuv), TAG, "COLMOD");
+    dsi_brg_dev_t *b = MIPI_DSI_LL_GET_BRG(0);
+    lcd_color_format_t out = yuv ? LCD_COLOR_FMT_RGB888 : LCD_COLOR_FMT_RGB565;
+    if (!bsp_display_wait_vsync(100)) return ESP_ERR_TIMEOUT;
+    /* In the blanking: the last line has been read. On chips before v3 the two calls share a field, output last. */
+    mipi_dsi_host_ll_dpi_set_color_coding(MIPI_DSI_LL_GET_HOST(0), out, 0);
+    mipi_dsi_brg_ll_set_input_color_format(b, yuv ? LCD_COLOR_FMT_YUV422 : LCD_COLOR_FMT_RGB565);
+    mipi_dsi_brg_ll_set_output_color_format(b, out, 0);
+    if (yuv) bridge_yuv(order);
+    mipi_dsi_brg_ll_update_dpi_config(b);
+    return ESP_OK;
+}
+
 esp_err_t bsp_display_init(void)
 {
     if (s_panel) return ESP_OK;
@@ -79,28 +165,14 @@ esp_err_t bsp_display_init(void)
     };
     ESP_RETURN_ON_ERROR(esp_lcd_new_dsi_bus(&bus_cfg, &bus), TAG, "DSI bus");
 
+    s_bus = bus;
+
     esp_lcd_panel_io_handle_t io;
     esp_lcd_dbi_io_config_t dbi_cfg = { .virtual_channel = 0, .lcd_cmd_bits = 8, .lcd_param_bits = 8 };
     ESP_RETURN_ON_ERROR(esp_lcd_new_panel_io_dbi(bus, &dbi_cfg, &io), TAG, "DBI io");
+    s_io = io;
 
-    esp_lcd_dpi_panel_config_t dpi_cfg = {
-        .dpi_clk_src = MIPI_DSI_DPI_CLK_SRC_DEFAULT,
-        .dpi_clock_freq_mhz = BOARD_PCLK_MHZ,
-        .virtual_channel = 0,
-        .pixel_format = LCD_COLOR_PIXEL_FORMAT_RGB565,
-        .num_fbs = NUM_FBS,
-        .video_timing = {
-            .h_size = BOARD_LCD_H_RES,
-            .v_size = BOARD_LCD_V_RES,
-            .hsync_pulse_width = BOARD_HPW,
-            .hsync_back_porch = BOARD_HBP,
-            .hsync_front_porch = BOARD_HFP,
-            .vsync_pulse_width = BOARD_VPW,
-            .vsync_back_porch = BOARD_VBP,
-            .vsync_front_porch = BOARD_VFP,
-        },
-    };
-    ESP_RETURN_ON_ERROR(esp_lcd_new_panel_dpi(bus, &dpi_cfg, &s_panel), TAG, "DPI panel");
+    ESP_RETURN_ON_ERROR(panel_new(bus, false), TAG, "DPI panel");
 
     gpio_config_t rst = { .pin_bit_mask = 1ULL << BOARD_LCD_RST, .mode = GPIO_MODE_OUTPUT };
     ESP_RETURN_ON_ERROR(gpio_config(&rst), TAG, "LCD reset");
@@ -122,16 +194,9 @@ esp_err_t bsp_display_init(void)
 
     s_vsync = xSemaphoreCreateBinary();
     ESP_RETURN_ON_FALSE(s_vsync, ESP_ERR_NO_MEM, TAG, "vsync");
-    esp_lcd_dpi_panel_event_callbacks_t cbs = { .on_refresh_done = on_refresh_done };
-    ESP_RETURN_ON_ERROR(esp_lcd_dpi_panel_register_event_callbacks(s_panel, &cbs, NULL), TAG, "callbacks");
-    ESP_RETURN_ON_ERROR(esp_lcd_panel_init(s_panel), TAG, "DPI start");
+    ESP_RETURN_ON_ERROR(panel_start(), TAG, "panel start");
 
-    void *fb0 = NULL, *fb1 = NULL;
-    ESP_RETURN_ON_ERROR(esp_lcd_dpi_panel_get_frame_buffer(s_panel, NUM_FBS, &fb0, &fb1), TAG, "fbs");
-    s_fbs[0] = fb0;
-    s_fbs[1] = fb1;
-
-    /* Black in both buffers before the backlight comes on (no white flash) */
+    /* Black in every buffer before the backlight comes on (no white flash) */
     size_t bytes = BOARD_LCD_H_RES * BOARD_LCD_V_RES * 2;
     for (int i = 0; i < NUM_FBS; i++) {
         memset(s_fbs[i], 0, bytes);
@@ -142,7 +207,9 @@ esp_err_t bsp_display_init(void)
     bsp_display_backlight(100);
     board_set_cap(BSP_CAP_DISPLAY);
 
-    ESP_LOGI(TAG, "EK79007 %dx%d up, fb0=%p fb1=%p", BOARD_LCD_H_RES, BOARD_LCD_V_RES, s_fbs[0], s_fbs[1]);
+    ESP_LOGI(TAG, "EK79007 %dx%d up, %d framebuffers: %p %p %p", BOARD_LCD_H_RES, BOARD_LCD_V_RES, NUM_FBS,
+             s_fbs[0], s_fbs[1], s_fbs[2]);
+    board_yuv_test();
     return ESP_OK;
 }
 
