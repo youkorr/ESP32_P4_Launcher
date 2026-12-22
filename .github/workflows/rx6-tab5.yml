@@ -1,10 +1,10 @@
 name: 0.52.1 RX6 + three framebuffers + turned bands - Tab5 V1
 on:
   push:
-    branches: [test/0521-tab5]
+    branches: [test/0521-tab5-symbols]
   workflow_dispatch:
 permissions:
-  contents: read
+  contents: write
 jobs:
   build:
     name: ${{ matrix.board }} / ${{ matrix.profile }} / ${{ matrix.turn }}
@@ -15,7 +15,7 @@ jobs:
       matrix:
         board: [m5stack_tab5]
         profile: [rx6]
-        turn: [90, 270]     # which way up the panel is; 90 is Gil's
+        turn: [90]     # which way up the panel is; 90 is Gil's
     env:
       BOARD: ${{ matrix.board }}
       PROFILE: ${{ matrix.profile }}
@@ -24,7 +24,7 @@ jobs:
     steps:
       - uses: actions/checkout@v4
         with:
-          persist-credentials: false
+          persist-credentials: true
       - name: Bands against the plain copy, every turn
         run: bash tests/bands.sh
       - name: Configure from a clean build directory
@@ -84,6 +84,7 @@ jobs:
           assert img in full
           print(name, version, len(img), len(full))
           PY
+          riscv32-esp-elf-nm -n -S -C "$target.elf" | xz -9 > ../../dist/symbols.txt.xz
           cp ../sdkconfig.$BOARD flasher_args.json ../../dist/
           cp ../../tools/speedtest_local_server.py ../../dist/
           cd ../../dist
@@ -93,29 +94,11 @@ jobs:
           name: launcher-0521-${{ matrix.board }}-${{ matrix.profile }}-${{ matrix.turn }}
           path: dist/
           if-no-files-found: error
-  publish:
-    needs: build
-    runs-on: ubuntu-latest
-    permissions:
-      contents: write
-      actions: read
-    if: github.repository == 'youkorr/ESP32_P4_Launcher' && github.ref == 'refs/heads/test/0521-tab5'
-    steps:
-      - uses: actions/checkout@v4
-      - uses: actions/download-artifact@v4
-        with:
-          pattern: launcher-0521-*
-          path: /tmp/fw
-      - run: |
-          mkdir USB17
-          for dir in /tmp/fw/launcher-0521-*; do
-            (cd "$dir" && sha256sum -c SHA256SUMS)
-            cp "$dir"/*_full.bin USB17/
-          done
-          cd USB17
-          test "$(ls *.bin | wc -l)" = 2
-          for f in *.bin; do mv "$f" "${f%_full.bin}_tab1_full.bin"; done
-          sha256sum *.bin > SHA256SUMS
-          git add -f *.bin SHA256SUMS
-          git -c user.name=github-actions -c user.email=github-actions[bot]@users.noreply.github.com commit -m '0.52.1 RX6 test, Tab5 V1 images [skip ci]'
-          git push origin HEAD:refs/heads/test/0521-tab5
+      - name: Keep the symbol table of this image
+        shell: bash
+        run: |
+          mkdir -p symbols
+          cp dist/symbols.txt.xz dist/SHA256SUMS symbols/
+          git add -f symbols
+          git -c user.name=github-actions -c user.email=github-actions[bot]@users.noreply.github.com commit -m 'Symbols of the Tab5 rot90 test image [skip ci]'
+          git push origin HEAD:refs/heads/test/0521-tab5-symbols
