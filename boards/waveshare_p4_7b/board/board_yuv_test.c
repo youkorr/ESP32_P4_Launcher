@@ -1,24 +1,24 @@
 /*
- * Test build: does this panel take frame buffers in YUV 4:2:2? Dark gradients show as rings in RGB565.
- * Pictures of 10 s, numbered by white squares, at the first starts after flashing:
- *   first start:   1  YUV 4:2:2 from the panel's start. Left half in full range, right half in limited range.
- *                     Then a restart, on purpose
- *   second start:  2  RGB565, as usual
- *                  3  YUV 4:2:2, switched live, picture decoded by the JPEG engine
- *                  4  RGB565, switched back live, and on to the launcher
- * twice over (four starts). The count is stored before each part: whatever happens, the fifth start is a plain one.
+ * Test build: how can this panel show frame buffers in YUV 4:2:2? Dark gradients show as rings in RGB565.
+ * One trial per start, each followed by a restart on purpose, its picture numbered by white squares:
+ *   1  the panel starts in YUV                2  the same with a 48 MHz pixel clock
+ *   3  RGB565, switched live to YUV under the DSI host's pattern generator, and back
+ *   4  the same with the frame DMA and the bridge stopped and started
+ *   5  the same with the bridge reset as well
+ * The two starts after that show the results as text, then the launcher. What is measured is stored after each
+ * trial, and the count before it: whatever happens, the eighth start is a plain one.
  */
 #include "board_internal.h"
 #include "board_pins.h"
 #include "yuv_test_picture.h"
 
+#include <stdio.h>
 #include <string.h>
 #include "bsp.h"
+#include "lx_gfx.h"
 #include "esp_rom_sys.h"
 #include "esp_system.h"
 #include "esp_timer.h"
-#include "esp_cache.h"
-#include "esp_lcd_types.h"
 #include "hal/lcd_types.h"
 #include "driver/jpeg_decode.h"
 #include "nvs.h"
@@ -27,33 +27,60 @@
 
 #define W BOARD_LCD_H_RES
 #define H BOARD_LCD_V_RES
-#define STARTS 4
-#define SHOW_MS 10000
+#define TRIALS 5
+#define RESULT_STARTS 2
 /* To the console at once: the launcher keeps ESP_LOG for DevLink this early */
 #define SAY(fmt, ...) esp_rom_printf("YUVTEST " fmt "\n", ##__VA_ARGS__)
 
 extern const uint8_t jpg_start[] asm("_binary_yuv_test_jpg_start");
 extern const uint8_t jpg_end[] asm("_binary_yuv_test_jpg_end");
 
-int board_yuv_test_stage(void)
+typedef struct {
+    uint8_t started, done;
+    uint8_t reason;                     /* why the start after an unfinished trial */
+    int8_t order;                       /* the JPEG engine's, -1: not found */
+    int16_t err_yuv, err_back;
+    uint32_t jpeg_us;
+    board_panel_health_t yuv, back;
+} trial_t;
+
+static struct { uint8_t starts; trial_t t[TRIALS]; } s_r;
+static int s_now;
+
+static bool store(void)
 {
     nvs_handle_t n;
-    uint8_t count = 0;
-    if (nvs_open("yuvtest2", NVS_READWRITE, &n) != ESP_OK) return 0;
-    nvs_get_u8(n, "starts", &count);
-    bool go = count < STARTS && nvs_set_u8(n, "starts", count + 1) == ESP_OK && nvs_commit(n) == ESP_OK;
+    if (nvs_open("yuvtest3", NVS_READWRITE, &n) != ESP_OK) return false;
+    bool ok = nvs_set_blob(n, "r", &s_r, sizeof(s_r)) == ESP_OK && nvs_commit(n) == ESP_OK;
     nvs_close(n);
-    SAY("start %u, reset reason %d, %s", count + 1, esp_reset_reason(), go ? "test" : "no test");
-    return go ? count % 2 + 1 : 0;
+    return ok;
 }
 
-static void show(int fb, int step)
+bool board_yuv_test_begin(bool *yuv, int *mhz)
 {
-    esp_err_t e = bsp_display_show(fb);
-    vTaskDelay(pdMS_TO_TICKS(120));
+    nvs_handle_t n;
+    size_t len = sizeof(s_r);
+    if (nvs_open("yuvtest3", NVS_READWRITE, &n) != ESP_OK) return false;
+    if (nvs_get_blob(n, "r", &s_r, &len) != ESP_OK || len != sizeof(s_r)) memset(&s_r, 0, sizeof(s_r));
+    nvs_close(n);
+    s_now = s_r.starts;
+    SAY("start %d, reset reason %d", s_now + 1, esp_reset_reason());
+    if (s_now >= TRIALS + RESULT_STARTS) return false;
+    if (s_now > 0 && s_now <= TRIALS && !s_r.t[s_now - 1].done) s_r.t[s_now - 1].reason = esp_reset_reason();
+    s_r.starts++;
+    if (s_now < TRIALS) s_r.t[s_now].started = 1;
+    if (!store()) return false;
+    *yuv = s_now < 2;
+    if (s_now == 1) *mhz = 48;
+    return true;
+}
+
+static void show(int fb, int ms)
+{
+    bsp_display_show(fb);
+    vTaskDelay(pdMS_TO_TICKS(100));
     bsp_display_backlight(100);
-    SAY("picture %d: %s", step, esp_err_to_name(e));
-    vTaskDelay(pdMS_TO_TICKS(SHOW_MS));
+    vTaskDelay(pdMS_TO_TICKS(ms));
 }
 
 /* Where the engine puts U and V, read in the blue bar (Y 29, U 255, V 107) */
@@ -72,7 +99,7 @@ static int pack_order(const uint8_t *p)
     return -1;
 }
 
-static int decode(uint16_t *fb)
+static int decode(uint16_t *fb, uint32_t *us)
 {
     size_t len = jpg_end - jpg_start, room = 0;
     jpeg_decoder_handle_t dec = NULL;
@@ -86,8 +113,8 @@ static int decode(uint16_t *fb)
         uint32_t got = 0;
         int64_t t = esp_timer_get_time();
         esp_err_t e = jpeg_decoder_process(dec, &c, in, len, (uint8_t *)fb, W * H * 2, &got);
-        SAY("JPEG to YUV 4:2:2: %s, %u bytes, %d us", esp_err_to_name(e), (unsigned)got,
-            (int)(esp_timer_get_time() - t));
+        *us = esp_timer_get_time() - t;
+        SAY("JPEG to YUV 4:2:2: %s, %u bytes, %u us", esp_err_to_name(e), (unsigned)got, (unsigned)*us);
         if (e == ESP_OK) order = pack_order((const uint8_t *)&fb[(H - 1 - TP_BLUE_Y) * W + ((W - 1 - TP_BLUE_X) & ~1)]);
     }
     if (dec) jpeg_del_decoder_engine(dec);
@@ -95,30 +122,80 @@ static int decode(uint16_t *fb)
     return order;
 }
 
-void board_yuv_test(int stage)
+static void say(const char *what, int err, const board_panel_health_t *m)
 {
-    if (stage == 1) {
-        tp_draw_uyvy((uint8_t *)bsp_display_fb(0), W, H, 1);
-        show(0, 1);
-        SAY("restart on purpose");
-        bsp_display_backlight(0);
-        esp_restart();
-    }
-    tp_draw_565(bsp_display_fb(1), W, H, 2);
-    show(1, 2);
+    SAY("trial %d %s: err 0x%x, %u.%u/s, missed %u, fifo %u", s_now + 1, what, err, m->fps10 / 10, m->fps10 % 10,
+        m->missed, m->fifo);
+}
 
-    int order = decode(bsp_display_fb(2));
-    if (order < 0) {                    /* our own picture then, with its half in limited range */
-        tp_draw_uyvy((uint8_t *)bsp_display_fb(2), W, H, 3);
-        order = LCD_YUV422_PACK_ORDER_UYVY;
+static void results(void)
+{
+    static const char *const names[TRIALS] = { "1 START 52 MHz", "2 START 48 MHz", "3 LIVE PATTERN", "4 LIVE RESTART",
+                                               "5 LIVE RESET" };
+    lx_canvas_t c;
+    char line[80];
+    lx_canvas_init(&c, bsp_display_fb(1), W, H, 180);
+    lx_fill(&c, 0, 0, W, H, 0);
+    lx_text(&c, 24, 16, "YUV TEST 3 - RESULTS (photo please)", 0xFFFF, 3);
+    for (int i = 0; i < TRIALS; i++) {
+        const trial_t *t = &s_r.t[i];
+        int y = 84 + i * 96;
+        bool good = t->done && !t->err_yuv && !t->yuv.missed && t->yuv.fps10 > 400;
+        lx_text(&c, 24, y, names[i], good ? LX_RGB(80, 255, 80) : LX_RGB(255, 90, 90), 2);
+        if (!t->done) {
+            snprintf(line, sizeof(line), t->started ? "NOT FINISHED, reset reason %d" : "NOT RUN", t->reason);
+            lx_text(&c, 300, y, line, 0xFFFF, 2);
+            continue;
+        }
+        snprintf(line, sizeof(line), "YUV err %x  %u.%u/s  miss %u  fifo %u", t->err_yuv, t->yuv.fps10 / 10,
+                 t->yuv.fps10 % 10, t->yuv.missed, t->yuv.fifo);
+        lx_text(&c, 300, y, line, 0xFFFF, 2);
+        if (i < 2) continue;
+        snprintf(line, sizeof(line), "RGB err %x  %u.%u/s  miss %u  fifo %u", t->err_back, t->back.fps10 / 10,
+                 t->back.fps10 % 10, t->back.missed, t->back.fifo);
+        lx_text(&c, 300, y + 32, line, 0xFFFF, 2);
+        snprintf(line, sizeof(line), "JPEG %u us  order %d", (unsigned)t->jpeg_us, t->order);
+        lx_text(&c, 300, y + 60, line, LX_RGB(150, 150, 150), 1);
     }
-    esp_err_t e = board_panel_switch(true, order);
-    SAY("switch to YUV, order %d: %s", order, esp_err_to_name(e));
-    show(2, 3);
+    show(1, 40000);
+}
 
-    tp_draw_565(bsp_display_fb(0), W, H, 4);
-    e = board_panel_switch(false, 0);
-    SAY("switch to RGB565: %s", esp_err_to_name(e));
-    show(0, 4);
-    SAY("done");
+void board_yuv_test(void)
+{
+    if (s_now >= TRIALS) {
+        results();
+        return;
+    }
+    trial_t *t = &s_r.t[s_now];
+    const int uyvy = LCD_YUV422_PACK_ORDER_UYVY;
+    tp_draw_uyvy((uint8_t *)bsp_display_fb(1), W, H, s_now + 1);
+    if (s_now < 2) {
+        show(1, 0);
+        board_panel_measure(&t->yuv);
+        say("YUV", 0, &t->yuv);
+        vTaskDelay(pdMS_TO_TICKS(4000));
+    } else {
+        int how = s_now - 2 + PANEL_SWITCH_PATTERN;
+        t->order = decode(bsp_display_fb(2), &t->jpeg_us);
+        t->err_yuv = board_panel_switch(true, uyvy, how);
+        show(1, 0);
+        board_panel_measure(&t->yuv);
+        say("YUV", t->err_yuv, &t->yuv);
+        vTaskDelay(pdMS_TO_TICKS(4000));
+        if (t->order >= 0) {            /* the engine's picture, without squares */
+            bsp_display_backlight(0);
+            board_panel_order(t->order);
+            show(2, 4000);
+        }
+        tp_draw_565(bsp_display_fb(0), W, H, s_now + 1);
+        t->err_back = board_panel_switch(false, 0, how);
+        show(0, 0);
+        board_panel_measure(&t->back);
+        say("RGB", t->err_back, &t->back);
+        vTaskDelay(pdMS_TO_TICKS(1500));
+    }
+    t->done = 1;
+    store();
+    bsp_display_backlight(0);
+    esp_restart();
 }
