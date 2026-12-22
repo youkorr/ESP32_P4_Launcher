@@ -1,4 +1,4 @@
-name: 0.52.1 RX6 + three framebuffers + turned bands - Tab5 V1
+name: 0.52.1 RX6 + pictures straight into the turned panel - Tab5 V1
 on:
   push:
     branches: [test/0521-tab5]
@@ -20,7 +20,7 @@ jobs:
       BOARD: ${{ matrix.board }}
       PROFILE: ${{ matrix.profile }}
       TURN: ${{ matrix.turn }}
-      VERSION: 0.52.1-${{ matrix.profile }}.tab2.r${{ matrix.turn }}
+      VERSION: 0.52.1-${{ matrix.profile }}.tab3.r${{ matrix.turn }}
     steps:
       - uses: actions/checkout@v4
         with:
@@ -107,15 +107,15 @@ jobs:
           pattern: launcher-0521-*
           path: /tmp/fw
       - run: |
-          mkdir USB18
+          mkdir USB19
           for dir in /tmp/fw/launcher-0521-*; do
             (cd "$dir" && sha256sum -c SHA256SUMS)
-            cp "$dir"/*_full.bin USB18/
+            cp "$dir"/*_full.bin USB19/
           done
-          cd USB18
+          cd USB19
           test "$(ls *.bin | wc -l)" = 1
-          for f in *.bin; do mv "$f" "${f%_full.bin}_tab2_full.bin"; done
+          for f in *.bin; do mv "$f" "${f%_full.bin}_tab3_full.bin"; done
           sha256sum *.bin > SHA256SUMS
           git add -f *.bin SHA256SUMS
-          git -c user.name=github-actions -c user.email=github-actions[bot]@users.noreply.github.com commit -m '0.52.1 RX6 test, Tab5 V1 image, brownout 2.42 V [skip ci]'
+          git -c user.name=github-actions -c user.email=github-actions[bot]@users.noreply.github.com commit -m '0.52.1 RX6 test, Tab5 V1 image, panel surfaces [skip ci]'
           git push origin HEAD:refs/heads/test/0521-tab5

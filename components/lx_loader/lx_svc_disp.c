@@ -34,7 +34,9 @@ static void disp_info(papp_disp_info_t *out)
     lx_comp_display_size(&w, &h);
     *out = (papp_disp_info_t){ .width = w, .height = h, .refresh_hz = 60,
                                .panel_rot = (uint8_t)((bsp_info()->display_rot / 90) & 3),
-                               .caps = lx_comp_panel_surfaces() ? PAPP_DISP_CAP_PANEL : 0 };
+                               .caps = !lx_comp_panel_surfaces() ? 0 :
+                                       bsp_info()->display_rot % 180 ? PAPP_DISP_CAP_PANEL_TURNED :
+                                                                       PAPP_DISP_CAP_PANEL };
     SVC_LEAVE();
 }
 

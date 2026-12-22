@@ -290,6 +290,11 @@ typedef struct {
 
 /* v6: surfaces with PAPP_SURF_PANEL can be made (three framebuffers, panel turned 0 or 180) */
 #define PAPP_DISP_CAP_PANEL  (1u << 0)
+/* The same on a panel turned 90 or 270: the surface is height x width of papp_disp_info (the panel's own
+ * upright size), and the app draws the picture turned by panel_rot quarter turns counter-clockwise.
+ * touch_read still gives display coordinates. A bit of its own: apps that know only the one above go on
+ * with an ordinary surface. */
+#define PAPP_DISP_CAP_PANEL_TURNED (1u << 1)
 
 typedef struct {
     uint16_t width, height;

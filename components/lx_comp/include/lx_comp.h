@@ -41,7 +41,8 @@ void lx_comp_display_size(int *w, int *h);
 lx_surface_t *lx_comp_surface_create(int w, int h, lx_scale_t scale, int buffers);
 /* LX_SURF_PANEL: the surface is the panel itself when lx_comp_panel_surfaces() and w x h is the panel's
  * size: lock() hands out a free framebuffer, the app draws in the panel's orientation and present() flips
- * to it with no PPA copy. Otherwise an ordinary surface. */
+ * to it with no PPA copy. Otherwise an ordinary surface. On a panel turned 90 or 270 w x h is upright, and
+ * touch_read keeps giving landscape display coordinates. */
 #define LX_SURF_PANEL (1u << 0)
 lx_surface_t *lx_comp_surface_create_ex(int w, int h, lx_scale_t scale, int buffers, uint32_t flags);
 bool          lx_comp_panel_surfaces(void);

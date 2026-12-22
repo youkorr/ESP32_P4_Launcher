@@ -373,12 +373,11 @@ static void wait_idle(void)
     xSemaphoreGive(s_idle);
 }
 
-/* Panel surfaces: three framebuffers (one on the panel, one waiting for its flip, one being drawn),
- * the present worker, and a panel the PPA would only turn by 0 or 180 degrees. */
+/* Panel surfaces: three framebuffers (one on the panel, one waiting for its flip, one being drawn) and
+ * the present worker. On a panel turned by a quarter the surface is upright: the panel's own w x h. */
 bool lx_comp_panel_surfaces(void)
 {
-    int rot = bsp_info()->display_rot;
-    return s_lock && s_idle && bsp_display_fb_count() == MAX_FBS && (rot == 0 || rot == 180);
+    return s_lock && s_idle && bsp_display_fb_count() == MAX_FBS;
 }
 
 static esp_err_t present_job(lx_surface_t *s, const void *src);
@@ -1386,6 +1385,10 @@ int lx_comp_touch_read(lx_surface_t *s, bsp_touch_point_t *pts, int max)
         int x = raw[i].x - s->dst.x, y = raw[i].y - s->dst.y;
         if (x < 0 || y < 0 || x >= s->dst.w || y >= s->dst.h) continue;
         pts[out] = raw[i];
+        if (s->panel) {                 /* display coordinates, whichever way the panel is mounted */
+            out++;
+            continue;
+        }
         pts[out].x = x * s->w / s->dst.w;
         pts[out].y = y * s->h / s->dst.h;
         out++;
