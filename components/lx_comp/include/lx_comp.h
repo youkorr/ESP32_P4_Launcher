@@ -51,6 +51,11 @@ uint16_t     *lx_comp_lock(lx_surface_t *s, int *stride_px);
 /* p inside a buffer of the app's surface: the bytes from p to the end of that buffer, which has
  * hidden rows past the picture, and in *visible to the end of the picture itself. 0 otherwise. */
 size_t        lx_comp_buffer_room(const void *p, size_t *visible);
+/* A panel surface on a board with bsp_display_yuv: whether a whole picture of bytes at p may be written in
+ * YUV 4:2:2 (as the JPEG engine does), and what p holds now. The present switches the panel over to what the
+ * picture is, and any launcher screen switches it back to RGB565. */
+bool          lx_comp_yuv_target(const void *p, size_t bytes);
+void          lx_comp_set_yuv(const void *p, bool yuv);
 esp_err_t     lx_comp_present(lx_surface_t *s);
 esp_err_t     lx_comp_present_ext(lx_surface_t *s, const void *pixels);   /* surface-sized RGB565, no copy */
 lx_rect_t     lx_comp_surface_rect(const lx_surface_t *s);

@@ -1,4 +1,4 @@
-name: 0.52.0 RX6 + three framebuffers + YUV panel test - Waveshare 7B
+name: 0.52.0 RX6 + three framebuffers + YUV pictures - Waveshare 7B
 on:
   push:
     branches: [test/052-rx6-yuv]
@@ -18,7 +18,7 @@ jobs:
     env:
       BOARD: ${{ matrix.board }}
       PROFILE: ${{ matrix.profile }}
-      VERSION: 0.52.0-${{ matrix.profile }}.yuv4
+      VERSION: 0.52.0-${{ matrix.profile }}.yuv5
     steps:
       - uses: actions/checkout@v4
         with:
@@ -101,15 +101,15 @@ jobs:
           pattern: launcher-052-*
           path: /tmp/fw
       - run: |
-          mkdir USB15
+          mkdir USB16
           for dir in /tmp/fw/launcher-052-*; do
             (cd "$dir" && sha256sum -c SHA256SUMS)
-            cp "$dir"/*_full.bin USB15/
+            cp "$dir"/*_full.bin USB16/
           done
-          cd USB15
+          cd USB16
           test "$(ls *.bin | wc -l)" = 1
-          for f in *.bin; do mv "$f" "${f%_full.bin}_yuv4_full.bin"; done
+          for f in *.bin; do mv "$f" "${f%_full.bin}_yuv5_full.bin"; done
           sha256sum *.bin > SHA256SUMS
           git add -f *.bin SHA256SUMS
-          git -c user.name=github-actions -c user.email=github-actions[bot]@users.noreply.github.com commit -m '0.52.0 RX6 + YUV panel test, 7B image [skip ci]'
+          git -c user.name=github-actions -c user.email=github-actions[bot]@users.noreply.github.com commit -m '0.52.0 RX6 + YUV pictures, 7B image [skip ci]'
           git push origin HEAD:refs/heads/test/052-rx6-yuv

@@ -13,6 +13,7 @@
 #include "lx_app.h"
 #include "lx_common.h"
 #include "bsp.h"
+#include "lx_comp.h"
 #include "lx_input.h"
 #include "lx_net.h"
 #include "lx_usbdisk.h"
@@ -683,7 +684,16 @@ static void h_shot(uint16_t seq, const uint8_t *p, uint32_t len)
     if (off == 0) {
         if (!s_shot) s_shot = heap_caps_malloc(pixels * 2 + (pixels / 0x7FFF + 1) * 2 + 64, MALLOC_CAP_SPIRAM);
         if (!s_shot) { reply_err(DL_SHOT, seq, "no memory for snapshot"); return; }
-        s_shot_len = rle16(bsp_display_fb(bsp_display_visible()), pixels, s_shot);
+        uint16_t *rgb = heap_caps_malloc(pixels * 2, MALLOC_CAP_SPIRAM);    /* the panel may be in YUV */
+        if (!rgb) {
+            heap_caps_free(s_shot);
+            s_shot = NULL;
+            reply_err(DL_SHOT, seq, "no memory for snapshot");
+            return;
+        }
+        lx_comp_copy_visible(rgb);
+        s_shot_len = rle16(rgb, pixels, s_shot);
+        heap_caps_free(rgb);
     }
     if (!s_shot) { reply_err(DL_SHOT, seq, "no snapshot; request offset 0 first"); return; }
 

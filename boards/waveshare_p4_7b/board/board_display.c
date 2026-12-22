@@ -13,7 +13,7 @@
 #include "esp_check.h"
 #include "esp_cache.h"
 #include "esp_ldo_regulator.h"
-#include "esp_timer.h"
+#include "esp_system.h"
 #include "esp_lcd_mipi_dsi.h"
 #include "esp_lcd_panel_io.h"
 #include "esp_lcd_panel_ops.h"
@@ -41,13 +41,11 @@ static int s_visible;
 static volatile bool s_flip_pending, s_scan_off;
 static int s_backlight = 100;
 static SemaphoreHandle_t s_vsync;
-static volatile uint32_t s_frames;
 
 static bool IRAM_ATTR on_refresh_done(esp_lcd_panel_handle_t panel, esp_lcd_dpi_panel_event_data_t *edata,
                                       void *user_ctx)
 {
     BaseType_t woken = pdFALSE;
-    s_frames++;
     xSemaphoreGiveFromISR(s_vsync, &woken);
     return woken == pdTRUE;
 }
@@ -96,7 +94,11 @@ static esp_err_t panel_new(bool yuv)
         },
     };
     ESP_RETURN_ON_ERROR(esp_lcd_new_panel_dpi(s_bus, &dpi_cfg, &s_panel), TAG, "DPI panel");
-    if (yuv) board_panel_order(LCD_YUV422_PACK_ORDER_UYVY);
+    if (yuv) {                                      /* as the JPEG engine writes them, 0-255 */
+        dsi_brg_dev_t *b = MIPI_DSI_LL_GET_BRG(0);
+        mipi_dsi_brg_ll_set_yuv422_pack_order(b, LCD_YUV422_PACK_ORDER_UYVY);
+        mipi_dsi_brg_ll_set_yuv_convert_std(b, LCD_YUV_CONV_STD_BT601);
+    }
     return ESP_OK;
 }
 
@@ -121,15 +123,30 @@ static esp_err_t panel_colmod(bool yuv)
     return esp_lcd_panel_io_tx_param(s_io, 0x3A, &v, 1);
 }
 
-void board_panel_order(int order)
+/* The start of esp_lcd 5.5.6's struct esp_lcd_dpi_panel_t: its frame buffers and its DMA channel */
+struct dpi_head {
+    esp_lcd_panel_t base;
+    esp_lcd_dsi_bus_handle_t bus;
+    uint8_t virtual_channel, cur_fb_index, num_fbs;
+    uint8_t *fbs[3];
+    uint32_t h_pixels, v_pixels;
+    size_t fb_size, bits_per_pixel;
+    lcd_color_format_t in, out;
+    dw_gdma_channel_handle_t dma_chan;
+};
+
+static struct dpi_head *panel_head(void)
 {
-    dsi_brg_dev_t *b = MIPI_DSI_LL_GET_BRG(0);
-    mipi_dsi_brg_ll_set_yuv422_pack_order(b, order);
-    mipi_dsi_brg_ll_set_yuv_convert_std(b, LCD_YUV_CONV_STD_BT601);
+    struct dpi_head *p = (struct dpi_head *)s_panel;
+    bool ok = p && p->bus == s_bus && p->num_fbs == NUM_FBS && p->h_pixels == BOARD_LCD_H_RES &&
+              p->v_pixels == BOARD_LCD_V_RES && p->bits_per_pixel == 16 &&
+              p->fb_size == BOARD_LCD_H_RES * BOARD_LCD_V_RES * 2 && p->dma_chan;
+    return ok ? p : NULL;
 }
 
-/* Bus, panel and first frames, as at power-on; the display-on command is left to the caller */
-static esp_err_t display_up(bool yuv)
+/* Bus, panel and first frames, as at power-on; the display-on command is left to the caller.
+ * keep: the frame buffers to go on with, instead of the driver's new ones. */
+static esp_err_t display_up(bool yuv, uint8_t *const keep[NUM_FBS])
 {
     esp_lcd_dsi_bus_config_t bus_cfg = {
         .bus_id = 0,
@@ -141,6 +158,14 @@ static esp_err_t display_up(bool yuv)
     esp_lcd_dbi_io_config_t dbi_cfg = { .virtual_channel = 0, .lcd_cmd_bits = 8, .lcd_param_bits = 8 };
     ESP_RETURN_ON_ERROR(esp_lcd_new_panel_io_dbi(s_bus, &dbi_cfg, &s_io), TAG, "DBI io");
     ESP_RETURN_ON_ERROR(panel_new(yuv), TAG, "DPI panel");
+    if (keep) {
+        struct dpi_head *p = panel_head();
+        ESP_RETURN_ON_FALSE(p, ESP_ERR_NOT_SUPPORTED, TAG, "another esp_lcd");
+        for (int i = 0; i < NUM_FBS; i++) {
+            free(p->fbs[i]);
+            p->fbs[i] = keep[i];
+        }
+    }
 
     gpio_config_t rst = { .pin_bit_mask = 1ULL << BOARD_LCD_RST, .mode = GPIO_MODE_OUTPUT };
     ESP_RETURN_ON_ERROR(gpio_config(&rst), TAG, "LCD reset");
@@ -163,112 +188,9 @@ static esp_err_t display_up(bool yuv)
     return panel_start();
 }
 
-static void formats(bool yuv, int order)
-{
-    lcd_color_format_t out = yuv ? LCD_COLOR_FMT_RGB888 : LCD_COLOR_FMT_RGB565;
-    dsi_brg_dev_t *b = MIPI_DSI_LL_GET_BRG(0);
-    /* On chips before v3 the input and output calls share a field: output last */
-    mipi_dsi_brg_ll_set_input_color_format(b, yuv ? LCD_COLOR_FMT_YUV422 : LCD_COLOR_FMT_RGB565);
-    mipi_dsi_brg_ll_set_output_color_format(b, out, 0);
-    if (yuv) board_panel_order(order);
-    mipi_dsi_host_ll_dpi_set_color_coding(MIPI_DSI_LL_GET_HOST(0), out, 0);
-}
-
-/* The start of esp_lcd 5.5.6's struct esp_lcd_dpi_panel_t, for its DMA channel */
-struct dpi_head {
-    esp_lcd_panel_t base;
-    esp_lcd_dsi_bus_handle_t bus;
-    uint8_t virtual_channel, cur_fb_index, num_fbs;
-    uint8_t *fbs[3];
-    uint32_t h_pixels, v_pixels;
-    size_t fb_size, bits_per_pixel;
-    lcd_color_format_t in, out;
-    dw_gdma_channel_handle_t dma_chan;
-};
-
-static dw_gdma_channel_handle_t panel_dma(void)
-{
-    const struct dpi_head *p = (const struct dpi_head *)s_panel;
-    bool ok = p->bus == s_bus && p->num_fbs == NUM_FBS && p->fbs[0] == (uint8_t *)s_fbs[0] &&
-              p->h_pixels == BOARD_LCD_H_RES && p->v_pixels == BOARD_LCD_V_RES && p->bits_per_pixel == 16;
-    return ok ? p->dma_chan : NULL;
-}
-
-/* The frame DMA must not run when its panel goes: esp_lcd 5.5 frees the channel without stopping it.
- * Twice: its end-of-frame interrupt may have started it again meanwhile. */
-static esp_err_t dma_stop(void)
-{
-    dw_gdma_channel_handle_t dma = panel_dma();
-    ESP_RETURN_ON_FALSE(dma, ESP_ERR_NOT_SUPPORTED, TAG, "another esp_lcd");
-    dw_gdma_channel_abort(dma);
-    vTaskDelay(pdMS_TO_TICKS(2));
-    dw_gdma_channel_abort(dma);
-    return ESP_OK;
-}
-
-static void panel_del(void)
-{
-    esp_lcd_panel_del(s_panel);
-    s_panel = NULL;
-    memset(s_fbs, 0, sizeof(s_fbs));
-}
-
-/* The frame buffers are new ones after PANEL_SWITCH_FULL and _PANEL. Backlight left off. */
-esp_err_t board_panel_switch(bool yuv, int how, int *left)
-{
-    dsi_brg_dev_t *b = MIPI_DSI_LL_GET_BRG(0);
-    dsi_host_dev_t *h = MIPI_DSI_LL_GET_HOST(0);
-    bsp_display_backlight(0);
-    bsp_display_wait_vsync(100);
-    mipi_dsi_brg_ll_enable_interrupt(b, MIPI_DSI_BRG_LL_EVENT_UNDERRUN, false);
-    ESP_RETURN_ON_ERROR(dma_stop(), TAG, "DMA");
-    if (how == PANEL_SWITCH_DRAIN) vTaskDelay(pdMS_TO_TICKS(40));       /* the panel takes what the bridge still holds */
-    *left = mipi_dsi_brg_ll_get_fifo_depth(b);
-    mipi_dsi_brg_ll_enable_dpi_output(b, false);
-    mipi_dsi_brg_ll_update_dpi_config(b);
-    mipi_dsi_host_ll_enable_video_mode(h, false);
-
-    if (how == PANEL_SWITCH_FULL) {
-        panel_del();
-        esp_lcd_panel_io_del(s_io);
-        esp_lcd_del_dsi_bus(s_bus);
-        s_io = NULL;
-        s_bus = NULL;
-        ESP_RETURN_ON_ERROR(display_up(yuv), TAG, "display");
-        return esp_lcd_panel_io_tx_param(s_io, 0x29, NULL, 0);
-    }
-    if (how == PANEL_SWITCH_PANEL) {
-        panel_del();
-        PERIPH_RCC_ATOMIC() {
-            mipi_dsi_ll_reset_register(0);
-        }
-        ESP_RETURN_ON_ERROR(panel_colmod(yuv), TAG, "COLMOD");
-        ESP_RETURN_ON_ERROR(panel_new(yuv), TAG, "DPI panel");
-        return panel_start();
-    }
-    mipi_dsi_brg_ll_enable(b, false);
-    formats(yuv, LCD_YUV422_PACK_ORDER_UYVY);
-    ESP_RETURN_ON_ERROR(panel_colmod(yuv), TAG, "COLMOD");
-    mipi_dsi_brg_ll_set_num_pixel_bits(b, BOARD_LCD_H_RES * BOARD_LCD_V_RES * 16);
-    mipi_dsi_brg_ll_enable(b, true);
-    mipi_dsi_brg_ll_update_dpi_config(b);
-    mipi_dsi_brg_ll_clear_interrupt_status(b, MIPI_DSI_BRG_LL_EVENT_UNDERRUN);
-    return esp_lcd_panel_init(s_panel);
-}
-
-/* Frames read a second, in tenths. It does not tell whether the picture is in its place. */
-int board_panel_rate(int ms)
-{
-    uint32_t f0 = s_frames;
-    int64_t t0 = esp_timer_get_time();
-    vTaskDelay(pdMS_TO_TICKS(ms));
-    return (int)((s_frames - f0) * 10000000LL / (esp_timer_get_time() - t0));
-}
-
 esp_err_t bsp_display_init(void)
 {
     if (s_panel) return ESP_OK;
-    bool test = board_yuv_test_begin();
     backlight_init();
 
     /* MIPI D-PHY power */
@@ -278,7 +200,7 @@ esp_err_t bsp_display_init(void)
 
     s_vsync = xSemaphoreCreateBinary();
     ESP_RETURN_ON_FALSE(s_vsync, ESP_ERR_NO_MEM, TAG, "vsync");
-    ESP_RETURN_ON_ERROR(display_up(false), TAG, "panel");
+    ESP_RETURN_ON_ERROR(display_up(false, NULL), TAG, "panel");
 
     /* Black in every buffer before the backlight comes on (no white flash) */
     size_t bytes = BOARD_LCD_H_RES * BOARD_LCD_V_RES * 2;
@@ -293,18 +215,17 @@ esp_err_t bsp_display_init(void)
 
     ESP_LOGI(TAG, "EK79007 %dx%d up, %d framebuffers: %p %p %p", BOARD_LCD_H_RES, BOARD_LCD_V_RES, NUM_FBS,
              s_fbs[0], s_fbs[1], s_fbs[2]);
-    if (test) board_yuv_test();
     return ESP_OK;
 }
 
 int bsp_display_fb_count(void)
 {
-    return s_panel ? NUM_FBS : 0;
+    return s_fbs[0] ? NUM_FBS : 0;              /* also while bsp_display_yuv makes the panel again */
 }
 
 uint16_t *bsp_display_fb(int index)
 {
-    return (s_panel && index >= 0 && index < NUM_FBS) ? s_fbs[index] : NULL;
+    return index >= 0 && index < NUM_FBS ? s_fbs[index] : NULL;
 }
 
 esp_err_t bsp_display_show(int index)
@@ -374,4 +295,59 @@ esp_err_t bsp_display_scanout(bool on)
     xSemaphoreTake(s_vsync, 0);
     bsp_display_backlight(s_backlight);
     return e;
+}
+
+bool bsp_display_yuv_ok(void)
+{
+    return panel_head() != NULL;
+}
+
+/* Everything is made again, as at power-on (0.3 s): stopping and starting the DPI stream alone left pixels in
+ * the DSI bridge, and with them a shifted picture, and resetting the bridge alone left it blank. The frame
+ * buffers stay the same ones. A display that does not come back leaves only a restart. */
+esp_err_t bsp_display_yuv(bool on, int index)
+{
+    if (index < 0 || index >= NUM_FBS) return ESP_ERR_INVALID_ARG;
+    struct dpi_head *p = panel_head();
+    if (!p || s_scan_off) return ESP_ERR_NOT_SUPPORTED;
+    TickType_t t0 = xTaskGetTickCount();
+    int bl = s_backlight;
+    bsp_display_backlight(0);
+    s_backlight = bl;
+    bsp_display_wait_flip(100);
+    /* The frame DMA must not run when its panel goes: esp_lcd 5.5 frees the channel without stopping it.
+     * Twice: its end-of-frame interrupt may have started it again meanwhile. */
+    dsi_brg_dev_t *b = MIPI_DSI_LL_GET_BRG(0);
+    mipi_dsi_brg_ll_enable_interrupt(b, MIPI_DSI_BRG_LL_EVENT_UNDERRUN, false);
+    dw_gdma_channel_abort(p->dma_chan);
+    vTaskDelay(pdMS_TO_TICKS(2));
+    dw_gdma_channel_abort(p->dma_chan);
+    mipi_dsi_brg_ll_enable_dpi_output(b, false);
+    mipi_dsi_brg_ll_update_dpi_config(b);
+    mipi_dsi_host_ll_enable_video_mode(MIPI_DSI_LL_GET_HOST(0), false);
+
+    uint8_t *keep[NUM_FBS];
+    for (int i = 0; i < NUM_FBS; i++) {
+        keep[i] = p->fbs[i];
+        p->fbs[i] = NULL;                       /* not the driver's to free */
+    }
+    esp_lcd_panel_handle_t old = s_panel;
+    s_panel = NULL;
+    esp_lcd_panel_del(old);
+    esp_lcd_panel_io_del(s_io);
+    esp_lcd_del_dsi_bus(s_bus);
+    esp_err_t err = display_up(on, keep);
+    if (err == ESP_OK) err = esp_lcd_panel_io_tx_param(s_io, 0x29, NULL, 0);
+    if (err != ESP_OK) {
+        ESP_LOGE(TAG, "the display did not come back: %s, restarting", esp_err_to_name(err));
+        vTaskDelay(pdMS_TO_TICKS(100));
+        esp_restart();
+    }
+    bsp_display_show(index);
+    bsp_display_wait_flip(100);
+    vTaskDelay(pdMS_TO_TICKS(50));              /* the panel has the picture before the light comes on */
+    bsp_display_backlight(s_backlight);
+    ESP_LOGI(TAG, "frame buffers in %s now, %lu ms", on ? "YUV 4:2:2 (24-bit panel)" : "RGB565",
+             (unsigned long)pdTICKS_TO_MS(xTaskGetTickCount() - t0));
+    return ESP_OK;
 }

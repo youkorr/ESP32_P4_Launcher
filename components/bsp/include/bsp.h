@@ -82,6 +82,12 @@ void      bsp_display_backlight(int percent);   /* 0 = off                    */
  * off, wait_flip / wait_vsync return at once / after a frame time. Optional: ESP_ERR_NOT_SUPPORTED
  * on boards that don't have it. */
 esp_err_t bsp_display_scanout(bool on);
+/* Frame buffers in YUV 4:2:2 instead of RGB565 (U Y V Y in memory, BT.601, 0-255: what the JPEG engine writes):
+ * the same 2 bytes a pixel with 8 bits of luma, so dark gradients show no rings. Switches the panel over, with
+ * the backlight off (0.3 s), to frame buffer index, which must already hold a picture of that kind; the frame
+ * buffers stay where they are. Optional: _ok says whether the board has it. */
+bool      bsp_display_yuv_ok(void);
+esp_err_t bsp_display_yuv(bool on, int index);
 
 /* ── Touch ─────────────────────────────────────────────────────────────────
  * Points are reported in landscape coordinates (the same frame lx_canvas and

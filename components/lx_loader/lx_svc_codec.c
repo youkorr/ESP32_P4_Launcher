@@ -138,10 +138,12 @@ static int codc_jpeg_decode(const void *jpg, size_t len, uint16_t *out, int stri
     size_t need = (size_t)pw * ph * 2, visible = 0;
     size_t room = ((uintptr_t)out & (LX_CACHE_LINE - 1)) == 0 && stride == w && w == pw ? lx_comp_buffer_room(out, &visible) : 0;
     bool direct = room >= need && (ph == h || visible <= (size_t)stride * h * 2) && (need & (LX_CACHE_LINE - 1)) == 0;
+    /* A whole 4:2:2 picture for the panel itself: left in YUV, 8 bits of luma instead of RGB565's 5 or 6 */
+    bool yuv = direct && pi.sample_method == JPEG_DOWN_SAMPLING_YUV422 && lx_comp_yuv_target(out, need);
     if (e == ESP_OK && !direct && !grow(&s_out, &s_out_size, need, false, false)) e = ESP_ERR_NO_MEM;
     if (e == ESP_OK) {
         jpeg_decode_cfg_t cfg = {
-            .output_format = JPEG_DECODE_OUT_FORMAT_RGB565,
+            .output_format = yuv ? JPEG_DECODE_OUT_FORMAT_YUV422 : JPEG_DECODE_OUT_FORMAT_RGB565,
             .rgb_order = JPEG_DEC_RGB_ELEMENT_ORDER_BGR,        /* little-endian RGB565, as the display */
             .conv_std = JPEG_YUV_RGB_CONV_STD_BT601,
         };
@@ -153,12 +155,14 @@ static int codc_jpeg_decode(const void *jpg, size_t len, uint16_t *out, int stri
                 if (!s_jt.direct_err) ESP_LOGW(TAG, "jpeg: decoding into the app's buffer: %s, copying instead",
                                                esp_err_to_name(e));
                 s_jt.direct_err = e;
-                direct = false;
+                direct = yuv = false;
+                cfg.output_format = JPEG_DECODE_OUT_FORMAT_RGB565;
                 e = grow(&s_out, &s_out_size, need, false, false) ? ESP_OK : ESP_ERR_NO_MEM;
             }
         }
         if (e == ESP_OK && !direct) e = jpeg_decoder_process(s_dec, &cfg, jpg, len, s_out, s_out_size, &got);
         s_jt.engine_us += esp_timer_get_time() - t0;
+        lx_comp_set_yuv(out, yuv && e == ESP_OK);
     }
     if (e == ESP_OK) {
         int64_t t1 = esp_timer_get_time();
@@ -174,11 +178,11 @@ static int codc_jpeg_decode(const void *jpg, size_t len, uint16_t *out, int stri
         if (!s_jt.since) s_jt.since = t2;
         if (t2 - s_jt.since >= 2000000) {
             ESP_LOGI(TAG, "jpeg: %u decodes in 2 s, %u px each, engine %.1f ms, copy %.1f ms (%u straight into "
-                     "the app's buffer, %u copied), %s %dx%d, out %p stride %d",
+                     "the app's buffer, %u copied), %s%s %dx%d, out %p stride %d",
                      (unsigned)s_jt.n, (unsigned)(s_jt.px / s_jt.n), s_jt.engine_us / 1000.0 / s_jt.n,
                      s_jt.copy_us / 1000.0 / s_jt.n, (unsigned)s_jt.direct, (unsigned)s_jt.cpu,
                      pi.sample_method == JPEG_DOWN_SAMPLING_YUV420 ? "4:2:0" :
-                     pi.sample_method == JPEG_DOWN_SAMPLING_YUV422 ? "4:2:2" : "4:4:4/grey",
+                     pi.sample_method == JPEG_DOWN_SAMPLING_YUV422 ? "4:2:2" : "4:4:4/grey", yuv ? " to YUV" : "",
                      w, h, (void *)out, stride);
             esp_err_t keep = s_jt.direct_err;
             memset(&s_jt, 0, sizeof s_jt);

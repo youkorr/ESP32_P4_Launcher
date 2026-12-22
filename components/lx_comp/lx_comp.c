@@ -274,6 +274,8 @@ static int s_before = -1;                 /* on the panel while the last show wa
 /* A panel surface's framebuffer handed out by lock() and not yet presented: back_fb() never gives it
  * (the HOME menu over the app draws into another one), and present() hands it to the worker. */
 static int s_panel_fb = -1;
+static bool s_fb_yuv[MAX_FBS];            /* what each framebuffer holds: YUV 4:2:2 (U Y V Y), else RGB565 */
+static bool s_scan_yuv, s_yuv_off;        /* how the panel reads them; YUV failed once: not again */
 
 /* The framebuffer to draw the next picture into. Called with s_lock. */
 static int back_fb(void)
@@ -297,6 +299,17 @@ static int back_fb(void)
 /* Show fb index; with three buffers after the flip of the one before. Called with s_lock. */
 static void show_fb(int index)
 {
+    if (s_fb_yuv[index] != s_scan_yuv) {        /* the panel follows the picture */
+        esp_err_t err = bsp_display_yuv(s_fb_yuv[index], index);
+        if (err == ESP_OK) {
+            s_scan_yuv = s_fb_yuv[index];
+            s_before = index;
+        } else {
+            ESP_LOGE(TAG, "switching the frame buffers' format: %s", esp_err_to_name(err));
+            s_yuv_off = true;                   /* the codec goes on in RGB565 */
+        }
+        return;
+    }
     if (bsp_display_fb_count() >= 3) {
         bsp_display_wait_flip(FLIP_WAIT_MS);
         s_before = bsp_display_visible();
@@ -378,7 +391,7 @@ esp_err_t lx_comp_init(void)
         /* internal stack: the PPA driver and the flip may touch flash-cache-sensitive code. Core 1: apps run
          * their main loop on core 0, and the worker's cache syncs hold interrupts off there (v1.x 7": 11 % of
          * core 0 in an emulator movie) */
-        if (xTaskCreatePinnedToCore(present_worker, "lx_present", 4096, NULL, 15, NULL, 1) == pdPASS)
+        if (xTaskCreatePinnedToCore(present_worker, "lx_present", 8192, NULL, 15, NULL, 1) == pdPASS)
             s_idle = idle;
     }
     if (!s_idle) ESP_LOGW(TAG, "no present worker: presents are synchronous");
@@ -471,6 +484,7 @@ lx_surface_t *lx_comp_surface_create_ex(int w, int h, lx_scale_t scale, int buff
         s_panel_fb = -1;
         s->cur = back_fb();
         s_panel_fb = s->cur;
+        s_fb_yuv[s->cur] = false;
         goto made;
     }
     /* Sixteen rows more than the picture, never shown: the JPEG engine writes whole 16-row blocks,
@@ -570,6 +584,31 @@ size_t lx_comp_buffer_room(const void *p, size_t *visible)
     return room;
 }
 
+/* Which framebuffer of the panel surface starts at p; -1: none */
+static int panel_index(const void *p)
+{
+    int idx = -1;
+    xSemaphoreTake(s_room_lock, portMAX_DELAY);
+    lx_surface_t *s = s_surface;
+    for (int i = 0; s && s->panel && i < s->nbuf; i++)
+        if (s->buf[i] == p) idx = i;
+    xSemaphoreGive(s_room_lock);
+    return idx;
+}
+
+bool lx_comp_yuv_target(const void *p, size_t bytes)
+{
+    const bsp_info_t *b = bsp_info();
+    return s_room_lock && p && !s_yuv_off && bytes == (size_t)b->display_w * b->display_h * 2 &&
+           bsp_display_yuv_ok() && panel_index(p) >= 0;
+}
+
+void lx_comp_set_yuv(const void *p, bool yuv)
+{
+    int i = s_room_lock && p ? panel_index(p) : -1;
+    if (i >= 0) s_fb_yuv[i] = yuv;
+}
+
 uint16_t *lx_comp_lock(lx_surface_t *s, int *stride_px)
 {
     if (!s || s != s_surface) return NULL;
@@ -587,6 +626,7 @@ uint16_t *lx_comp_lock(lx_surface_t *s, int *stride_px)
         if (s_panel_fb < 0) {                 /* not handed out since the last present */
             s->cur = back_fb();
             s_panel_fb = s->cur;
+            s_fb_yuv[s->cur] = false;
         }
         xSemaphoreGive(s_lock);
         int64_t l3 = esp_timer_get_time();
@@ -1040,7 +1080,8 @@ bool lx_comp_fps(void) { return s_fps_on; }
 
 #define CACHE_ALIGN LX_CACHE_LINE
 
-static void fps_draw(uint16_t *fb, int64_t now)
+/* yuv: grey only, a pixel there is its luma above a neutral U or V */
+static void fps_draw(uint16_t *fb, int64_t now, bool yuv)
 {
     const bsp_info_t *b = bsp_info();
     if (!s_fps_t0) { s_fps_t0 = now; s_fps_n = 0; }
@@ -1068,8 +1109,8 @@ static void fps_draw(uint16_t *fb, int64_t now)
     esp_cache_msync((void *)a0, a1 - a0, ESP_CACHE_MSYNC_FLAG_DIR_M2C);
     lx_canvas_t c;
     lx_canvas_init(&c, fb, b->display_w, b->display_h, b->display_rot);
-    lx_fill(&c, r.x, r.y, r.w, r.h, 0);
-    lx_text(&c, r.x + 4 * scale, r.y + 2 * scale, txt, LX_RGB(0x40, 0xFF, 0x40), scale);
+    lx_fill(&c, r.x, r.y, r.w, r.h, yuv ? 0x0080 : 0);
+    lx_text(&c, r.x + 4 * scale, r.y + 2 * scale, txt, yuv ? 0xFF80 : LX_RGB(0x40, 0xFF, 0x40), scale);
     esp_cache_msync((void *)a0, a1 - a0, ESP_CACHE_MSYNC_FLAG_DIR_C2M);
 }
 
@@ -1083,7 +1124,7 @@ static esp_err_t present_panel(lx_surface_t *s, const void *src)
         if (s->buf[i] == src) idx = i;
     if (idx < 0) return ESP_ERR_INVALID_ARG;
     int64_t t1 = esp_timer_get_time();
-    if (s_fps_on) fps_draw(s->buf[idx], t1);
+    if (s_fps_on) fps_draw(s->buf[idx], t1, s_fb_yuv[idx]);
     show_fb(idx);                            /* waits for the flip of the one before */
     s->t_wait += esp_timer_get_time() - t1;
     if (s->frames++ == 0) s->t_first = t1;
@@ -1141,7 +1182,8 @@ static esp_err_t present_job(lx_surface_t *s, const void *src)
     }
     int64_t t1 = esp_timer_get_time();
     if (err == ESP_OK) {
-        if (s_fps_on) fps_draw(fb, t1);
+        s_fb_yuv[back] = false;
+        if (s_fps_on) fps_draw(fb, t1, false);
         int64_t t_s = esp_timer_get_time();
         show_fb(back);                       /* three buffers: waits for the flip before */
         s->t_wait += esp_timer_get_time() - t_s;
@@ -1202,7 +1244,10 @@ static esp_err_t present_pixels(lx_surface_t *s, const void *pixels)
             s->cur = back_fb();
             s_panel_fb = s->cur;
         }
-        if (pixels) memcpy(s->buf[s->cur], pixels, (size_t)s->w * s->h * 2);   /* the flip writes it back */
+        if (pixels) {
+            memcpy(s->buf[s->cur], pixels, (size_t)s->w * s->h * 2);   /* the flip writes it back */
+            s_fb_yuv[s->cur] = false;
+        }
         s_panel_fb = -1;
         s_job.s = s;
         s_job.src = s->buf[s->cur];
@@ -1282,6 +1327,7 @@ esp_err_t lx_comp_launcher_present(const uint16_t *frame)
     esp_err_t err = ppa_do_scale_rotate_mirror(s_srm, &op);
     if (err == ESP_OK) {
         s_fb_clean[back] = false;
+        s_fb_yuv[back] = false;
         show_fb(back);
     } else {
         ESP_LOGE(TAG, "launcher present: PPA SRM failed: %s", esp_err_to_name(err));
@@ -1318,6 +1364,7 @@ static uint16_t *launcher_begin(bool over_app)
     int back = back_fb();
     s_launcher_back = back;
     s_fb_clean[back] = false;           /* the app's next present redraws the letterbox */
+    s_fb_yuv[back] = false;
     return bsp_display_fb(back);
 }
 
@@ -1331,8 +1378,30 @@ uint16_t *lx_comp_takeover_begin(void)
     return launcher_begin(true);
 }
 
+/* n pixels of a YUV framebuffer (BT.601, 0-255) as RGB565 */
+static __attribute__((optimize("O2"))) void yuv_rgb565(uint16_t *dst, const uint8_t *s, size_t n)
+{
+    for (size_t i = 0; i + 1 < n; i += 2, s += 4) {
+        int u = s[0] - 128, v = s[2] - 128;
+        int dr = 359 * v, dg = -88 * u - 183 * v, db = 454 * u;
+        for (int k = 0; k < 2; k++) {
+            int y = (s[1 + 2 * k] << 8) + 128;
+            int r = (y + dr) >> 8, g = (y + dg) >> 8, b = (y + db) >> 8;
+            r = r < 0 ? 0 : r > 255 ? 255 : r;
+            g = g < 0 ? 0 : g > 255 ? 255 : g;
+            b = b < 0 ? 0 : b > 255 ? 255 : b;
+            dst[i + k] = (uint16_t)((r >> 3) << 11 | (g >> 2) << 5 | b >> 3);
+        }
+    }
+}
+
 void lx_comp_copy_visible(uint16_t *dst)
 {
+    if (s_scan_yuv) {
+        const bsp_info_t *bi = bsp_info();
+        yuv_rgb565(dst, (const uint8_t *)bsp_display_fb(bsp_display_visible()), (size_t)bi->display_w * bi->display_h);
+        return;
+    }
     const bsp_info_t *b = bsp_info();
     size_t bytes = (size_t)b->display_w * b->display_h * 2;
     uint16_t *src = bsp_display_fb(bsp_display_visible());
@@ -1374,6 +1443,11 @@ esp_err_t lx_comp_screenshot(char *path, size_t len)
     fwrite("BM", 1, 2, f);
     fwrite(hdr, 4, 16, f);
     const uint16_t *px = bsp_display_fb(bsp_display_visible());
+    uint16_t *rgb = s_scan_yuv ? heap_caps_malloc((size_t)pw * ph * 2, MALLOC_CAP_SPIRAM) : NULL;
+    if (rgb) {
+        lx_comp_copy_visible(rgb);
+        px = rgb;
+    }
     for (int y = h - 1; y >= 0; y--) {
         for (int x = 0; x < w; x++) {
             row[x] = rot == 270 ? px[x * pw + (h - 1 - y)] : rot == 90 ? px[(w - 1 - x) * pw + y] :
@@ -1383,6 +1457,7 @@ esp_err_t lx_comp_screenshot(char *path, size_t len)
     }
     fclose(f);
     free(row);
+    heap_caps_free(rgb);
     ESP_LOGI(TAG, "saved %s", name);
     if (path) snprintf(path, len, "%s", name);
     return ESP_OK;
