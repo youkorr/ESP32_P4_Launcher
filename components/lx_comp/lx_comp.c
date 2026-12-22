@@ -106,6 +106,7 @@ static bool strip_init(void)
  * bands add up to the plain copy's rows. Anything this cannot take is the plain copy. */
 #define BAND_ROWS_MAX 32
 #define BAND_ROWS_MIN 16
+#define BAND_BYTES_MAX (56 * 1024)         /* each of the two: apps, SD and Wi-Fi need internal RAM too */
 #define BAND_WAIT_MS  100
 static uint8_t *s_band[2];
 static size_t s_band_bytes;
@@ -176,7 +177,7 @@ static bool band_setup(int w)
     size_t line = (size_t)w * 2;
     for (int rows = BAND_ROWS_MAX; rows >= BAND_ROWS_MIN; rows /= 2) {
         size_t bytes = line * rows;
-        if (bytes % LX_CACHE_LINE) continue;
+        if (bytes % LX_CACHE_LINE || (bytes > BAND_BYTES_MAX && rows > BAND_ROWS_MIN)) continue;
         s_band[0] = heap_caps_aligned_alloc(LX_CACHE_LINE, bytes, MALLOC_CAP_INTERNAL | MALLOC_CAP_DMA);
         s_band[1] = s_band[0] ? heap_caps_aligned_alloc(LX_CACHE_LINE, bytes, MALLOC_CAP_INTERNAL | MALLOC_CAP_DMA) : NULL;
         if (s_band[1]) {
@@ -200,13 +201,16 @@ static esp_err_t scale_banded(lx_surface_t *s, const uint8_t *src, const ppa_srm
 {
     int qx = (int)(s->sx * PPA_SCALE_Q + 0.5f), qy = (int)(s->sy * PPA_SCALE_Q + 0.5f);
     ppa_srm_rotation_angle_t rot = whole->rotation_angle;
-    if ((rot != PPA_SRM_ROTATION_ANGLE_0 && rot != PPA_SRM_ROTATION_ANGLE_180) || !esp_ptr_external_ram(src) ||
+    /* a quarter turn: a band of rows lands as a band of columns */
+    bool side = rot == PPA_SRM_ROTATION_ANGLE_90 || rot == PPA_SRM_ROTATION_ANGLE_270;
+    bool back = rot == PPA_SRM_ROTATION_ANGLE_180 || rot == PPA_SRM_ROTATION_ANGLE_270;    /* the last band first */
+    if (!esp_ptr_external_ram(src) ||
         ((uintptr_t)src % LX_CACHE_LINE) || !band_setup(s->w))
         return ESP_ERR_NOT_SUPPORTED;
     int n = s_band_rows, h = s->h, bands = h / n, full = bands * n;
     if (bands < 2 || !band_safe(s->w, n, qx, qy) || (full < h && !band_safe(s->w, h - full, qx, qy)))
         return ESP_ERR_NOT_SUPPORTED;
-    int sh = scaled(qy, h), oy = whole->out.block_offset_y;
+    int sh = scaled(qy, h), o = side ? whole->out.block_offset_x : whole->out.block_offset_y;
     size_t line = (size_t)s->w * 2;
 
     ppa_srm_oper_config_t op = *whole;
@@ -235,7 +239,9 @@ static esp_err_t scale_banded(lx_surface_t *s, const uint8_t *src, const ppa_srm
         op.in.buffer = s_band[i & 1];
         op.in.pic_h = op.in.block_h = n;
         op.in.block_offset_y = 0;
-        op.out.block_offset_y = rot == PPA_SRM_ROTATION_ANGLE_180 ? oy + sh - o1 : oy + o0;
+        int at = back ? o + sh - o1 : o + o0;
+        if (side) op.out.block_offset_x = at;
+        else op.out.block_offset_y = at;
         err = ppa_do_scale_rotate_mirror(s_srm_strip, &op);
         if (err != ESP_OK) break;
         busy = true;
@@ -254,11 +260,44 @@ static esp_err_t scale_banded(lx_surface_t *s, const uint8_t *src, const ppa_srm
         op = *whole;
         op.in.block_offset_y = full;
         op.in.block_h = h - full;
-        op.out.block_offset_y = rot == PPA_SRM_ROTATION_ANGLE_180 ? oy : oy + scaled(qy, full);
+        int at = back ? o : o + scaled(qy, full);
+        if (side) op.out.block_offset_x = at;
+        else op.out.block_offset_y = at;
         err = ppa_do_scale_rotate_mirror(s_srm, &op);
     }
     if (err != ESP_OK) ESP_LOGW(TAG, "bands: %s, plain copy%s", esp_err_to_name(err), s_band_broken ? "; bands off" : "");
     return err == ESP_OK ? ESP_OK : ESP_FAIL;
+}
+
+/* Bands or the plain copy on a panel turned by a quarter: the driver drops whole rows of the output from the
+ * cache for every band, and there each band touches all of them, so which one is faster is not known. Both
+ * copy TRIAL pictures in turn, then the faster one goes on for this picture size. */
+#define TRIAL 40
+static struct { const lx_surface_t *s; int n[2]; int64_t t[2]; bool done, bands; } s_trial;
+
+static bool trial_bands(const lx_surface_t *s, uint32_t frame)
+{
+    int rot = bsp_info()->display_rot;
+    if (rot != 90 && rot != 270) return true;
+    if (s_trial.s != s || frame == 0) {
+        memset(&s_trial, 0, sizeof(s_trial));
+        s_trial.s = s;
+    }
+    return s_trial.done ? s_trial.bands : frame & 1;
+}
+
+static void trial_time(const lx_surface_t *s, bool banded, int64_t us)
+{
+    if (s_trial.s != s || s_trial.done) return;
+    s_trial.t[banded] += us;
+    s_trial.n[banded]++;
+    if (s_trial.n[0] + s_trial.n[1] < 2 * TRIAL) return;
+    s_trial.done = true;
+    s_trial.bands = s_trial.n[1] && s_trial.t[1] / s_trial.n[1] < s_trial.t[0] / (s_trial.n[0] ? s_trial.n[0] : 1);
+    ESP_LOGI(TAG, "copy trial: plain %.1f ms, bands of %d rows %.1f ms (%d pictures): %s",
+             s_trial.n[0] ? s_trial.t[0] / 1000.0 / s_trial.n[0] : 0.0, s_band_rows,
+             s_trial.n[1] ? s_trial.t[1] / 1000.0 / s_trial.n[1] : 0.0, s_trial.n[1],
+             s_trial.bands ? "bands" : "plain");
 }
 
 static lx_surface_t *s_surface;           /* v1: one surface at a time */
@@ -1174,14 +1213,16 @@ static esp_err_t present_job(lx_surface_t *s, const void *src)
         .mode = PPA_TRANS_MODE_BLOCKING,
     };
     int64_t t0 = esp_timer_get_time();
-    esp_err_t err = scale_banded(s, src, &op);
-    if (err == ESP_OK) s_banded++;
+    esp_err_t err = trial_bands(s, s->frames) ? scale_banded(s, src, &op) : ESP_ERR_NOT_SUPPORTED;
+    bool banded = err == ESP_OK;
+    if (banded) s_banded++;
     else {
         err = ppa_do_scale_rotate_mirror(s_srm, &op);
         s_plain++;
     }
     int64_t t1 = esp_timer_get_time();
     if (err == ESP_OK) {
+        trial_time(s, banded, t1 - t0);
         s_fb_yuv[back] = false;
         if (s_fps_on) fps_draw(fb, t1, false);
         int64_t t_s = esp_timer_get_time();

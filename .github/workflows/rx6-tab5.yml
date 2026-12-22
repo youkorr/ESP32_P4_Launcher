@@ -1,28 +1,32 @@
-name: 0.52.0 RX6 + three framebuffers + YUV pictures - Waveshare 7B
+name: 0.52.1 RX6 + three framebuffers + turned bands - Tab5 V1
 on:
   push:
-    branches: [test/052-rx6-yuv]
+    branches: [test/0521-tab5]
   workflow_dispatch:
 permissions:
   contents: read
 jobs:
   build:
-    name: ${{ matrix.board }} / ${{ matrix.profile }}
+    name: ${{ matrix.board }} / ${{ matrix.profile }} / ${{ matrix.turn }}
     runs-on: ubuntu-latest
     container: espressif/idf:v5.5.6
     strategy:
       fail-fast: false
       matrix:
-        board: [waveshare_p4_7b]
+        board: [m5stack_tab5]
         profile: [rx6]
+        turn: [90, 270]     # which way up the panel is; 90 is Gil's
     env:
       BOARD: ${{ matrix.board }}
       PROFILE: ${{ matrix.profile }}
-      VERSION: 0.52.0-${{ matrix.profile }}.yuv5
+      TURN: ${{ matrix.turn }}
+      VERSION: 0.52.1-${{ matrix.profile }}.tab1.r${{ matrix.turn }}
     steps:
       - uses: actions/checkout@v4
         with:
           persist-credentials: false
+      - name: Bands against the plain copy, every turn
+        run: bash tests/bands.sh
       - name: Configure from a clean build directory
         shell: bash
         run: |
@@ -30,7 +34,9 @@ jobs:
           git config --global --add safe.directory "$GITHUB_WORKSPACE"
           rx=OFF
           if [[ "$PROFILE" == rx6 ]]; then rx=ON; fi
-          sed -i "s/0[.]52[.]0/$VERSION/" components/lx_common/include/lx_common.h
+          sed -i "s/0[.]52[.]1/$VERSION/" components/lx_common/include/lx_common.h
+          sed -i "s/[.]display_rot = 90,/.display_rot = $TURN,/" boards/$BOARD/board/board.c
+          grep -q "display_rot = $TURN," boards/$BOARD/board/board.c
           cd launcher
           idf.py -B build -DLX_BOARD="$BOARD" -DLX_SHIELD_RX6="$rx" reconfigure
       - name: Check resolved settings before compiling
@@ -56,7 +62,7 @@ jobs:
           cd build
           mkdir -p ../../dist
           target="launcher_${BOARD}"
-          out="../../dist/${target}_052_${PROFILE}"
+          out="../../dist/${target}_0521_${PROFILE}_rot${TURN}"
           cp "$target.bin" "$out.bin"
           python -m esptool --chip esp32p4 merge_bin -o "${out}_full.bin" @flash_args
           python -m esptool --chip esp32p4 image_info "$out.bin"
@@ -84,7 +90,7 @@ jobs:
           sha256sum *.bin | tee SHA256SUMS
       - uses: actions/upload-artifact@v4
         with:
-          name: launcher-052-${{ matrix.board }}-${{ matrix.profile }}
+          name: launcher-0521-${{ matrix.board }}-${{ matrix.profile }}-${{ matrix.turn }}
           path: dist/
           if-no-files-found: error
   publish:
@@ -93,23 +99,23 @@ jobs:
     permissions:
       contents: write
       actions: read
-    if: github.repository == 'youkorr/ESP32_P4_Launcher' && github.ref == 'refs/heads/test/052-rx6-yuv'
+    if: github.repository == 'youkorr/ESP32_P4_Launcher' && github.ref == 'refs/heads/test/0521-tab5'
     steps:
       - uses: actions/checkout@v4
       - uses: actions/download-artifact@v4
         with:
-          pattern: launcher-052-*
+          pattern: launcher-0521-*
           path: /tmp/fw
       - run: |
-          mkdir USB16
-          for dir in /tmp/fw/launcher-052-*; do
+          mkdir USB17
+          for dir in /tmp/fw/launcher-0521-*; do
             (cd "$dir" && sha256sum -c SHA256SUMS)
-            cp "$dir"/*_full.bin USB16/
+            cp "$dir"/*_full.bin USB17/
           done
-          cd USB16
-          test "$(ls *.bin | wc -l)" = 1
-          for f in *.bin; do mv "$f" "${f%_full.bin}_yuv5_full.bin"; done
+          cd USB17
+          test "$(ls *.bin | wc -l)" = 2
+          for f in *.bin; do mv "$f" "${f%_full.bin}_tab1_full.bin"; done
           sha256sum *.bin > SHA256SUMS
           git add -f *.bin SHA256SUMS
-          git -c user.name=github-actions -c user.email=github-actions[bot]@users.noreply.github.com commit -m '0.52.0 RX6 + YUV pictures, 7B image [skip ci]'
-          git push origin HEAD:refs/heads/test/052-rx6-yuv
+          git -c user.name=github-actions -c user.email=github-actions[bot]@users.noreply.github.com commit -m '0.52.1 RX6 test, Tab5 V1 images [skip ci]'
+          git push origin HEAD:refs/heads/test/0521-tab5

@@ -26,7 +26,7 @@
 
 static const char *TAG = "bsp_disp";
 
-#define NUM_FBS 2
+#define NUM_FBS 3           /* test build: the next picture is drawn while the last one waits for its flip */
 
 static esp_lcd_panel_handle_t s_panel;
 static uint16_t *s_fbs[NUM_FBS];
@@ -211,10 +211,11 @@ esp_err_t bsp_display_init(void)
     if (type == BOARD_PANEL_ILI9881C) ESP_RETURN_ON_ERROR(ili9881c_init(dsi, io), TAG, "ILI9881C");
     else ESP_RETURN_ON_ERROR(st712x_init(dsi, io, type == BOARD_PANEL_ST7121), TAG, "%s", board_panel_name());
 
-    void *fb0 = NULL, *fb1 = NULL;
-    ESP_RETURN_ON_ERROR(esp_lcd_dpi_panel_get_frame_buffer(s_panel, NUM_FBS, &fb0, &fb1), TAG, "fbs");
+    void *fb0 = NULL, *fb1 = NULL, *fb2 = NULL;
+    ESP_RETURN_ON_ERROR(esp_lcd_dpi_panel_get_frame_buffer(s_panel, NUM_FBS, &fb0, &fb1, &fb2), TAG, "fbs");
     s_fbs[0] = fb0;
     s_fbs[1] = fb1;
+    s_fbs[2] = fb2;
 
     s_vsync = xSemaphoreCreateBinary();
     esp_lcd_dpi_panel_event_callbacks_t cbs = { .on_refresh_done = on_refresh_done };
@@ -236,6 +237,17 @@ esp_err_t bsp_display_init(void)
 int bsp_display_fb_count(void)
 {
     return s_panel ? NUM_FBS : 0;
+}
+
+/* The panel is scanned in RGB565 only: pictures are turned by the PPA, never decoded into a framebuffer */
+bool bsp_display_yuv_ok(void)
+{
+    return false;
+}
+
+esp_err_t bsp_display_yuv(bool on, int index)
+{
+    return on ? ESP_ERR_NOT_SUPPORTED : ESP_OK;
 }
 
 uint16_t *bsp_display_fb(int index)
