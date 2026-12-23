@@ -102,11 +102,14 @@ esp_err_t bsp_power_init(void)
     if (s_iox) {
         bsp_power_t before = { 0 }, after = { 0 };
         bsp_power_read(&before);
-        bsp_set_charge(true);
+        /* Test build 4: charging stays off, as M5Stack's own start-up leaves it. To find out whether a
+         * charger without a battery is behind the resets of a Tab5 on a PC's USB port (reason 9, then 7).
+         * An app can still turn it on (PWR interface). */
+        bsp_set_charge(false);
         board_set_cap(BSP_CAP_CHARGE);
         vTaskDelay(pdMS_TO_TICKS(300));
         bsp_power_read(&after);
-        ESP_LOGI(TAG, "battery %d mV (%d a cell): %d mA with charging off as booted, %d mA with it on%s", after.pack_mv,
+        ESP_LOGI(TAG, "battery %d mV (%d a cell): %d mA as booted, %d mA 300 ms later, charging off%s", after.pack_mv,
                  after.cell_mv, before.ma, after.ma, after.charging ? " (the charger says charging)" : "");
     }
     return ESP_OK;
