@@ -20,13 +20,13 @@ jobs:
       BOARD: ${{ matrix.board }}
       PROFILE: ${{ matrix.profile }}
       TURN: ${{ matrix.turn }}
-      VERSION: 0.52.1-${{ matrix.profile }}.tab4.r${{ matrix.turn }}
+      VERSION: 0.52.1-${{ matrix.profile }}.bat1.r${{ matrix.turn }}
     steps:
       - uses: actions/checkout@v4
         with:
           persist-credentials: false
       - name: Bands against the plain copy, every turn
-        run: bash tests/bands.sh
+        run: bash tests/bands.sh && bash tests/battery.sh
       - name: Configure from a clean build directory
         shell: bash
         run: |
@@ -107,14 +107,14 @@ jobs:
           pattern: launcher-0521-*
           path: /tmp/fw
       - run: |
-          mkdir USB20
+          mkdir USB21
           for dir in /tmp/fw/launcher-0521-*; do
             (cd "$dir" && sha256sum -c SHA256SUMS)
-            cp "$dir"/*_full.bin USB20/
+            cp "$dir"/*_full.bin USB21/
           done
-          cd USB20
+          cd USB21
           test "$(ls *.bin | wc -l)" = 1
-          for f in *.bin; do mv "$f" "${f%_full.bin}_tab4_full.bin"; done
+          for f in *.bin; do mv "$f" "${f%_full.bin}_bat1_full.bin"; done
           sha256sum *.bin > SHA256SUMS
           git add -f *.bin SHA256SUMS
           git -c user.name=github-actions -c user.email=github-actions[bot]@users.noreply.github.com commit -m '0.52.1 RX6 test, Tab5 V1 image, panel surfaces [skip ci]'

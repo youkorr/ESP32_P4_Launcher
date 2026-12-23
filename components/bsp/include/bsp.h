@@ -190,7 +190,9 @@ int       bsp_battery_mv(void);
 typedef struct {
     int  pack_mv, cell_mv, ma;
     bool charging;            /* the charger says it is charging                 */
-    bool charge_enabled;      /* charging is allowed (bsp_set_charge)            */
+    bool charge_enabled;      /* charging is on: allowed, and a battery is fitted */
+    bool fitted;              /* a battery is fitted                             */
+    bool usb_computer;        /* a computer answers on USB-C; a charger does not */
 } bsp_power_t;
 esp_err_t bsp_power_read(bsp_power_t *out);
 esp_err_t bsp_set_charge(bool on);

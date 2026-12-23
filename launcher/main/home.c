@@ -2105,7 +2105,10 @@ static void refresh_info(void)
     char buf[512], batt[48] = "", sdl[64];
     int mv = home_battery_mv();
     bsp_power_t pw;
-    if (bsp_power_read(&pw) == ESP_OK)                     /* the whole pack and its current */
+    const bool power = bsp_power_read(&pw) == ESP_OK;
+    if (power && !pw.fitted)
+        snprintf(batt, sizeof(batt), "   No battery, on %s", pw.usb_computer ? "a computer's USB" : "a charger");
+    else if (power)                                        /* the whole pack and its current */
         snprintf(batt, sizeof(batt), "   Battery %.2f V %+d mA", pw.pack_mv / 1000.0, pw.ma);
     else if (mv >= 0) snprintf(batt, sizeof(batt), "   Battery pin %.2f V", mv / 1000.0);   /* -1: none */
     /* the SD bus width: "(1-bit, 4-bit failed)" = the card was moved to 1 bit (D1-D3 contact) */
