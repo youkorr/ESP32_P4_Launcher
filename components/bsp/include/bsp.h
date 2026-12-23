@@ -199,6 +199,10 @@ esp_err_t bsp_set_charge(bool on);
 /* Switch the board off, if it can do that itself (Tab5: the power chip's off pulse). Returns only when it
  * could not: ESP_ERR_NOT_SUPPORTED (the launcher's weak version) or it is still powered (from USB). */
 esp_err_t bsp_power_off(void);
+/* The USB host port's 5 V, on boards that switch it (Tab5). Such a board leaves it off in bsp_init; the launcher
+ * turns it on once the USB host and its drivers listen, so that what is plugged in starts cleanly, as if it had
+ * just been plugged in. Elsewhere the port is always powered (ESP_ERR_NOT_SUPPORTED). */
+esp_err_t bsp_usb_power(bool on);
 
 /* ── Camera (boards with BSP_CAP_CAMERA) ─────────────────────────────────────
  * A MIPI-CSI sensor through the ISP. bsp_camera_init sets it up the first time (slow: probes the sensor,

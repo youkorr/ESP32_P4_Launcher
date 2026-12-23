@@ -237,6 +237,7 @@ void app_main(void)
         ESP_LOGE(TAG, "USB drive support failed to start");
     crumb("bt");
     lx_bt_init();               /* USB Bluetooth dongles + the Bluetooth speaker (after the USB host) */
+    bsp_usb_power(true);        /* the port's 5 V, where the board switches it: everything listens now */
     crumb("home");
     if (home_start() != ESP_OK)
         ESP_LOGE(TAG, "home screen failed to start");

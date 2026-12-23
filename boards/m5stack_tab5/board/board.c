@@ -80,7 +80,9 @@ static void expanders_init(void)
     vTaskDelay(pdMS_TO_TICKS(10));
     iox_set(x1, IOX_DIR, 0b01101111);
     vTaskDelay(pdMS_TO_TICKS(50));
-    /* IOX2: P0 C6 Wi-Fi power and P3 USB 5 V out on, charging off; P6 an input */
+    /* IOX2: P0 C6 Wi-Fi power on, charging off; P6 an input. P3, the USB port's 5 V, stays off until the USB
+     * host listens (bsp_usb_power): the reset below cuts it at every start, and turned on again within a
+     * millisecond it left a Bluetooth dongle half started, unseen until it was unplugged and plugged in */
     iox_set(x2, IOX_RESET, 0xFF);
     iox_set(x2, IOX_DIR, 0b10111001);
     iox_set(x2, IOX_OUT_HIZ, 0b00000110);
@@ -88,7 +90,7 @@ static void expanders_init(void)
     iox_set(x2, IOX_PULL_EN, 0b11111001);
     iox_set(x2, IOX_IN_DEF, 0b01000000);
     iox_set(x2, IOX_INT_MASK, 0b10111111);
-    iox_set(x2, IOX_OUT, 0b00001001);
+    iox_set(x2, IOX_OUT, 0b00000001);
     vTaskDelay(pdMS_TO_TICKS(50));
     uint8_t r1 = IOX_OUT, o1 = 0, r2 = IOX_OUT, o2 = 0, d2 = 0, rd = IOX_DIR;
     i2c_master_transmit_receive(x1, &r1, 1, &o1, 1, 50);

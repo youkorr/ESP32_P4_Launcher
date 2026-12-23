@@ -52,6 +52,7 @@
 #define bsp_power_read BSP_BOARD_CAT(BSP_BOARD_PREFIX, bsp_power_read)
 #define bsp_set_charge BSP_BOARD_CAT(BSP_BOARD_PREFIX, bsp_set_charge)
 #define bsp_power_off BSP_BOARD_CAT(BSP_BOARD_PREFIX, bsp_power_off)
+#define bsp_usb_power BSP_BOARD_CAT(BSP_BOARD_PREFIX, bsp_usb_power)
 #define bsp_app_gpio_mask BSP_BOARD_CAT(BSP_BOARD_PREFIX, bsp_app_gpio_mask)
 #define bsp_c6_sdio BSP_BOARD_CAT(BSP_BOARD_PREFIX, bsp_c6_sdio)
 #define bsp_wifi_max_tx_qdbm BSP_BOARD_CAT(BSP_BOARD_PREFIX, bsp_wifi_max_tx_qdbm)

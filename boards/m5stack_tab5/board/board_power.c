@@ -29,6 +29,7 @@ static const char *TAG = "bsp_power";
 #define IOX_OUT       0x05
 #define IOX_CHG_EN    (1 << 7)
 #define IOX_CHG_STAT  (1 << 6)
+#define IOX_USB_5V    (1 << 3)
 
 static i2c_master_dev_handle_t s_ina, s_iox;
 static SemaphoreHandle_t s_lock;
@@ -49,18 +50,23 @@ static bool iox_rd(uint8_t reg, uint8_t *v)
     return i2c_master_transmit_receive(s_iox, &reg, 1, v, 1, 50) == ESP_OK;
 }
 
+/* Expander 2's outputs are shared by the charger, the USB port and the Wi-Fi chip: change one, keep the others.
+ * With s_lock taken. */
+static esp_err_t iox_out(uint8_t bit, bool on)
+{
+    uint8_t out = 0;
+    if (!iox_rd(IOX_OUT, &out)) return ESP_FAIL;
+    uint8_t b[2] = { IOX_OUT, (uint8_t)(on ? out | bit : out & ~bit) };
+    return i2c_master_transmit(s_iox, b, 2, 50);
+}
+
 /* P7 follows what was asked for (bsp_set_charge) and whether there is a battery to charge */
 static esp_err_t charge_apply(void)
 {
     xSemaphoreTake(s_lock, portMAX_DELAY);
     const bool on = s_charge_wanted && s_battery.fitted;
-    uint8_t out = 0;
-    esp_err_t e = ESP_FAIL;
-    if (iox_rd(IOX_OUT, &out)) {
-        uint8_t b[2] = { IOX_OUT, (uint8_t)(on ? out | IOX_CHG_EN : out & ~IOX_CHG_EN) };
-        e = i2c_master_transmit(s_iox, b, 2, 50);
-        if (e == ESP_OK) s_charge_on = on;
-    }
+    esp_err_t e = iox_out(IOX_CHG_EN, on);
+    if (e == ESP_OK) s_charge_on = on;
     xSemaphoreGive(s_lock);
     return e;
 }
@@ -70,6 +76,20 @@ esp_err_t bsp_set_charge(bool on)
     if (!s_iox) return ESP_ERR_NOT_SUPPORTED;
     s_charge_wanted = on;
     return charge_apply();
+}
+
+esp_err_t bsp_usb_power(bool on)
+{
+    if (!s_iox) return ESP_ERR_NOT_SUPPORTED;
+    esp_err_t e = ESP_FAIL;
+    for (int i = 0; i < 3 && e != ESP_OK; i++) {
+        xSemaphoreTake(s_lock, portMAX_DELAY);
+        e = iox_out(IOX_USB_5V, on);
+        xSemaphoreGive(s_lock);
+    }
+    if (e == ESP_OK) ESP_LOGI(TAG, "USB port 5 V %s", on ? "on" : "off");
+    else ESP_LOGE(TAG, "USB port 5 V: the I/O expander does not answer");
+    return e;
 }
 
 esp_err_t bsp_power_read(bsp_power_t *out)
