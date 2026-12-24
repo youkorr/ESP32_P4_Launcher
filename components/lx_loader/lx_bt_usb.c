@@ -13,8 +13,9 @@
  * Other Realtek chips (RTL8723/8821/8852...) want other files, not included.
  *
  * Also the project's own ESP32 dongle (github.com/giltal/ESP32_BT_Dongle): a classic ESP32 dev board,
- * controller-only firmware with HCI H4 on UART0, reached through the board's USB-serial chip (CH34x or
- * CP210x, driven here with their vendor requests: 921600 8N1, DTR/RTS released). H4 keeps the type
+ * controller-only firmware with HCI H4 on UART0, reached through the board's USB-serial chip (CH34x,
+ * CP210x or FTDI, driven here with their vendor requests: 921600 8N1, DTR/RTS released; FTDI at 750000:
+ * M5Stack's ATOM Lite imitates one and has no 921600, its dongle firmware is built for 750000). H4 keeps the type
  * byte on the wire: packets go out as Bluedroid gives them and the byte stream coming in is cut into
  * packets here (h4_feed). Such a chip is taken only after the dongle answers its identify command
  * (0xFC7E, "LXBT"): any other serial gadget is left alone.
@@ -58,13 +59,15 @@ typedef struct {
     volatile int inflight;      /* transfers submitted, callback not yet run */
     volatile bool gone, failed;
     volatile bool restarted;    /* serial: the ESP32 restarted by itself (junk on the line): reopen it */
-    uint8_t  serial;            /* 0 = USB Bluetooth dongle, else the ESP32 dongle's chip: SER_CH34X / SER_CP210X */
+    uint8_t  serial;            /* 0 = USB Bluetooth dongle, else the ESP32 dongle's chip: SER_* */
+    uint16_t mps_in;            /* serial: bulk IN packet size */
     char     name[40];
 } dongle_t;
 
 #define SER_CH34X  1
 #define SER_CP210X 2
-#define SER_BAUD   921600       /* the ESP32 dongle's boot rate */
+#define SER_FTDI   3
+#define SER_BAUD   921600       /* the ESP32 dongle's boot rate (FTDI: 750000, see serial_setup) */
 
 /* Transfers in flight: counted up by Bluedroid's HCI task and the lx_bt task, down by the client task */
 #define INF_INC() __atomic_add_fetch(&s_d.inflight, 1, __ATOMIC_RELAXED)
@@ -403,12 +406,19 @@ static void h4_feed(const uint8_t *p, int n)
     }
 }
 
+/* FTDI: every USB packet starts with two status bytes (and comes with nothing else when the line is quiet) */
+static void ftdi_feed(const uint8_t *p, int n)
+{
+    for (int mps = s_d.mps_in; n > 2; p += mps, n -= mps) h4_feed(p + 2, (n < mps ? n : mps) - 2);
+}
+
 static void in_done(usb_transfer_t *t)
 {
     INF_DEC();
     bool evt = t == s_d.evt;
     if (t->status == USB_TRANSFER_STATUS_COMPLETED) {
-        if (s_d.serial) h4_feed(t->data_buffer, t->actual_num_bytes);
+        if (s_d.serial == SER_FTDI) ftdi_feed(t->data_buffer, t->actual_num_bytes);
+        else if (s_d.serial) h4_feed(t->data_buffer, t->actual_num_bytes);
         else if (evt) evt_feed(t->data_buffer, t->actual_num_bytes);
         else acl_feed(t->data_buffer, t->actual_num_bytes);
     }
@@ -884,13 +894,15 @@ static void product(usb_device_handle_t dev, const usb_device_desc_t *dd, char *
 
 /* ── The ESP32 dongle behind a USB-serial chip ─────────────────────────── */
 
-/* CH340/CH341/CH9102 (1A86) or CP210x (10C4:EA60): the first interface's bulk endpoints */
+/* CH340/CH341/CH9102 (1A86), CP210x (10C4:EA60) or FT232R / FT-X (0403), also imitated: the first interface's bulk endpoints */
 static bool find_serial(const usb_device_desc_t *dd, const usb_config_desc_t *cfg, dongle_t *d, uint16_t *mps_in)
 {
     if (dd->idVendor == 0x1A86 && (dd->idProduct == 0x7523 || dd->idProduct == 0x5523 || dd->idProduct == 0x55D4))
         d->serial = SER_CH34X;
     else if (dd->idVendor == 0x10C4 && dd->idProduct == 0xEA60)
         d->serial = SER_CP210X;
+    else if (dd->idVendor == 0x0403 && (dd->idProduct == 0x6001 || dd->idProduct == 0x6015))
+        d->serial = SER_FTDI;
     else
         return false;
     const uint8_t *p = (const uint8_t *)cfg, *end = p + cfg->wTotalLength;
@@ -907,7 +919,8 @@ static bool find_serial(const usb_device_desc_t *dd, const usb_config_desc_t *cf
             else d->ep_out = e->bEndpointAddress;
         }
     }
-    if (!(found && d->ep_in && d->ep_out)) d->serial = 0;
+    if (!(found && d->ep_in && d->ep_out && *mps_in > 2)) d->serial = 0;
+    d->mps_in = *mps_in;
     return d->serial != 0;
 }
 
@@ -975,6 +988,13 @@ static bool serial_setup(void)
         if (ver[0] >= 0x30 && !ser_ctrl(0x40, 0x9A, 0x2518, 0xC3, NULL, 0)) return false;              /* LCR: 8N1, RX + TX on */
         return ser_ctrl(0x40, 0xA4, 0xFFFF, 0, NULL, 0);                    /* modem lines: inverted bits, all off */
     }
+    if (s_d.serial == SER_FTDI) {
+        ser_ctrl(0x40, 0x09, 2, 0, NULL, 0);                                /* latency: hand over within 2 ms, not 16 */
+        return ser_ctrl(0x40, 0x03, 4, 0, NULL, 0) &&                       /* 3 MHz / 4 = 750000 baud */
+               ser_ctrl(0x40, 0x04, 0x0008, 0, NULL, 0) &&                  /* 8N1 */
+               ser_ctrl(0x40, 0x02, 0, 0, NULL, 0) &&                       /* no flow control */
+               ser_ctrl(0x40, 0x01, 0x0300, 0, NULL, 0);                    /* DTR, RTS off */
+    }
     uint32_t b = SER_BAUD;
     uint8_t baud[4] = { b & 0xFF, b >> 8 & 0xFF, b >> 16 & 0xFF, b >> 24 };
     uint16_t i = s_d.iface;
@@ -988,6 +1008,7 @@ static bool serial_setup(void)
 static bool ser_rts(bool on)
 {
     if (s_d.serial == SER_CH34X) return ser_ctrl(0x40, 0xA4, on ? (uint16_t)~0x40 : 0xFFFF, 0, NULL, 0);
+    if (s_d.serial == SER_FTDI) return ser_ctrl(0x40, 0x01, on ? 0x0202 : 0x0200, 0, NULL, 0);
     return ser_ctrl(0x41, 0x07, on ? 0x0302 : 0x0300, s_d.iface, NULL, 0);
 }
 
@@ -1029,7 +1050,7 @@ static bool serial_identify(void)
     s_probe = false;
     if (ok)
         snprintf(s_d.name, sizeof(s_d.name), "ESP32 dongle %u.%u.%u (%s)", s_pev[12], s_pev[13], s_pev[14],
-                 s_d.serial == SER_CH34X ? "CH34x" : "CP210x");
+                 s_d.serial == SER_CH34X ? "CH34x" : s_d.serial == SER_FTDI ? "FTDI" : "CP210x");
     s_streaming = false;
     s_d.restarted = false;                  /* its own reset's banner doesn't count */
     usb_host_endpoint_halt(s_d.dev, s_d.ep_in);
