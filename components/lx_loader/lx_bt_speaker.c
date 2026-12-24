@@ -63,6 +63,7 @@ static int s_fails, s_wait;         /* failed tries in a row; retry ticks still 
 static volatile bool s_inquiry;    /* the dongle is inquiring (set from GAP events: cancel takes a moment) */
 static volatile int  s_paused;        /* scans and pad pairing: no reconnect attempts meanwhile */
 static volatile int64_t s_connect_t;    /* when the current connect attempt started */
+static volatile int64_t s_scan_due;     /* a scan still going then is given up: the dongle's last word got lost */
 static char     s_err[128];
 static TimerHandle_t s_retry;
 
@@ -602,7 +603,7 @@ void lx_bt_speaker_stack_down(void)
     esp_a2d_source_deinit();
     s_linked = false;
     s_held = false;
-    s_scanning = s_scan_hold = s_ble_scan = false;
+    s_scanning = s_scan_hold = s_ble_scan = s_inquiry = false;
     s_state = s_on && s_saved ? (lx_bt_usb_present() ? LX_BT_SPK_RETRY : LX_BT_SPK_NO_DONGLE) : LX_BT_SPK_OFF;
 }
 
@@ -642,6 +643,16 @@ void lx_bt_speaker_pause(bool on)
 
 /* ── API (UI task) ──────────────────────────────────────────────────────── */
 
+static void scan_lost_job(void *a)
+{
+    (void)a;
+    if (!s_scanning) return;
+    ESP_LOGW(TAG, "the scan did not end by itself (%d found): given up", s_nfound);
+    set_err("The dongle never said the scan was over: the list may be incomplete");
+    esp_bt_gap_cancel_discovery();
+    scan_done_job(NULL);
+}
+
 static void scan_job(void *a)
 {
     (void)a;
@@ -657,6 +668,7 @@ static void scan_job(void *a)
     }
     lx_bt_speaker_wait_page();
     lx_bt_pads_cancel_open();
+    s_scan_due = esp_timer_get_time() + 30 * 1000000LL;     /* the inquiry (13 s) and the names it asks for */
     ble_scan_start();
     if (esp_bt_gap_start_discovery(ESP_BT_INQ_MODE_GENERAL_INQUIRY, SCAN_S, 0) != ESP_OK) {
         set_err("scan failed");
@@ -669,6 +681,7 @@ bool lx_bt_speaker_scan(void)
     if (!lx_bt_usb_present()) return false;
     if (s_scanning) return true;
     s_nfound = 0;
+    s_scan_due = esp_timer_get_time() + 60 * 1000000LL;     /* until scan_job starts it */
     s_scanning = true;
     set_err("");
     lx_bt_post(scan_job, NULL);
@@ -677,7 +690,13 @@ bool lx_bt_speaker_scan(void)
 
 int lx_bt_speaker_results(lx_bt_found_t *out, int max)
 {
-    if (s_scanning) return -1;
+    if (s_scanning) {
+        if (esp_timer_get_time() > s_scan_due) {
+            s_scan_due = INT64_MAX;
+            lx_bt_post(scan_lost_job, NULL);
+        }
+        return -1;
+    }
     int n = s_nfound < max ? s_nfound : max;
     memcpy(out, s_found, n * sizeof(*out));
     return n;
