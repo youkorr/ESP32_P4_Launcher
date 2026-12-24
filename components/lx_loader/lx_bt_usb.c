@@ -199,6 +199,63 @@ static void fix_buffers(void)
     }
 }
 
+/* Classic links (Connection Complete .. Disconnection Complete), for lx_bt_usb_link */
+static struct { uint8_t addr[6]; uint16_t h; bool used; } s_links[4];
+
+static void track_links(void)
+{
+    const uint8_t *e = s_ev;
+    if (e[1] == 0x03 && e[2] >= 11 && e[3] == 0) {
+        int i = 0;
+        while (i < 3 && s_links[i].used) i++;
+        s_links[i].h = (uint16_t)((e[4] | e[5] << 8) & 0x0FFF);
+        for (int k = 0; k < 6; k++) s_links[i].addr[k] = e[11 - k];
+        s_links[i].used = true;
+    } else if (e[1] == 0x05 && e[2] >= 4 && e[3] == 0) {
+        uint16_t h = (uint16_t)((e[4] | e[5] << 8) & 0x0FFF);
+        for (int i = 0; i < 4; i++) if (s_links[i].used && s_links[i].h == h) s_links[i].used = false;
+    }
+}
+
+int lx_bt_usb_link(const uint8_t *addr)
+{
+    for (int i = 0; i < 4; i++) if (s_links[i].used && !memcmp(s_links[i].addr, addr, 6)) return s_links[i].h;
+    return -1;
+}
+
+/* How long the dongle keeps each ACL packet (sent to Number of Completed Packets): it grows when the
+ * radio has to send packets again. All links together, first in first out */
+#define N_AGE 32
+static int64_t  s_age[N_AGE];
+static uint32_t s_age_in, s_age_out, s_age_n, s_age_us, s_age_max, s_bytes;
+
+static void age_in(uint16_t bytes)
+{
+    s_bytes += bytes;
+    if (s_age_in - s_age_out >= N_AGE) s_age_out = s_age_in - N_AGE + 1;
+    s_age[s_age_in++ % N_AGE] = esp_timer_get_time();
+}
+
+static void age_out(int n)
+{
+    int64_t now = esp_timer_get_time();
+    for (; n > 0 && s_age_out != s_age_in; n--) {
+        uint32_t us = (uint32_t)(now - s_age[s_age_out++ % N_AGE]);
+        s_age_n++;
+        s_age_us += us;
+        if (us > s_age_max) s_age_max = us;
+    }
+}
+
+void lx_bt_usb_traffic(lx_bt_traffic_t *o)
+{
+    o->packets = s_sent;
+    o->bytes = s_bytes;
+    o->held_avg_us = s_age_n ? s_age_us / s_age_n : 0;
+    o->held_max_us = s_age_max;
+    s_age_n = s_age_us = s_age_max = 0;
+}
+
 /* ACL packets sent per link and not yet completed by the controller (Number of Completed Packets) */
 #define N_TRACK 8
 static struct { uint16_t h; int16_t n; int64_t t; } s_out[N_TRACK];
@@ -225,6 +282,7 @@ static void count_out(void)
         for (int i = 0; i < n && 4 + 4 * i + 3 < 1 + s_ev_len + 1; i++) {
             const uint8_t *q = &s_ev[4 + 4 * i];
             out_count((uint16_t)((q[0] | q[1] << 8) & 0x0FFF), -(int)(q[2] | q[3] << 8));
+            age_out(q[2] | q[3] << 8);
         }
     } else if (s_ev[1] == 0x05 && s_ev[2] >= 4 && s_ev[3] == 0) {  /* Disconnection Complete */
         uint16_t h = (uint16_t)((s_ev[4] | s_ev[5] << 8) & 0x0FFF);
@@ -262,6 +320,16 @@ static void evt_feed(const uint8_t *p, int n)
                 memcpy(s_pev, s_ev, 1 + s_ev_len);      /* the probe's reply: kept here */
                 s_probe = false;
                 xSemaphoreGive(s_probe_sem);
+                if (!s_opening) {       /* Bluedroid still gets the count of commands the dongle can take */
+                    uint8_t nop[] = { H4_EVT, 0x0E, 3, s_ev[3], 0, 0 };
+                    deliver(nop, sizeof(nop));
+                }
+            } else if (s_probe && !s_opening && s_ev[1] == 0x0F && s_ev[2] >= 4 && (s_ev[5] | s_ev[6] << 8) == s_probe_op) {
+                memcpy(s_pev, s_ev, 1 + s_ev_len);      /* refused, or a command answered this way */
+                s_probe = false;
+                xSemaphoreGive(s_probe_sem);
+                uint8_t nop[] = { H4_EVT, 0x0E, 3, s_ev[4], 0, 0 };
+                deliver(nop, sizeof(nop));
             } else if (s_probe && s_opening) {
                 /* while opening, a late reply to an earlier probe is dropped */
             } else {
@@ -269,6 +337,7 @@ static void evt_feed(const uint8_t *p, int n)
                 fix_features();
                 fix_buffers();
                 count_out();
+                track_links();
                 trace_calls();
                 deliver(s_ev, 1 + s_ev_len);
             }
@@ -468,6 +537,7 @@ static void usb_send(uint8_t *data, uint16_t len)
     } else if (type == H4_ACL) {
         if (len >= 3) out_count((uint16_t)((data[1] | data[2] << 8) & 0x0FFF), 1);
         s_sent++;
+        age_in(len);
         if (len > ACL_MAX || !xSemaphoreTake(s_acl_free, pdMS_TO_TICKS(500))) {
             ESP_LOGW(TAG, "ACL packet dropped (%u bytes)", len);
             return;
@@ -650,6 +720,8 @@ static bool open_stream(void)
     if (!lx_bt_usb_present()) return false;
     s_ev_len = s_acl_len = 0;
     s_h4 = 0;
+    memset(s_links, 0, sizeof(s_links));
+    s_age_in = s_age_out = 0;
     s_streaming = true;
     if (s_d.evt) {
         INF_INC();
@@ -691,6 +763,20 @@ static bool open_stream(void)
 }
 
 const char *lx_bt_usb_why(void) { return s_why; }
+
+/* A question to the dongle while Bluedroid runs on it (lx_bt task): the return parameters after the status */
+int lx_bt_usb_ask(uint16_t op, const uint8_t *par, int n, uint8_t *ret, int max)
+{
+    if (!lx_bt_usb_present() || !s_streaming || s_opening) return -1;
+    s_pev[1] = 0;
+    if (!probe_p(op, par, n, 1000)) return -1;
+    if (s_pev[1] == 0x0F) return s_pev[3] ? -(int)s_pev[3] - 1 : 0;
+    if (s_pev[6]) return -(int)s_pev[6] - 1;
+    int len = s_pev[2] - 4;
+    if (len > max) len = max;
+    if (len > 0) memcpy(ret, s_pev + 7, len);
+    return len;
+}
 
 /* Bluedroid has stopped: the IN transfers stay queued until the next start, or are taken back
  * now; halting the endpoints returns them through their callbacks (no resubmit: not streaming) */

@@ -15,6 +15,7 @@
 #include "esp_attr.h"
 #include "esp_gap_bt_api.h"
 #include "esp_bt_device.h"
+#include "esp_timer.h"
 #include "lx_net.h"
 #include "lx_c6.h"
 #include "bsp.h"
@@ -70,6 +71,8 @@ static void gattc_all(esp_gattc_cb_event_t ev, esp_gatt_if_t gif, esp_ble_gattc_
 /* ── Wi-Fi channel kept out of the hop sets ─────────────────────────────── *
  * The C6's Wi-Fi and the dongle share 2.4 GHz a few cm apart: Classic (AFH) and BLE (data channel
  * map) are told to leave the 22 MHz of the Wi-Fi channel alone. */
+static int s_afh_span = 11;                     /* MHz left alone on each side; 0: hop everywhere */
+
 static void afh_apply(void)
 {
     if (!s_running || !s_classic) return;
@@ -78,7 +81,7 @@ static void afh_apply(void)
     if (ch == s_afh_chan) return;
     s_afh_chan = ch;
     int lo = 0, hi = -1;                        /* MHz above 2400 to avoid */
-    if (ch) { int f = 12 + 5 * (ch - 1); lo = f - 11; hi = f + 11; }
+    if (ch && s_afh_span) { int f = 12 + 5 * (ch - 1); lo = f - s_afh_span; hi = f + s_afh_span; }
     esp_bt_gap_afh_channels bt;                 /* channel k = 2402 + k MHz, bit k */
     memset(bt, 0, sizeof(bt));
     for (int k = 0; k < 79; k++) if (2 + k < lo || 2 + k > hi) bt[k / 8] |= 1 << (k % 8);
@@ -89,7 +92,7 @@ static void afh_apply(void)
         if (f < lo || f > hi) le[i / 8] |= 1 << (i % 8);
     }
     esp_err_t e1 = esp_bt_gap_set_afh_channels(bt), e2 = esp_gap_ble_set_channels(le);
-    if (ch) ESP_LOGI(TAG, "Wi-Fi on channel %d: Bluetooth hops stay off %d..%d MHz (%s, %s)", ch,
+    if (hi >= 0) ESP_LOGI(TAG, "Wi-Fi on channel %d: Bluetooth hops stay off %d..%d MHz (%s, %s)", ch,
                      2400 + lo, 2400 + hi, esp_err_to_name(e1), esp_err_to_name(e2));
     else ESP_LOGI(TAG, "Bluetooth hops on all channels (%s, %s)", esp_err_to_name(e1), esp_err_to_name(e2));
 }
@@ -508,6 +511,106 @@ static const char *dl_status(void)
     return s_dl;
 }
 
+/* ── Radio test ─────────────────────────────────────────────────────────── *
+ * "radio": what the speaker's link does on the air, asked from the dongle itself. "tune": one setting at
+ * a time, until the board restarts or "tune off"; nothing is saved. */
+static int radio_job(void *a)
+{
+    (void)a;
+    char *o = s_dl, *end = s_dl + sizeof(s_dl) - 1;
+    uint8_t addr[6], r[16];
+    int ch = lx_net_channel();
+    lx_bt_sound_t snd;
+    lx_bt_traffic_t t;
+    lx_bt_speaker_sound(&snd);
+    lx_bt_usb_traffic(&t);
+    OUT("{\"dongle\": ");
+    json_str(&o, end, lx_bt_dongle_name());
+    OUT(", \"wifi_channel\": %d, \"span\": %d, \"map_status\": %d, \"playing\": %d, \"rate\": %d, \"mode\": %d", ch,
+        s_afh_span, snd.afh_status, snd.playing, snd.rate, snd.mode);
+    OUT(", \"bitpool_min\": %d, \"bitpool_max\": %d, \"bitpool_cap\": %d, \"mtu\": %d", snd.bitpool_min,
+        snd.bitpool_max, snd.bitpool_cap, snd.mtu);
+    OUT(", \"packets\": %lu, \"bytes\": %lu, \"held_avg_us\": %lu, \"held_max_us\": %lu, \"ms\": %lld",
+        (unsigned long)t.packets, (unsigned long)t.bytes, (unsigned long)t.held_avg_us, (unsigned long)t.held_max_us,
+        (long long)(esp_timer_get_time() / 1000));
+    int h = lx_bt_speaker_linked(addr) ? lx_bt_usb_link(addr) : -1;
+    OUT(", \"link\": %d", h >= 0);
+    if (h >= 0) {
+        uint8_t par[3] = { (uint8_t)h, (uint8_t)(h >> 8), 0 };
+        int n = lx_bt_usb_ask(0x0809, par, 2, r, sizeof(r));            /* Role Discovery */
+        if (n >= 3) OUT(", \"master\": %d", r[2] == 0);
+        else OUT(", \"master_error\": %d", n);
+        n = lx_bt_usb_ask(0x1406, par, 2, r, sizeof(r));                /* Read AFH Channel Map */
+        if (n >= 13) {
+            int used = 0, inside = 0, f = 12 + 5 * (ch - 1);
+            for (int k = 0; k < 79; k++) {
+                if (!(r[3 + k / 8] & 1 << (k % 8))) continue;
+                used++;
+                if (ch && 2 + k >= f - 10 && 2 + k <= f + 10) inside++;
+            }
+            OUT(", \"afh\": %d, \"channels\": %d, \"in_wifi\": %d, \"map\": \"", r[2], used, inside);
+            for (int i = 12; i >= 3; i--) OUT("%02X", r[i]);
+            OUT("\"");
+        } else OUT(", \"afh_error\": %d", n);
+        n = lx_bt_usb_ask(0x0C2D, par, 3, r, sizeof(r));                /* Read Transmit Power Level, now */
+        if (n >= 3) OUT(", \"tx_dbm\": %d", (int8_t)r[2]);
+        par[2] = 1;
+        n = lx_bt_usb_ask(0x0C2D, par, 3, r, sizeof(r));                /* the most it can */
+        if (n >= 3) OUT(", \"tx_max_dbm\": %d", (int8_t)r[2]);
+        n = lx_bt_usb_ask(0x1405, par, 2, r, sizeof(r));                /* Read RSSI: from the golden range */
+        if (n >= 3) OUT(", \"rssi\": %d", (int8_t)r[2]);
+    }
+    OUT("}");
+    return 1;
+}
+
+static int tune_job(void *a)
+{
+    const char *t = a;
+    uint8_t addr[6];
+    int n = 0;
+    bool off = !strcmp(t, "off");
+    if (off || sscanf(t, "bitpool %d", &n) == 1) {
+        if (n && (n < 8 || n > 53)) return 0;
+        lx_bt_speaker_bitpool(n);
+        if (!off) return 1;
+    }
+    if (off || sscanf(t, "span %d", &n) == 1) {
+        if (off) n = 11;
+        if (n < 0 || n > 24) return 0;
+        s_afh_span = n;
+        s_afh_chan = -1;
+        afh_apply();
+        if (!off) return 1;
+    }
+    if (off || sscanf(t, "mbit %d", &n) == 1) {         /* radio packets: 3 or 2 Mbit/s only, 0 = any */
+        if (off) n = 0;
+        if (n && n != 2 && n != 3) return 0;
+        if (lx_bt_speaker_linked(addr))
+            esp_bt_gap_set_acl_pkt_types(addr, n == 3 ? 0x111A : n == 2 ? 0x221C : 0xCC18);
+        else if (!off) return 0;
+        if (!off) return 1;
+    }
+    if (off || sscanf(t, "wifi %d", &n) == 1) {         /* the C6's transmit power in dBm, 0 = the board's own */
+        if (off) n = 0;
+        if (n && (n < 2 || n > 20)) return 0;
+        bool done = lx_net_tx_power(n);
+        if (!off) return done;
+    }
+    if (off || sscanf(t, "mute %d", &n) == 1) {
+        if (off) n = 0;
+        lx_bt_speaker_mute(n != 0);
+        return 1;
+    }
+    if (!strcmp(t, "master")) {                         /* HCI Switch Role */
+        uint8_t par[7] = { 0 }, r[4];
+        if (!lx_bt_speaker_linked(addr)) return 0;
+        for (int i = 0; i < 6; i++) par[i] = addr[5 - i];
+        return lx_bt_usb_ask(0x080B, par, 7, r, sizeof(r)) >= 0;
+    }
+    return 0;
+}
+
 static const char *dl_results(void)
 {
     char *o = s_dl, *end = s_dl + sizeof(s_dl) - 1;
@@ -543,6 +646,12 @@ const char *lx_bt_devlink(const char *cmd)
         if (lx_bt_pads_pair_saved(a)) return "pairing a saved controller again";
         return "not in the last results (scan, then results)";
     }
+    if (!strcmp(cmd, "radio") || !strncmp(cmd, "tune ", 5)) {
+        if (!s_running || !s_classic) return "no Bluetooth dongle in use";
+        if (cmd[0] == 't') return lx_bt_run(tune_job, (void *)(cmd + 5)) == 1 ? "ok" : "refused";
+        lx_bt_run(radio_job, NULL);
+        return s_dl;
+    }
     if (!strcmp(cmd, "speaker on")) { lx_bt_speaker_enable(true); return "ok"; }
     if (!strcmp(cmd, "speaker off")) { lx_bt_speaker_enable(false); return "ok"; }
     if (!strncmp(cmd, "speaker ", 8) && parse_addr(cmd + 8, a)) {
@@ -553,7 +662,7 @@ const char *lx_bt_devlink(const char *cmd)
     if (!strcmp(cmd, "forget-speaker")) { lx_bt_speaker_forget(); return "ok"; }
     if (!strcmp(cmd, "forget-pads")) { lx_bt_pads_forget_all(); return "ok"; }
     return "commands: status | scan | results | pair <addr> | speaker <addr> [name] | speaker on|off | "
-           "forget-speaker | forget-pads";
+           "forget-speaker | forget-pads | radio | tune off|bitpool N|span MHz|mbit 2|3|wifi dBm|mute 0|1|master";
 }
 
 #else   /* no Bluedroid: no dongle, no speaker */
