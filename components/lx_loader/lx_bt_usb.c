@@ -55,12 +55,13 @@ typedef struct {
     uint8_t  ep_evt, ep_in, ep_out;
     uint16_t mps_evt;
     usb_transfer_t *evt, *in[N_BULKIN], *cmd[N_CMD], *acl[N_ACL];
-    bool     cmd_busy[N_CMD], acl_busy[N_ACL];
+    volatile bool cmd_busy[N_CMD], acl_busy[N_ACL];
     volatile int inflight;      /* transfers submitted, callback not yet run */
     volatile bool gone, failed;
     volatile bool restarted;    /* serial: the ESP32 restarted by itself (junk on the line): reopen it */
     uint8_t  serial;            /* 0 = USB Bluetooth dongle, else the ESP32 dongle's chip: SER_* */
     uint16_t mps_in;            /* serial: bulk IN packet size */
+    uint32_t baud;              /* serial: the line's rate now */
     char     name[40];
 } dongle_t;
 
@@ -103,6 +104,12 @@ static volatile bool s_discard;         /* serial: drop what comes in (the ESP32
 static uint32_t s_dropped;              /* serial: bytes dropped that way */
 static uint32_t s_resync;               /* serial: bytes skipped looking for a packet start */
 static uint32_t s_rx;                   /* serial: bytes received while streaming */
+static uint32_t s_tx;                   /* serial: bytes sent by Bluedroid and the probes */
+static uint32_t s_cut;                  /* serial: packets dropped because their end never came */
+static int64_t  s_h4_us;                /* serial: when the last bytes came */
+static uint32_t s_rate;                 /* serial test: the rate to run at (FTDI only), 0 = the dongle's boot rate */
+static volatile uint32_t s_rate_req;    /* ... asked of the client task, which clears it */
+static volatile bool s_rate_ok;
 
 /* ── Up: events and ACL data to Bluedroid ───────────────────────────────── */
 
@@ -380,6 +387,15 @@ static void h4_feed(const uint8_t *p, int n)
 {
     if (s_discard) { s_dropped += n; return; }
     s_rx += n;
+    /* The dongle sends whole packets. One that stops midway lost bytes on the serial line: without this
+     * the parser would take the next answers for its end, or wait for it for good */
+    int64_t now = esp_timer_get_time();
+    if (s_h4 && now - s_h4_us > 50000) {
+        s_cut++;
+        s_h4 = 0;
+        s_ev_len = s_acl_len = 0;
+    }
+    s_h4_us = now;
     while (n > 0) {
         if (!s_h4) {
             if (*p == H4_EVT || *p == H4_ACL) s_h4 = *p;
@@ -531,6 +547,7 @@ static void usb_send(uint8_t *data, uint16_t len)
         if (s_d.serial) {                   /* H4 on the bulk OUT endpoint, type byte and all */
             memcpy(t->data_buffer, data, len);
             t->num_bytes = len;
+            s_tx += len;
             INF_INC();
             if (usb_host_transfer_submit(t) != ESP_OK) out_done(t);
             return;
@@ -561,6 +578,7 @@ static void usb_send(uint8_t *data, uint16_t len)
         int skip = s_d.serial ? 0 : 1;      /* USB: the endpoint says it's ACL; serial: the type byte does */
         memcpy(t->data_buffer, data + skip, len - skip);
         t->num_bytes = len - skip;
+        if (s_d.serial) s_tx += len;
         INF_INC();
         if (usb_host_transfer_submit(t) != ESP_OK) out_done(t);
     }
@@ -592,6 +610,19 @@ bool lx_bt_usb_serial_stats(uint32_t *rx, uint32_t *skipped)
     if (!lx_bt_usb_present() || !s_d.serial) return false;
     *rx = s_rx;
     *skipped = s_resync;
+    return true;
+}
+bool lx_bt_usb_serial(lx_bt_serial_t *o)
+{
+    if (!lx_bt_usb_present() || !s_d.serial) return false;
+    *o = (lx_bt_serial_t){ .baud = s_d.baud, .tx = s_tx, .rx = s_rx, .skipped = s_resync, .cut = s_cut };
+    return true;
+}
+bool lx_bt_usb_rate(uint32_t baud)
+{
+    if (baud && (baud < 250000 || baud > 1500000 || 3000000 % baud)) return false;
+    if (!lx_bt_usb_present() || s_d.serial != SER_FTDI) return false;
+    s_rate = baud;
     return true;
 }
 bool lx_bt_usb_present(void) { return s_present && !s_d.gone; }
@@ -718,6 +749,19 @@ static bool rtl_load(void)
 
 static bool open_stream(void);
 
+/* Serial test: the dongle answers at the old rate and changes, then this side does (client task) */
+static bool change_rate(uint32_t b)
+{
+    uint8_t par[4] = { b & 0xFF, b >> 8 & 0xFF, b >> 16 & 0xFF, b >> 24 };
+    if (!probe_ok(0xFC7D, par, 4, 1000, 1)) return false;
+    s_rate_ok = false;
+    s_rate_req = b;
+    for (int i = 0; i < 100 && s_rate_req; i++) vTaskDelay(pdMS_TO_TICKS(10));
+    vTaskDelay(pdMS_TO_TICKS(20));
+    ESP_LOGI(TAG, "%s: %lu baud%s", s_d.name, (unsigned long)b, s_rate_ok ? "" : " failed");
+    return s_rate_ok;
+}
+
 bool lx_bt_usb_open(void)
 {
     s_opening = true;
@@ -751,6 +795,11 @@ static bool open_stream(void)
     s_fake_p1 = s_fake_le = false;
     s_le_share = 0;
     s_why = "";
+    uint32_t rate = s_rate ? s_rate : 750000;
+    if (s_d.serial == SER_FTDI && s_d.baud != rate && !change_rate(rate)) {
+        s_why = "The dongle did not change its speed: unplug it and plug it in again";
+        return false;
+    }
     bool got = probe(0x0C03, 3000);                            /* HCI Reset first: a dongle can be slow to wake */
     if (got && !s_d.serial && !rtl_load()) return false;      /* a Realtek 8761B gets its firmware */
     got = got && probe(0x1003, 2000);
@@ -990,6 +1039,7 @@ static uint16_t ch34x_divisor(uint32_t speed)
 /* 921600 8N1, no flow control, DTR and RTS released (on an ESP32 dev board they drive EN and IO0) */
 static bool serial_setup(void)
 {
+    s_d.baud = s_d.serial == SER_FTDI ? 750000 : SER_BAUD;
     if (s_d.serial == SER_CH34X) {
         uint8_t ver[2] = { 0 };
         if (!ser_ctrl(0xC0, 0x5F, 0, 0, ver, 2) || !ser_ctrl(0x40, 0xA1, 0, 0, NULL, 0)) return false;  /* version, init */
@@ -1173,6 +1223,14 @@ static void client_task(void *arg)
     for (;;) {
         usb_host_client_handle_events(s_client, pdMS_TO_TICKS(50));
         while (s_nnew) open_dongle(s_new[--s_nnew]);
+        if (s_rate_req) {                   /* change_rate: ser_ctrl borrows cmd[0], so its last command goes first */
+            uint32_t b = s_rate_req;
+            pump(500, &s_d.cmd_busy[0]);
+            s_rate_ok = s_present && !s_d.gone && s_d.serial == SER_FTDI && !s_d.cmd_busy[0] &&
+                        ser_ctrl(0x40, 0x03, 3000000 / b, 0, NULL, 0);
+            if (s_rate_ok) s_d.baud = b;
+            s_rate_req = 0;
+        }
         if (s_present && s_d.gone && s_d.dev) close_dongle();
         else if (s_present && s_d.restarted) {
             /* As if unplugged and plugged in again: Bluedroid stops, the dongle is reset and

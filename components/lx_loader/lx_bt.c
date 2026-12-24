@@ -483,6 +483,9 @@ static const char *dl_status(void)
     uint32_t rx, skipped;
     if (lx_bt_usb_serial_stats(&rx, &skipped))          /* ESP32 dongle: bytes in, bytes skipped resyncing */
         OUT(", \"serial_rx\": %lu, \"serial_skipped\": %lu", (unsigned long)rx, (unsigned long)skipped);
+    lx_bt_serial_t ser;
+    if (lx_bt_usb_serial(&ser)) OUT(", \"serial_cut\": %lu, \"serial_baud\": %lu", (unsigned long)ser.cut, (unsigned long)ser.baud);
+    OUT(", \"scanning\": %d", lx_bt_speaker_scanning());
     OUT(",\n \"speaker\": {\"name\": ");
     json_str(&o, end, lx_bt_speaker_name());
     lx_bt_spk_state_t st = lx_bt_speaker_state();
@@ -611,6 +614,36 @@ static int tune_job(void *a)
     return 0;
 }
 
+/* The ESP32 dongle's serial line: n echoes of 251 bytes, then what each side counted. Between two calls,
+ * the dongle's tx minus our rx is what got lost on the way here (both count the answer to one stats call). */
+static int link_job(void *a)
+{
+    static EXT_RAM_BSS_ATTR uint8_t par[251], r[255];
+    int n = atoi(a), sent = 0, bad = 0, silent = 0;
+    char *o = s_dl, *end = s_dl + sizeof(s_dl) - 1;
+    int64_t t = esp_timer_get_time();
+    for (; sent < n && sent < 1000 && silent < 5; sent++) {
+        for (int k = 0; k < 251; k++) par[k] = (uint8_t)(sent * 31 + k * 7);
+        int got = lx_bt_usb_ask(0xFC7B, par, 251, r, sizeof(r));
+        if (got != 251 || memcmp(r, par, 251)) bad++;
+        if (got == -1) silent++;
+    }
+    t = esp_timer_get_time() - t;
+    lx_bt_serial_t s;
+    int got = lx_bt_usb_ask(0xFC7C, NULL, 0, r, sizeof(r));
+    if (!lx_bt_usb_serial(&s)) { OUT("not an ESP32 dongle on a serial line"); return 0; }
+    OUT("{\"baud\": %lu, \"echoes\": %d, \"bad\": %d, \"silent\": %d, \"ms\": %d, \"tx\": %lu, \"rx\": %lu, \"skipped\": %lu, \"cut\": %lu",
+        (unsigned long)s.baud, sent, bad, silent, (int)(t / 1000), (unsigned long)s.tx, (unsigned long)s.rx,
+        (unsigned long)s.skipped, (unsigned long)s.cut);
+    if (got == 32) {
+        static const char *const k[] = { "rx", "tx", "rx_pkts", "tx_pkts", "resync", "dropped", "overflow", "errors" };
+        for (int i = 0; i < 8; i++)
+            OUT(", \"dongle_%s\": %lu", k[i], (unsigned long)(r[4 * i] | r[4 * i + 1] << 8 | r[4 * i + 2] << 16 | (uint32_t)r[4 * i + 3] << 24));
+    } else OUT(", \"dongle_error\": %d", got);
+    OUT("}");
+    return 1;
+}
+
 static const char *dl_results(void)
 {
     char *o = s_dl, *end = s_dl + sizeof(s_dl) - 1;
@@ -652,6 +685,15 @@ const char *lx_bt_devlink(const char *cmd)
         lx_bt_run(radio_job, NULL);
         return s_dl;
     }
+    if (!strncmp(cmd, "link ", 5)) {
+        if (!s_running || !s_classic) return "no Bluetooth dongle in use";
+        lx_bt_run(link_job, (void *)(cmd + 5));
+        return s_dl;
+    }
+    if (!strncmp(cmd, "baud ", 5)) return lx_bt_usb_rate((uint32_t)atoi(cmd + 5)) ? "ok" : "refused";
+    if (!strcmp(cmd, "hold on"))
+        return lx_bt_acquire(LX_BT_USER_TEST, true, NULL) ? "ok" : lx_bt_usb_why()[0] ? lx_bt_usb_why() : "Bluetooth did not start";
+    if (!strcmp(cmd, "hold off")) { lx_bt_release(LX_BT_USER_TEST); return "ok"; }
     if (!strcmp(cmd, "speaker on")) { lx_bt_speaker_enable(true); return "ok"; }
     if (!strcmp(cmd, "speaker off")) { lx_bt_speaker_enable(false); return "ok"; }
     if (!strncmp(cmd, "speaker ", 8) && parse_addr(cmd + 8, a)) {
@@ -662,7 +704,8 @@ const char *lx_bt_devlink(const char *cmd)
     if (!strcmp(cmd, "forget-speaker")) { lx_bt_speaker_forget(); return "ok"; }
     if (!strcmp(cmd, "forget-pads")) { lx_bt_pads_forget_all(); return "ok"; }
     return "commands: status | scan | results | pair <addr> | speaker <addr> [name] | speaker on|off | "
-           "forget-speaker | forget-pads | radio | tune off|bitpool N|span MHz|mbit 2|3|wifi dBm|mute 0|1|master";
+           "forget-speaker | forget-pads | radio | tune off|bitpool N|span MHz|mbit 2|3|wifi dBm|mute 0|1|master | "
+           "hold on|off | link ECHOES | baud N";
 }
 
 #else   /* no Bluedroid: no dongle, no speaker */
