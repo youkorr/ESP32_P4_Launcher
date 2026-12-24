@@ -966,6 +966,14 @@ esp_err_t lx_net_ap_start(const char *ssid, const char *password, uint8_t channe
 
 void lx_net_ap_stop(void) { call(CMD_AP_STOP, NULL); }
 
+bool lx_net_tx_power(int dbm)
+{
+    int own = bsp_wifi_max_tx_qdbm();
+    esp_err_t e = esp_wifi_set_max_tx_power((int8_t)(dbm > 0 ? dbm * 4 : own > 0 ? own : 80));
+    if (e != ESP_OK) ESP_LOGW(TAG, "transmit power: %s", esp_err_to_name(e));
+    return e == ESP_OK;
+}
+
 int lx_net_channel(void)
 {
     return s_started && !s_paused && s_state == LX_NET_CONNECTED ? s_sta_chan : 0;

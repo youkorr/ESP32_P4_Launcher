@@ -17,6 +17,9 @@ target_compile_definitions(${COMPONENT_LIB} PRIVATE LX_HOSTED_MAJOR=${hosted_maj
 if(CONFIG_ESP_HOSTED_HOST_FEAT_BT OR CONFIG_ESP_HOSTED_ENABLE_BT_BLUEDROID OR CONFIG_ESP_HOSTED_ENABLE_BT_NIMBLE)
     if(CONFIG_BT_BLUEDROID_ENABLED)
         target_compile_definitions(${COMPONENT_LIB} PRIVATE LX_BT_BLUEDROID=1)
+        if(CONFIG_BT_A2DP_ENABLE)   # the speaker's sound rate (lx_bt_speaker.c)
+            target_link_options(${COMPONENT_LIB} INTERFACE "-Wl,--wrap=bta_av_co_audio_get_sbc_config")
+        endif()
         # Realtek RTL8761B(U) USB dongles: firmware sent at start (lx_bt_usb.c), third_party/rtl_bt/README.md
         target_add_binary_data(${COMPONENT_LIB} "${CMAKE_CURRENT_LIST_DIR}/../../third_party/rtl_bt/rtl8761bu_fw.bin" BINARY)
         target_add_binary_data(${COMPONENT_LIB} "${CMAKE_CURRENT_LIST_DIR}/../../third_party/rtl_bt/rtl8761bu_config.bin" BINARY)

@@ -55,6 +55,16 @@ void lx_bt_pads_cancel_open(void);                  /* lx_bt task: a pending BLE
 uint32_t lx_bt_speaker_taken(void);             /* audio frames Bluedroid took for the speaker (status) */
 bool lx_bt_usb_serial_stats(uint32_t *rx, uint32_t *skipped);  /* ESP32 dongle: H4 bytes in / skipped; false = not one */
 uint32_t lx_bt_usb_sent(void);                  /* ACL packets sent to the dongle (status) */
+/* Radio test (DevLink "bt radio", "bt tune"): what the dongle does on the air */
+typedef struct { uint32_t packets, bytes, held_avg_us, held_max_us; } lx_bt_traffic_t;
+void lx_bt_usb_traffic(lx_bt_traffic_t *o);     /* totals; the times are since the last call */
+int  lx_bt_usb_link(const uint8_t *addr);       /* a Classic link's handle, -1: none */
+int  lx_bt_usb_ask(uint16_t op, const uint8_t *par, int n, uint8_t *ret, int max);  /* length, or < 0 (-1 - HCI error) */
+typedef struct { bool playing; int rate, bitpool_min, bitpool_max, bitpool_cap, mtu, mode, afh_status; } lx_bt_sound_t;
+void lx_bt_speaker_sound(lx_bt_sound_t *o);
+void lx_bt_speaker_bitpool(int cap);            /* lx_bt task; 0: Bluedroid's choice (328 kbit/s) */
+void lx_bt_speaker_mute(bool on);               /* lx_bt task; the link stays, no sound goes out */
+bool lx_bt_speaker_linked(uint8_t addr[6]);
 uint32_t lx_bt_pads_still_ms(void);                /* since any connected pad's last input change (UINT32_MAX: none) */
 bool lx_bt_pads_stats(const uint8_t *addr, lx_hidpad_stats_t *out);   /* a connected pad's report timing */
 void lx_bt_pads_stack_up(void);                     /* on the lx_bt task, Bluedroid just started on a dongle */

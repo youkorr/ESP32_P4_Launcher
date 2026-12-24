@@ -80,6 +80,51 @@ static uint32_t s_dropped, s_short;
 static volatile uint32_t s_taken;      /* frames Bluedroid took (status) */
 static volatile bool s_playing;
 static void start_job(void *a);
+static volatile bool s_mute;            /* test: the link stays, no sound goes out (lx_bt_speaker_mute) */
+static volatile int  s_afh_stat = -1;   /* the dongle's answer to the last channel map: 0 = taken */
+
+/* ── Sound rate ─────────────────────────────────────────────────────────── *
+ * Bluedroid's encoder aims at 328 kbit/s and offers no setting. It asks this function which bitpools the
+ * speaker takes, and stays under the top one: a lower top is less to send over the air. The speaker
+ * follows by itself (every SBC frame says its bitpool). Linked with --wrap (CMakeLists.txt). */
+typedef struct { uint8_t samp_freq, ch_mode, block_len, num_subbands, alloc_mthd, max_bitpool, min_bitpool; } sbc_cie_t;
+bool __real_bta_av_co_audio_get_sbc_config(sbc_cie_t *c, uint16_t *mtu);
+bool __wrap_bta_av_co_audio_get_sbc_config(sbc_cie_t *c, uint16_t *mtu);
+void btc_a2dp_source_encoder_update(void);
+
+static volatile int s_bp_cap;           /* 0: Bluedroid's own choice */
+static volatile int s_bp_min, s_bp_max, s_mtu, s_mode;
+
+bool __wrap_bta_av_co_audio_get_sbc_config(sbc_cie_t *c, uint16_t *mtu)
+{
+    bool sbc = __real_bta_av_co_audio_get_sbc_config(c, mtu);
+    s_bp_min = c->min_bitpool;
+    s_bp_max = c->max_bitpool;
+    s_mtu = *mtu;
+    s_mode = c->ch_mode;
+    int cap = s_bp_cap;
+    if (cap && cap < c->max_bitpool) c->max_bitpool = (uint8_t)(cap > c->min_bitpool ? cap : c->min_bitpool);
+    return sbc;
+}
+
+/* lx_bt task */
+void lx_bt_speaker_bitpool(int cap)
+{
+    s_bp_cap = cap;
+    if (s_playing) btc_a2dp_source_encoder_update();
+}
+
+void lx_bt_speaker_sound(lx_bt_sound_t *o)
+{
+    o->playing = s_playing;
+    o->rate = s_rate;
+    o->bitpool_min = s_bp_min;
+    o->bitpool_max = s_bp_max;
+    o->bitpool_cap = s_bp_cap;
+    o->mtu = s_mtu;
+    o->mode = s_mode;
+    o->afh_status = s_afh_stat;
+}
 
 /* ── Saved speaker ──────────────────────────────────────────────────────── */
 
@@ -259,6 +304,23 @@ static void retry_job(void *a)
 
 uint32_t lx_bt_speaker_taken(void) { return s_taken; }
 
+bool lx_bt_speaker_linked(uint8_t addr[6])
+{
+    if (!s_linked) return false;
+    memcpy(addr, s_addr, 6);
+    return true;
+}
+
+/* lx_bt task */
+void lx_bt_speaker_mute(bool on)
+{
+    if (on == s_mute) return;
+    s_mute = on;
+    if (!s_linked) return;
+    if (on) esp_a2d_media_ctrl(ESP_A2D_MEDIA_CTRL_SUSPEND);
+    else start_job(NULL);
+}
+
 static void retry_tick(TimerHandle_t t)
 {
     (void)t;
@@ -286,6 +348,7 @@ static void a2d_cb(esp_a2d_cb_event_t ev, esp_a2d_cb_param_t *p)
                 break;
             }
             s_linked = true;
+            s_mute = false;
             s_state = LX_BT_SPK_CONNECTED;
             s_fails = s_wait = 0;
             set_err("");
@@ -331,7 +394,7 @@ static void a2d_cb(esp_a2d_cb_event_t ev, esp_a2d_cb_param_t *p)
             audio_off();
             if (s_linked) {
                 s_state = LX_BT_SPK_CONNECTED;
-                lx_bt_post(start_job, NULL);        /* the speaker paused us: ask again */
+                if (!s_mute) lx_bt_post(start_job, NULL);   /* the speaker paused us: ask again */
             }
         }
         break;
@@ -476,6 +539,10 @@ static void scan_done_job(void *a)
 static void gap_cb(esp_bt_gap_cb_event_t ev, esp_bt_gap_cb_param_t *p)
 {
     switch (ev) {
+    case ESP_BT_GAP_SET_AFH_CHANNELS_EVT:
+        s_afh_stat = p->set_afh_channels.stat;
+        if (s_afh_stat) ESP_LOGW(TAG, "the dongle refused the channel map (%d)", s_afh_stat);
+        break;
     case ESP_BT_GAP_DISC_RES_EVT:
         found(p);
         break;
