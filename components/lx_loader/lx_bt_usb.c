@@ -100,6 +100,7 @@ static EXT_RAM_BSS_ATTR uint8_t s_acl[1 + ACL_BUF];
 static int      s_acl_len;
 static uint8_t  s_h4;                   /* serial: 0 = waiting for a type byte, H4_EVT / H4_ACL = in that packet */
 static volatile bool s_discard;         /* serial: drop what comes in (the ESP32's boot banner) */
+static uint32_t s_dropped;              /* serial: bytes dropped that way */
 static uint32_t s_resync;               /* serial: bytes skipped looking for a packet start */
 static uint32_t s_rx;                   /* serial: bytes received while streaming */
 
@@ -377,7 +378,7 @@ static void acl_feed(const uint8_t *p, int n)
  * and are back at 0 when the packet is complete. Bytes that can't start a packet are skipped. */
 static void h4_feed(const uint8_t *p, int n)
 {
-    if (s_discard) return;
+    if (s_discard) { s_dropped += n; return; }
     s_rx += n;
     while (n > 0) {
         if (!s_h4) {
@@ -925,18 +926,27 @@ static bool find_serial(const usb_device_desc_t *dd, const usb_config_desc_t *cf
 }
 
 /* A transfer from the client task, waited for here (callbacks run in usb_host_client_handle_events) */
-static volatile bool s_sync_done;
-static void sync_cb(usb_transfer_t *t) { (void)t; s_sync_done = true; }
+static volatile bool s_sync_wait;
+static void sync_cb(usb_transfer_t *t) { (void)t; s_sync_wait = false; }
+
+/* Client task: handles USB events for ms, or until *busy is false. By the clock: the call returns at every
+ * event, and an FTDI chip sends its status every few ms with nothing on the line */
+static void pump(int ms, const volatile bool *busy)
+{
+    int64_t end = esp_timer_get_time() + ms * 1000LL;
+    while ((busy ? *busy : !s_d.gone) && esp_timer_get_time() < end)
+        usb_host_client_handle_events(s_client, pdMS_TO_TICKS(10));
+}
 
 static bool sync_xfer(usb_transfer_t *t, bool control)
 {
     usb_transfer_cb_t cb = t->callback;
     t->callback = sync_cb;
-    s_sync_done = false;
+    s_sync_wait = true;
     esp_err_t e = control ? usb_host_transfer_submit_control(s_client, t) : usb_host_transfer_submit(t);
-    for (int i = 0; e == ESP_OK && !s_sync_done && i < 100; i++) usb_host_client_handle_events(s_client, pdMS_TO_TICKS(10));
-    bool ok = e == ESP_OK && s_sync_done && t->status == USB_TRANSFER_STATUS_COMPLETED;
-    if (s_sync_done || e != ESP_OK) t->callback = cb;      /* else it is still out: the device gets closed */
+    if (e == ESP_OK) pump(1000, &s_sync_wait);
+    bool ok = e == ESP_OK && !s_sync_wait && t->status == USB_TRANSFER_STATUS_COMPLETED;
+    if (!s_sync_wait || e != ESP_OK) t->callback = cb;      /* else it is still out: the device gets closed */
     return ok;
 }
 
@@ -1021,6 +1031,7 @@ static bool ser_rts(bool on)
 static bool serial_identify(void)
 {
     s_h4 = 0;
+    s_dropped = 0;
     s_discard = true;
     s_streaming = true;
     for (int i = 0; i < N_BULKIN; i++) {
@@ -1028,11 +1039,12 @@ static bool serial_identify(void)
         if (usb_host_transfer_submit(s_d.in[i]) != ESP_OK) INF_DEC();
     }
     if (ser_rts(true)) {
-        for (int i = 0; i < 10 && !s_d.gone; i++) usb_host_client_handle_events(s_client, pdMS_TO_TICKS(10));
+        pump(100, NULL);
         ser_rts(false);
     }
-    for (int i = 0; i < 120 && !s_d.gone; i++) usb_host_client_handle_events(s_client, pdMS_TO_TICKS(10));
+    pump(1200, NULL);
     bool ok = false;
+    uint32_t rx = s_rx;
     for (int a = 0; a < 3 && !ok && !s_d.gone; a++) {
         s_discard = false;
         s_h4 = 0;
@@ -1044,13 +1056,16 @@ static bool serial_identify(void)
         memcpy(t->data_buffer, c, sizeof(c));
         t->num_bytes = sizeof(c);
         if (!sync_xfer(t, false)) break;
-        for (int i = 0; i < 60 && s_probe; i++) usb_host_client_handle_events(s_client, pdMS_TO_TICKS(10));
+        pump(600, &s_probe);
         ok = !s_probe && s_pev[2] >= 19 && !s_pev[6] && !memcmp(s_pev + 7, "LXBT", 4);
     }
     s_probe = false;
     if (ok)
         snprintf(s_d.name, sizeof(s_d.name), "ESP32 dongle %u.%u.%u (%s)", s_pev[12], s_pev[13], s_pev[14],
                  s_d.serial == SER_CH34X ? "CH34x" : s_d.serial == SER_FTDI ? "FTDI" : "CP210x");
+    else        /* a banner and no answer: another program, or another rate; nothing at all: no reset or a dead line */
+        ESP_LOGW(TAG, "%s: no dongle's answer (%lu bytes while it started, %lu after)", s_d.name,
+                 (unsigned long)s_dropped, (unsigned long)(s_rx - rx));
     s_streaming = false;
     s_d.restarted = false;                  /* its own reset's banner doesn't count */
     usb_host_endpoint_halt(s_d.dev, s_d.ep_in);
