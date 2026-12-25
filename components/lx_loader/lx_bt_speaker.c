@@ -59,6 +59,8 @@ static char     s_name[48];
 static bool     s_saved, s_on;
 static volatile lx_bt_spk_state_t s_state = LX_BT_SPK_OFF;
 static volatile bool s_linked, s_held, s_scanning, s_scan_hold, s_ble_scan;
+static uint8_t  s_link_addr[6];     /* the speaker s_linked is about: another one may have been picked since */
+static bool     s_fresh;            /* picked from the list: called with new keys (lx_bt task) */
 static int s_fails, s_wait;         /* failed tries in a row; retry ticks still to skip */
 static volatile bool s_inquiry;    /* the dongle is inquiring (set from GAP events: cancel takes a moment) */
 static volatile int  s_paused;        /* scans and pad pairing: no reconnect attempts meanwhile */
@@ -274,6 +276,10 @@ static void connect_job(void *a)
     lx_bt_pads_cancel_open();
     s_state = LX_BT_SPK_CONNECTING;
     s_connect_t = esp_timer_get_time();
+    /* Bluedroid keeps a speaker's key, whatever dongle it was made with; the speaker has it for that dongle's address
+     * only. With another dongle it refuses (0x05), and Bluedroid then never pairs again by itself. */
+    if (s_fresh) esp_bt_gap_remove_bond_device(s_addr);
+    s_fresh = false;
     esp_err_t e = esp_a2d_source_connect(s_addr);
     if (e != ESP_OK) {
         s_state = LX_BT_SPK_RETRY;
@@ -358,6 +364,7 @@ static void a2d_cb(esp_a2d_cb_event_t ev, esp_a2d_cb_param_t *p)
                 esp_a2d_source_disconnect(p->conn_stat.remote_bda);
                 break;
             }
+            memcpy(s_link_addr, s_addr, 6);
             s_linked = true;
             s_mute = false;
             s_state = LX_BT_SPK_CONNECTED;
@@ -366,14 +373,22 @@ static void a2d_cb(esp_a2d_cb_event_t ev, esp_a2d_cb_param_t *p)
             ESP_LOGI(TAG, "connected to %s", s_name);
             lx_bt_post(start_job, NULL);
         } else if (p->conn_stat.state == ESP_A2D_CONNECTION_STATE_DISCONNECTED) {
-            if (s_saved && memcmp(p->conn_stat.remote_bda, s_addr, 6)) break;     /* one we turned away */
-            bool was = s_linked;
-            s_linked = false;
-            audio_off();
+            bool was = s_linked && !memcmp(p->conn_stat.remote_bda, s_link_addr, 6);
+            if (was) {
+                s_linked = false;
+                audio_off();
+            }
+            if (s_saved && memcmp(p->conn_stat.remote_bda, s_addr, 6)) {
+                if (was) lx_bt_post(connect_job, NULL);     /* the speaker before: now the one picked */
+                break;                                      /* else one we turned away */
+            }
             s_state = s_on && s_saved ? LX_BT_SPK_RETRY : LX_BT_SPK_OFF;
             if (was) ESP_LOGI(TAG, "disconnected (%s)", p->conn_stat.disc_rsn == ESP_A2D_DISC_RSN_NORMAL ? "normal" : "link lost");
             else {
-                set_err("speaker not found: is it on?");
+                char t[sizeof(s_err)];
+                const char *why = lx_bt_usb_call_why();
+                snprintf(t, sizeof(t), "The speaker %s", why);
+                set_err(why[0] ? t : "speaker not found: is it on?");
                 /* next call in ticks: 1, 2, 4, 6, 6.. alone; 3, 6, 12, 12.. with a controller connected */
                 int f = s_fails < 3 ? s_fails : 3;
                 int ticks = lx_bt_pads_linked() ? (f >= 2 ? 12 : 3 << f) : (f >= 3 ? 6 : 1 << f);
@@ -746,6 +761,8 @@ static pick_t s_pick;
 static void pick_job(void *a)
 {
     (void)a;
+    /* being called already: a second tap must not cut that off */
+    if (s_state == LX_BT_SPK_CONNECTING && !s_linked && !memcmp(s_addr, s_pick.addr, 6)) return;
     if (s_scanning) esp_bt_gap_cancel_discovery();
     if (s_linked && memcmp(s_addr, s_pick.addr, 6)) esp_a2d_source_disconnect(s_addr);
     memcpy(s_addr, s_pick.addr, 6);
@@ -755,6 +772,7 @@ static void pick_job(void *a)
     s_state = LX_BT_SPK_RETRY;
     s_fails = s_wait = 0;                   /* the last speaker's failures don't make this one wait */
     s_picked = s_scanning;
+    s_fresh = !s_linked || memcmp(s_addr, s_link_addr, 6);
     if (!s_linked) connect_job(NULL);
 }
 

@@ -410,9 +410,11 @@ static void saved_add_job(void *a)
 
 static void pair_failed_job(void *a)
 {
-    const char *why = a;
+    const char *why = a, *call = why ? "" : lx_bt_usb_call_why();
+    char t[sizeof(s_err)];
+    snprintf(t, sizeof(t), "The controller %s", call);
     pairing_end();
-    set_err(why ? why : "Pairing failed: is the controller in pairing mode?");
+    set_err(why ? why : call[0] ? t : "Pairing failed: is the controller in pairing mode?");
     let_go();
 }
 
@@ -998,6 +1000,8 @@ static void pair_job(void *a)
         esp_ble_remove_bond_device(s_pair.addr);    /* fresh keys */
         ok = ble_open(s_pair.addr, s_pair.addr_type, true);
     } else {
+        /* fresh keys here too: an old one is another dongle's (connect_job in lx_bt_speaker.c) */
+        if (!conn_by_addr(s_pair.addr)) esp_bt_gap_remove_bond_device(s_pair.addr);
         ok = esp_bt_hid_host_connect(s_pair.addr) == ESP_OK;
     }
     s_pair_t = xTaskGetTickCount();             /* the time limit counts from the request, not the waits above */

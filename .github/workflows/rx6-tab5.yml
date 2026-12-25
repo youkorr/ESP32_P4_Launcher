@@ -21,7 +21,7 @@ jobs:
       BOARD: ${{ matrix.board }}
       PROFILE: ${{ matrix.profile }}
       TURN: ${{ matrix.turn }}
-      VERSION: 0.52.1-${{ matrix.profile }}.bt6.r${{ matrix.turn }}
+      VERSION: 0.52.1-${{ matrix.profile }}.bt7.r${{ matrix.turn }}
     steps:
       - uses: actions/checkout@v4
         with:
@@ -137,15 +137,15 @@ jobs:
         with:
           path: /tmp/fw
       - run: |
-          mkdir USB29
+          mkdir USB31
           for dir in /tmp/fw/launcher-0521-*; do
             (cd "$dir" && sha256sum -c SHA256SUMS)
-            cp "$dir"/launcher_*.bin USB29/
+            cp "$dir"/launcher_*.bin USB31/
           done
-          cd USB29
+          cd USB31
           test "$(ls *.bin | wc -l)" = 2
           # _full: everything, for a flasher at 0x0. _sd: the launcher alone, for /sd/update/launcher.bin
-          for f in *_full.bin; do b="${f%_full.bin}"; mv "$f" "${b}_bt6_full.bin"; mv "$b.bin" "${b}_bt6_sd.bin"; done
+          for f in *_full.bin; do b="${f%_full.bin}"; mv "$f" "${b}_bt7_full.bin"; mv "$b.bin" "${b}_bt7_sd.bin"; done
           (cd /tmp/fw/atom-dongle && sha256sum -c SHA256SUMS)
           cp /tmp/fw/atom-dongle/*.bin /tmp/fw/atom-dongle/SOURCE.txt .
           sha256sum *.bin > SHA256SUMS
