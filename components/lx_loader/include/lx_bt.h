@@ -63,6 +63,7 @@ lx_bt_spk_state_t lx_bt_speaker_state(void);
 const char *lx_bt_speaker_name(void);           /* saved speaker, "" when none */
 bool        lx_bt_speaker_scan(void);           /* inquiry + BLE scan for ~10 s; false: no dongle */
 int         lx_bt_speaker_results(lx_bt_found_t *out, int max);    /* -1 while scanning */
+int         lx_bt_speaker_found(lx_bt_found_t *out, int max);      /* those found so far; a new one comes last */
 void        lx_bt_speaker_pick(const uint8_t addr[6], const char *name);   /* save, pair, connect */
 void        lx_bt_speaker_enable(bool on);      /* connect to / let go of the saved speaker */
 bool        lx_bt_speaker_enabled(void);

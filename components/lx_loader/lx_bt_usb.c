@@ -110,6 +110,60 @@ static int64_t  s_h4_us;                /* serial: when the last bytes came */
 static uint32_t s_rate;                 /* serial test: the rate to run at (FTDI only), 0 = the dongle's boot rate */
 static volatile uint32_t s_rate_req;    /* ... asked of the client task, which clears it */
 static volatile bool s_rate_ok;
+static char     s_loss[96];             /* how the dongle was last lost (status) */
+static uint32_t s_losses;
+
+/* Commands sent and not answered yet. Bluedroid waits for each answer without a limit: one lost while the
+ * stack starts stopped the lx_bt task for good, and with it everything that waits for it (DevLink too). */
+#define N_PEND    16
+#define SILENT_US 5000000LL             /* while Bluedroid starts; an ESP32 dongle at work gets 30 s */
+static struct { uint8_t cmd[6]; uint8_t len; int64_t t; } s_pend[N_PEND];      /* t: when, 0 = free */
+static portMUX_TYPE s_pend_mux = portMUX_INITIALIZER_UNLOCKED;
+static volatile bool s_starting;        /* Bluedroid is starting on the dongle (lx_bt_usb_open .. _started) */
+static int s_bad_starts;                /* in a row: the dongle was lost before the start was over */
+
+static void pend_add(const uint8_t *cmd, int len)
+{
+    int64_t now = esp_timer_get_time();
+    portENTER_CRITICAL(&s_pend_mux);
+    int k = 0;
+    for (int i = 1; i < N_PEND; i++) if (s_pend[i].t < s_pend[k].t) k = i;      /* a free one, or the oldest */
+    s_pend[k].len = (uint8_t)(len < 6 ? len : 6);
+    memcpy(s_pend[k].cmd, cmd, s_pend[k].len);
+    s_pend[k].t = now;
+    portEXIT_CRITICAL(&s_pend_mux);
+}
+
+/* The oldest one (op < 0: of any command) is answered, or taken back; its first bytes go to cmd. 0: none */
+static int pend_take(int op, uint8_t *cmd)
+{
+    int k = -1, len = 0;
+    portENTER_CRITICAL(&s_pend_mux);
+    for (int i = 0; i < N_PEND; i++)
+        if (s_pend[i].t && (op < 0 || (s_pend[i].cmd[1] | s_pend[i].cmd[2] << 8) == op) &&
+            (k < 0 || s_pend[i].t < s_pend[k].t)) k = i;
+    if (k >= 0) {
+        len = s_pend[k].len;
+        if (cmd) memcpy(cmd, s_pend[k].cmd, len);
+        s_pend[k].t = 0;
+    }
+    portEXIT_CRITICAL(&s_pend_mux);
+    return len;
+}
+
+/* How long the oldest one has been waiting, and which it is */
+static int64_t pend_age(uint16_t *op)
+{
+    int64_t t = 0;
+    portENTER_CRITICAL(&s_pend_mux);
+    for (int i = 0; i < N_PEND; i++)
+        if (s_pend[i].t && (!t || s_pend[i].t < t)) {
+            t = s_pend[i].t;
+            *op = (uint16_t)(s_pend[i].cmd[1] | s_pend[i].cmd[2] << 8);
+        }
+    portEXIT_CRITICAL(&s_pend_mux);
+    return t ? esp_timer_get_time() - t : 0;
+}
 
 /* ── Up: events and ACL data to Bluedroid ───────────────────────────────── */
 
@@ -327,6 +381,8 @@ static void evt_feed(const uint8_t *p, int n)
         n -= k;
         if (s_ev_len >= 2 && s_ev_len == 2 + s_ev[2]) {
             s_ev[0] = H4_EVT;
+            if (s_ev[1] == 0x0E && s_ev[2] >= 3) pend_take(s_ev[4] | s_ev[5] << 8, NULL);
+            else if (s_ev[1] == 0x0F && s_ev[2] >= 4) pend_take(s_ev[5] | s_ev[6] << 8, NULL);
             if (s_probe && s_ev[1] == 0x0E && s_ev[2] >= 3 && (s_ev[4] | s_ev[5] << 8) == s_probe_op) {
                 memcpy(s_pev, s_ev, 1 + s_ev_len);      /* the probe's reply: kept here */
                 s_probe = false;
@@ -389,8 +445,8 @@ static void h4_feed(const uint8_t *p, int n)
     s_rx += n;
     /* The dongle sends whole packets. One that stops midway lost bytes on the serial line: without this
      * the parser would take the next answers for its end, or wait for it for good */
-    int64_t now = esp_timer_get_time();
-    if (s_h4 && now - s_h4_us > 50000) {
+    int64_t now = esp_timer_get_time(), quiet = now - s_h4_us;
+    if (s_h4 && quiet > 50000) {
         s_cut++;
         s_h4 = 0;
         s_ev_len = s_acl_len = 0;
@@ -405,6 +461,10 @@ static void h4_feed(const uint8_t *p, int n)
                  * forgotten the links Bluedroid still counts on. From here nothing reaches Bluedroid
                  * (junk that looks like a packet would be taken for one: it crashed the stack). */
                 s_resync++;
+                if (s_streaming && s_present && !s_d.restarted) {   /* a restart is quiet first; a lost byte is not */
+                    int o = snprintf(s_loss, sizeof(s_loss), "junk after %d ms of silence:", (int)(quiet / 1000));
+                    for (int i = 0; i < n && i < 12; i++) o += snprintf(s_loss + o, sizeof(s_loss) - o, " %02X", p[i]);
+                }
                 if (s_streaming) s_d.restarted = true;
             }
             p++;
@@ -473,9 +533,32 @@ static void out_done(usb_transfer_t *t)
  * without waiting. Except Disconnect: shutting down with links up, Bluedroid disconnects each and waits
  * for Disconnection Complete, and its fallback timer fired after the stack was gone (a crash in
  * bta_sys_event). So a Disconnect is done here: accepted, then the link is reported closed. */
+/* While it starts, Bluedroid asks some thirty questions one by one. It wants each one answered with Command
+ * Complete (a refusal leaves it waiting for good) and asserts on a failed one or on a controller without LE.
+ * So for a dongle lost on the way they are answered here, all done, with the few values it checks: the start
+ * ends at once, and lost_job stops the stack right after. */
+static void ghost(const uint8_t *cmd, int len)
+{
+    uint8_t *r = heap_caps_calloc(1, 1 + 2 + 254, MALLOC_CAP_8BIT);
+    if (!r) return;
+    uint16_t op = (uint16_t)(cmd[1] | cmd[2] << 8);
+    r[0] = H4_EVT; r[1] = 0x0E; r[2] = 254; r[3] = 1; r[4] = cmd[1]; r[5] = cmd[2];
+    if (op == 0x1003) r[7 + 4] = 0x40;                          /* features: LE */
+    else if (op == 0x1004) {                                    /* extended features: page, last page */
+        r[7] = len >= 5 ? cmd[4] : 0;
+        r[8] = 1;
+        if (r[7] == 0) r[9 + 4] = 0x40;
+        else if (r[7] == 1) r[9] = 0x07;                        /* host: SSP, LE, LE + BR/EDR */
+    } else if (op == 0x1005) { r[7] = 0xFD; r[8] = 0x03; r[10] = 4; }   /* buffers: 4 of 1021 */
+    else if (op == 0x2002) { r[7] = 251; r[9] = 2; }            /* LE buffers: 2 of 251 */
+    if (s_host_cb) s_host_cb->notify_host_recv(r, 1 + 2 + 254);
+    free(r);
+}
+
 static void refuse(const uint8_t *cmd, int len)
 {
     if (!s_host_cb) return;
+    if (s_starting) { ghost(cmd, len); return; }
     if (len >= 6 && cmd[1] == 0x06 && cmd[2] == 0x04) {
         uint8_t st[] = { H4_EVT, 0x0F, 4, 0x00, 1, 0x06, 0x04 };
         uint8_t dc[] = { H4_EVT, 0x05, 4, 0x00, cmd[4], cmd[5], 0x16 };   /* reason: local host terminated */
@@ -485,6 +568,22 @@ static void refuse(const uint8_t *cmd, int len)
     }
     uint8_t r[] = { H4_EVT, 0x0F, 4, 0x0C, 1, cmd[1], cmd[2] };
     s_host_cb->notify_host_recv(r, sizeof(r));
+}
+
+/* The dongle was lost: what it still had to answer is answered here, and its links are reported down (with one
+ * up Bluedroid took 6 s to stop, and the dongle was opened again under it) */
+static void tell_lost(void)
+{
+    uint8_t c[6];
+    int n;
+    while ((n = pend_take(-1, c)) > 0) refuse(c, n);
+    const esp_bluedroid_hci_driver_callbacks_t *cb = s_host_cb;
+    for (int i = 0; i < 4; i++) {
+        if (!s_links[i].used) continue;
+        s_links[i].used = false;
+        uint8_t dc[] = { H4_EVT, 0x05, 4, 0x00, s_links[i].h & 0xFF, s_links[i].h >> 8, 0x08 };  /* connection timeout */
+        if (cb) cb->notify_host_recv(dc, sizeof(dc));
+    }
 }
 
 static bool probe_p(uint16_t op, const uint8_t *par, int n, int ms);
@@ -535,6 +634,7 @@ static void usb_send(uint8_t *data, uint16_t len)
     if (type == H4_CMD && len >= 10 && data[1] == 0x08 && data[2] == 0x04)
         ESP_LOGI(TAG, "call cancelled");
     if (type == H4_CMD) {
+        if (len >= 4 && !(data[1] == 0x35 && data[2] == 0x0C)) pend_add(data, len);  /* that one gets no answer */
         if (len < 4 || len - 1 > CMD_MAX || !xSemaphoreTake(s_cmd_free, pdMS_TO_TICKS(500))) {
             ESP_LOGW(TAG, "command dropped");
             return;
@@ -641,7 +741,10 @@ static bool probe_p(uint16_t op, const uint8_t *par, int n, int ms)
     usb_send(cmd, 4 + n);
     bool got = xSemaphoreTake(s_probe_sem, pdMS_TO_TICKS(ms)) == pdTRUE;
     s_probe = false;
-    if (!got) ESP_LOGW(TAG, "no reply to command %04x in %d ms", op, ms);
+    if (!got) {
+        pend_take(op, NULL);                /* its own time limit: nobody waits for it any more */
+        ESP_LOGW(TAG, "no reply to command %04x in %d ms", op, ms);
+    }
     return got;
 }
 
@@ -764,11 +867,31 @@ static bool change_rate(uint32_t b)
 
 bool lx_bt_usb_open(void)
 {
+    if (s_bad_starts >= 3) {
+        s_why = "The dongle stops while Bluetooth starts on it: unplug it and plug it in again";
+        return false;
+    }
+    while (pend_take(-1, NULL)) {}
     s_opening = true;
     bool ok = open_stream();
+    s_starting = ok;
     s_opening = false;
+    if (!ok && s_d.serial && lx_bt_usb_present() && !s_d.restarted) {   /* a reset can bring this one back */
+        snprintf(s_loss, sizeof(s_loss), "no answer before Bluetooth starts");
+        s_bad_starts++;
+        s_d.restarted = true;
+    }
     return ok;
 }
+
+/* Bluedroid's start is over, well or not */
+void lx_bt_usb_started(void)
+{
+    s_starting = false;
+    if (s_present && s_streaming && !s_d.gone && !s_d.restarted) s_bad_starts = 0;
+}
+
+const char *lx_bt_usb_loss(uint32_t *n) { *n = s_losses; return s_loss; }
 
 static bool open_stream(void)
 {
@@ -842,7 +965,7 @@ int lx_bt_usb_ask(uint16_t op, const uint8_t *par, int n, uint8_t *ret, int max)
  * now; halting the endpoints returns them through their callbacks (no resubmit: not streaming) */
 void lx_bt_usb_close(void)
 {
-    s_streaming = false;
+    s_streaming = s_starting = false;
     s_host_cb = NULL;
     xSemaphoreTake(s_mx, portMAX_DELAY);
     if (s_present && !s_d.gone) {
@@ -1181,8 +1304,13 @@ static void open_dongle(uint8_t addr)
 static void close_dongle(void)
 {
     dongle_t *d = &s_d;
+    s_losses++;
+    if (!d->restarted) snprintf(s_loss, sizeof(s_loss), "unplugged");
+    ESP_LOGW(TAG, "%s lost: %s", d->name, s_loss);
+    if (s_starting || s_opening) s_bad_starts++;
     d->gone = true;
     s_streaming = false;
+    tell_lost();
     lx_bt_transport_lost();                 /* Bluedroid stops; its commands are refused meanwhile */
     uint8_t eps[] = { d->ep_evt, d->ep_in, d->ep_out };
     for (int i = 0; i < 3; i++) {
@@ -1203,12 +1331,19 @@ static void close_dongle(void)
     xSemaphoreGive(s_mx);
     lx_bt_speaker_dongle(false);
     lx_bt_pads_dongle(false);
+    /* The next dongle (or this one again) only once the stack has let go of it: opened under a stack that is
+     * still stopping, it is closed by it. A command that was on its way meanwhile is refused here. */
+    for (int i = 0; i < 700 && lx_bt_transport_busy(); i++) {
+        tell_lost();
+        vTaskDelay(pdMS_TO_TICKS(30));
+    }
 }
 
 static void client_cb(const usb_host_client_event_msg_t *msg, void *arg)
 {
     if (msg->event == USB_HOST_CLIENT_EVENT_NEW_DEV) {
         if (s_nnew < (int)sizeof(s_new)) s_new[s_nnew++] = msg->new_dev.address;
+        s_bad_starts = 0;
     } else if (msg->event == USB_HOST_CLIENT_EVENT_DEV_GONE) {
         if (s_present && msg->dev_gone.dev_hdl == s_d.dev) s_d.gone = true;
     }
@@ -1231,6 +1366,12 @@ static void client_task(void *arg)
             if (s_rate_ok) s_d.baud = b;
             s_rate_req = 0;
         }
+        uint16_t op = 0;
+        int64_t quiet = s_present && s_streaming && !s_d.gone && !s_d.restarted ? pend_age(&op) : 0;
+        if (s_starting ? quiet > SILENT_US : s_d.serial && quiet > 6 * SILENT_US) {
+            snprintf(s_loss, sizeof(s_loss), "no answer to command %04X in %d s", op, (int)(quiet / 1000000));
+            s_d.restarted = true;
+        }
         if (s_present && s_d.gone && s_d.dev) close_dongle();
         else if (s_present && s_d.restarted) {
             /* As if unplugged and plugged in again: Bluedroid stops, the dongle is reset and
@@ -1238,7 +1379,6 @@ static void client_task(void *arg)
             uint8_t addr = s_d.addr;
             ESP_LOGW(TAG, "%s restarted by itself: starting it again", s_d.name);
             close_dongle();
-            for (int i = 0; i < 100 && lx_bt_running(); i++) vTaskDelay(pdMS_TO_TICKS(30));
             open_dongle(addr);
         }
         else if (s_present && s_d.failed) {

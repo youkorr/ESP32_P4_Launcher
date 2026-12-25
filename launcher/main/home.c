@@ -1755,6 +1755,7 @@ static void wifi_tick(void)
 static lv_obj_t *s_bt_btn, *s_bt_scr, *s_bt_status, *s_bt_pads, *s_bt_list, *s_bt_note;
 static lv_obj_t *s_bt_back, *s_bt_scan, *s_bt_onoff, *s_bt_forget, *s_bt_padforget;
 static bool s_bt_scanning;
+static int  s_bt_shown;                 /* while scanning: what the list shows (devices, and how many have a name) */
 static EXT_RAM_BSS_ATTR lx_bt_found_t s_bt_found[LX_BT_MAX_FOUND];
 
 static void bt_focus(void)
@@ -1780,6 +1781,7 @@ static void on_bt_scan(lv_event_t *ev)
     lv_obj_clean(s_bt_list);
     if (lx_bt_speaker_scan()) {
         s_bt_scanning = true;
+        s_bt_shown = 0;
         lv_list_add_text(s_bt_list, "Searching... (put the speaker or controller in pairing mode)");
     } else {
         lv_list_add_text(s_bt_list, "Plug a USB Bluetooth dongle into the board first");
@@ -1846,6 +1848,38 @@ static void build_bt_screen(void)
     lv_label_set_long_mode(s_bt_note, LV_LABEL_LONG_DOT);
 }
 
+static void bt_row(int i)
+{
+    const lx_bt_found_t *f = &s_bt_found[i];
+    char buf[128];
+    const char *what = f->audio ? "" : f->hid ? (f->ble ? ", BLE controller" : ", controller") : ", not audio";
+    if (f->name[0]) snprintf(buf, sizeof(buf), "%s  (%d dBm%s)", f->name, f->rssi, what);
+    else snprintf(buf, sizeof(buf), "%02X:%02X:%02X:%02X:%02X:%02X  (%d dBm%s)", f->addr[0], f->addr[1],
+                  f->addr[2], f->addr[3], f->addr[4], f->addr[5], f->rssi, what);
+    lv_obj_t *b = lv_list_add_button(s_bt_list, f->audio ? LV_SYMBOL_AUDIO : f->hid ? LV_SYMBOL_KEYBOARD
+                                                                          : LV_SYMBOL_BLUETOOTH, buf);
+    lv_obj_set_style_outline_width(b, 2, LV_STATE_FOCUSED);
+    lv_obj_set_style_outline_color(b, C_ACCENT, LV_STATE_FOCUSED);
+    lv_obj_add_event_cb(b, on_bt_pick, LV_EVENT_CLICKED, (void *)(intptr_t)i);
+}
+
+/* While the scan runs: the devices as they come, in that order, so that a chosen row stays where it is */
+static void bt_partial(void)
+{
+    int n = lx_bt_speaker_found(s_bt_found, LX_BT_MAX_FOUND), shown = n * 100;
+    for (int i = 0; i < n; i++) shown += s_bt_found[i].name[0] != 0;
+    if (shown == s_bt_shown) return;
+    s_bt_shown = shown;
+    int row = -1;
+    for (uint32_t i = 0; i < lv_obj_get_child_count(s_bt_list); i++)
+        if (lv_obj_get_child(s_bt_list, i) == s_focused) row = i;
+    lv_obj_clean(s_bt_list);
+    lv_list_add_text(s_bt_list, "Still searching... pick yours as soon as it shows");
+    for (int i = 0; i < n; i++) bt_row(i);
+    bt_focus();
+    if (row > 0 && lv_obj_get_child(s_bt_list, row)) focus_set(lv_obj_get_child(s_bt_list, row));
+}
+
 static void bt_tick(void)
 {
     static int64_t last;
@@ -1889,22 +1923,14 @@ static void bt_tick(void)
     lv_label_set_text(s_bt_note, lx_bt_pads_error()[0] ? lx_bt_pads_error() : lx_bt_speaker_error());
     if (!s_bt_scanning) return;
     int n = lx_bt_speaker_results(s_bt_found, LX_BT_MAX_FOUND);
-    if (n < 0) return;
+    if (n < 0) { bt_partial(); return; }
     s_bt_scanning = false;
     lv_obj_clean(s_bt_list);
     for (int pass = 0; pass < 3; pass++)            /* speakers and headphones, controllers, the rest */
         for (int i = 0; i < n; i++) {
             const lx_bt_found_t *f = &s_bt_found[i];
             if ((f->audio ? 0 : f->hid ? 1 : 2) != pass) continue;
-            const char *what = f->audio ? "" : f->hid ? (f->ble ? ", BLE controller" : ", controller") : ", not audio";
-            if (f->name[0]) snprintf(buf, sizeof(buf), "%s  (%d dBm%s)", f->name, f->rssi, what);
-            else snprintf(buf, sizeof(buf), "%02X:%02X:%02X:%02X:%02X:%02X  (%d dBm%s)", f->addr[0], f->addr[1],
-                          f->addr[2], f->addr[3], f->addr[4], f->addr[5], f->rssi, what);
-            lv_obj_t *b = lv_list_add_button(s_bt_list, f->audio ? LV_SYMBOL_AUDIO : f->hid ? LV_SYMBOL_KEYBOARD
-                                                                                  : LV_SYMBOL_BLUETOOTH, buf);
-            lv_obj_set_style_outline_width(b, 2, LV_STATE_FOCUSED);
-            lv_obj_set_style_outline_color(b, C_ACCENT, LV_STATE_FOCUSED);
-            lv_obj_add_event_cb(b, on_bt_pick, LV_EVENT_CLICKED, (void *)(intptr_t)i);
+            bt_row(i);
         }
     if (!n) lv_list_add_text(s_bt_list, "Nothing found. Is the speaker or controller in pairing mode?");
     bt_focus();

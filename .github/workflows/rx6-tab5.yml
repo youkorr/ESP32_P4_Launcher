@@ -20,7 +20,7 @@ jobs:
       BOARD: ${{ matrix.board }}
       PROFILE: ${{ matrix.profile }}
       TURN: ${{ matrix.turn }}
-      VERSION: 0.52.1-${{ matrix.profile }}.bt4.r${{ matrix.turn }}
+      VERSION: 0.52.1-${{ matrix.profile }}.bt5.r${{ matrix.turn }}
     steps:
       - uses: actions/checkout@v4
         with:
@@ -136,14 +136,14 @@ jobs:
         with:
           path: /tmp/fw
       - run: |
-          mkdir USB26
+          mkdir USB27
           for dir in /tmp/fw/launcher-0521-*; do
             (cd "$dir" && sha256sum -c SHA256SUMS)
-            cp "$dir"/*_full.bin USB26/
+            cp "$dir"/*_full.bin USB27/
           done
-          cd USB26
+          cd USB27
           test "$(ls *.bin | wc -l)" = 1
-          for f in *.bin; do mv "$f" "${f%_full.bin}_bt4_full.bin"; done
+          for f in *.bin; do mv "$f" "${f%_full.bin}_bt5_full.bin"; done
           (cd /tmp/fw/atom-dongle && sha256sum -c SHA256SUMS)
           cp /tmp/fw/atom-dongle/*.bin /tmp/fw/atom-dongle/SOURCE.txt .
           sha256sum *.bin > SHA256SUMS

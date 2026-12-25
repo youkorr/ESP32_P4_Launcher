@@ -12,6 +12,7 @@
 int  lx_bt_run(int (*fn)(void *), void *arg);       /* waits for the result */
 void lx_bt_post(void (*fn)(void *), void *arg);     /* does not wait */
 void lx_bt_transport_lost(void);                    /* the dongle went away under the stack */
+bool lx_bt_transport_busy(void);                    /* ... and the stack hasn't stopped yet */
 bool lx_bt_app_holds(void);                         /* an app has the stack (its BLE interface) */
 
 /* BLE GAP and GATT client events: Bluedroid takes one callback of each, lx_bt.c hands every event
@@ -27,7 +28,9 @@ const char *lx_bt_usb_name(void);
 int  lx_bt_usb_unacked(char *buf, int size);     /* ACL packets the dongle has not completed, per link (text) */
 const esp_bluedroid_hci_driver_operations_t *lx_bt_usb_ops(void);
 bool lx_bt_usb_open(void);                          /* before Bluedroid starts on it: IN transfers go */
+void lx_bt_usb_started(void);                       /* Bluedroid's start on it is over, well or not */
 void lx_bt_usb_close(void);                         /* after Bluedroid stopped */
+const char *lx_bt_usb_loss(uint32_t *n);            /* how often a dongle was lost, and how the last time (status) */
 const char *lx_bt_usb_why(void);                    /* why the last open failed, or "" */
 
 /* lx_svc_ble_bd.c: on the lx_bt task, before Bluedroid stops */
