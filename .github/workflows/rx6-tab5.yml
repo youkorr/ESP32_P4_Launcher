@@ -2,6 +2,7 @@ name: 0.52.1 RX6 + pictures straight into the turned panel - Tab5 V1
 on:
   push:
     branches: [test/0521-tab5]
+    paths-ignore: ['atom/**', 'ATOM*/**', '.github/workflows/**']
   workflow_dispatch:
 permissions:
   contents: read

@@ -1,0 +1,64 @@
+name: ESP32 Bluetooth dongle for the ATOM Lite, low power
+on:
+  push:
+    branches: [test/0521-tab5]
+    paths: ['atom/**', '.github/workflows/atom.yml']
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  atom:
+    runs-on: ubuntu-latest
+    container: espressif/idf:v5.5.6
+    env:
+      COMMIT: 9470dbb29a399e6d27caf209a6dc4258c7e51304
+    steps:
+      - uses: actions/checkout@v4
+      - name: Build
+        shell: bash
+        run: |
+          . /opt/esp/idf/export.sh
+          git clone -q https://github.com/giltal/ESP32_BT_Dongle.git "$RUNNER_TEMP/src"
+          cp -r atom "$RUNNER_TEMP/atom"
+          cd "$RUNNER_TEMP/src"
+          git checkout -q $COMMIT
+          python ../atom/apply.py .
+          # 750000: a rate the ATOM Lite's USB chip has (no 921600 there). GPIO2 is not a LED on this board
+          printf 'CONFIG_DONGLE_BAUD=750000\nCONFIG_DONGLE_LED_GPIO=-1\n' > ../atom.defaults
+          idf.py -D "SDKCONFIG_DEFAULTS=sdkconfig.defaults;$PWD/../atom.defaults" set-target esp32 build
+          grep -Fx CONFIG_DONGLE_BAUD=750000 sdkconfig
+          grep -Fx CONFIG_DONGLE_LED_GPIO=-1 sdkconfig
+          grep -Fx CONFIG_ESP_BROWNOUT_DET=y sdkconfig
+          out="$GITHUB_WORKSPACE/out"
+          mkdir "$out"
+          cd build
+          f=esp32_bt_dongle_atom_lite_basse_puissance.bin
+          python -m esptool --chip esp32 merge_bin -o "$out/$f" @flash_args
+          python -m esptool --chip esp32 image_info esp32_bt_dongle.bin
+          cd "$out"
+          python -c "import sys; b=open(sys.argv[1],'rb').read(); assert b[0x1000]==0xe9 and b[0x10000]==0xe9 and b[0x8000:0x8002]==b'\xaa\x50' and set(b[0x9000:0xf000])=={0xff}; print(len(b))" "$f"
+          echo "https://github.com/giltal/ESP32_BT_Dongle $COMMIT + atom/ of $GITHUB_SHA, CONFIG_DONGLE_BAUD=750000 CONFIG_DONGLE_LED_GPIO=-1" > SOURCE.txt
+          sha256sum *.bin | tee SHA256SUMS
+      - uses: actions/upload-artifact@v4
+        with:
+          name: atom
+          path: out/
+          if-no-files-found: error
+  publish:
+    needs: atom
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+      actions: read
+    if: github.repository == 'youkorr/ESP32_P4_Launcher' && github.ref == 'refs/heads/test/0521-tab5'
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          name: atom
+          path: ATOM1
+      - run: |
+          (cd ATOM1 && sha256sum -c SHA256SUMS)
+          git add -f ATOM1
+          git -c user.name=github-actions -c user.email=github-actions[bot]@users.noreply.github.com commit -m 'ATOM Lite dongle, low power, image [skip ci]'
+          git push origin HEAD:refs/heads/test/0521-tab5
