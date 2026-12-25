@@ -63,6 +63,8 @@ static int s_fails, s_wait;         /* failed tries in a row; retry ticks still 
 static volatile bool s_inquiry;    /* the dongle is inquiring (set from GAP events: cancel takes a moment) */
 static volatile int  s_paused;        /* scans and pad pairing: no reconnect attempts meanwhile */
 static volatile int64_t s_connect_t;    /* when the current connect attempt started */
+static volatile bool s_a2d_up;          /* Bluedroid's sound service runs: connect requests are taken */
+static volatile bool s_picked;          /* chosen while the scan was still going: called when it has stopped */
 static volatile int64_t s_scan_due;     /* a scan still going then is given up: the dongle's last word got lost */
 static char     s_err[128];
 static TimerHandle_t s_retry;
@@ -260,6 +262,9 @@ static void connect_job(void *a)
         }
         s_held = true;
     }
+    /* The service starts on Bluedroid's own task, after stack_up: a request before that is refused, and the next
+     * try came with the 10 s tick. a2d_cb calls again when it is up. */
+    if (!s_a2d_up) { s_state = LX_BT_SPK_RETRY; return; }
     int pads = lx_bt_pads_linked();
     esp_bt_gap_set_page_timeout(pads ? PAGE_SHORT : PAGE_LONG);
     if (pads) ESP_LOGI(TAG, "calling %s (short page: %d controller%s connected)", s_name, pads, pads == 1 ? "" : "s");
@@ -339,6 +344,10 @@ static void start_job(void *a)
 static void a2d_cb(esp_a2d_cb_event_t ev, esp_a2d_cb_param_t *p)
 {
     switch (ev) {
+    case ESP_A2D_PROF_STATE_EVT:
+        s_a2d_up = p->a2d_prof_stat.init_state == ESP_A2D_INIT_SUCCESS;
+        if (s_a2d_up && s_on && s_saved) lx_bt_post(connect_job, NULL);
+        break;
     case ESP_A2D_CONNECTION_STATE_EVT:
         if (p->conn_stat.state == ESP_A2D_CONNECTION_STATE_CONNECTED) {
             if (!s_saved || memcmp(p->conn_stat.remote_bda, s_addr, 6)) {
@@ -535,6 +544,11 @@ static void scan_done_job(void *a)
         s_scan_hold = false;
         if (!s_on || !s_saved) release_job(NULL);
     }
+    if (s_picked) {
+        s_picked = false;
+        lx_bt_speaker_wait_page();
+        connect_job(NULL);
+    }
 }
 
 static void gap_cb(esp_bt_gap_cb_event_t ev, esp_bt_gap_cb_param_t *p)
@@ -588,16 +602,17 @@ void lx_bt_speaker_stack_up(void)
     esp_bt_gap_set_pin(ESP_BT_PIN_TYPE_VARIABLE, 0, pin);
     esp_a2d_register_callback(a2d_cb);
     esp_a2d_source_register_data_callback(a2d_data);
+    s_a2d_up = false;                       /* a2d_cb: when it is up, the saved speaker is called */
     esp_err_t e = esp_a2d_source_init();
     if (e != ESP_OK) ESP_LOGE(TAG, "A2DP source init: %s", esp_err_to_name(e));
     /* Connectable, so a speaker that reconnects by itself when switched on finds us; only the
      * chosen speaker is kept (a2d_cb). Never discoverable. */
     esp_bt_gap_set_scan_mode(ESP_BT_CONNECTABLE, ESP_BT_NON_DISCOVERABLE);
-    if (s_on && s_saved) lx_bt_post(connect_job, NULL);
 }
 
 void lx_bt_speaker_stack_down(void)
 {
+    s_a2d_up = s_picked = false;
     audio_off();
     if (s_linked) esp_a2d_source_disconnect(s_addr);
     esp_a2d_source_deinit();
@@ -702,6 +717,13 @@ int lx_bt_speaker_results(lx_bt_found_t *out, int max)
     return n;
 }
 
+int lx_bt_speaker_found(lx_bt_found_t *out, int max)
+{
+    int n = s_nfound < max ? s_nfound : max;
+    memcpy(out, s_found, n * sizeof(*out));
+    return n;
+}
+
 typedef struct { uint8_t addr[6]; char name[48]; } pick_t;
 static pick_t s_pick;
 
@@ -715,6 +737,8 @@ static void pick_job(void *a)
     s_saved = s_on = true;
     cfg_save();
     s_state = LX_BT_SPK_RETRY;
+    s_fails = s_wait = 0;                   /* the last speaker's failures don't make this one wait */
+    s_picked = s_scanning;
     if (!s_linked) connect_job(NULL);
 }
 

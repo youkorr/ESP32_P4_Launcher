@@ -110,11 +110,17 @@ typedef struct {
     SemaphoreHandle_t done;
 } job_t;
 
+static volatile int64_t s_job_t;        /* the job running now: since when (0: none), and what it does (status) */
+static const char *volatile s_job_what = "";
+
 static void bt_task(void *a)
 {
     job_t j;
     for (;;) {
+        s_job_t = 0;
+        s_job_what = "";
         if (!xQueueReceive(s_jobq, &j, portMAX_DELAY)) continue;
+        s_job_t = esp_timer_get_time();
         if (j.fn) {
             *j.ret = j.fn(j.arg);
             xSemaphoreGive(j.done);
@@ -315,6 +321,7 @@ static int acquire_job(void *a)
     }
     bool dongle = lx_bt_usb_present();
     if (q->need_classic && !dongle) return 0;
+    s_job_what = "starting";
     if (dongle && !lx_bt_usb_open()) {
         lx_bt_usb_close();
         if (q->need_classic) return 0;
@@ -327,6 +334,8 @@ static int acquire_job(void *a)
         e = esp_bluedroid_enable();
         if (e != ESP_OK) esp_bluedroid_deinit();
     }
+    if (dongle) lx_bt_usb_started();
+    s_job_what = "";
     if (e != ESP_OK) {
         ESP_LOGE(TAG, "Bluedroid start on %s: %s", dongle ? lx_bt_usb_name() : "the C6", esp_err_to_name(e));
         if (dongle) lx_bt_usb_close();
@@ -370,8 +379,10 @@ static void stop_stack(void)
         lx_bt_pads_stack_down();
         lx_bt_speaker_stack_down();
     }
+    s_job_what = "stopping";
     esp_err_t e = esp_bluedroid_disable();
     if (e == ESP_OK) e = esp_bluedroid_deinit();
+    s_job_what = "";
     if (e != ESP_OK) ESP_LOGW(TAG, "Bluedroid shutdown: %s", esp_err_to_name(e));
     if (s_classic) lx_bt_usb_close();
     else c6_down();
@@ -394,12 +405,16 @@ static int release_job(void *a)
     return 0;
 }
 
+static volatile int s_lost;             /* 1: lost_job must still be queued, 2: it is queued or runs */
+
 static void lost_job(void *a)
 {
     (void)a;
-    if (!s_running || !s_classic) return;
-    ESP_LOGW(TAG, "the Bluetooth dongle went away: stack stopped");
-    stop_stack();
+    if (s_running && s_classic) {
+        ESP_LOGW(TAG, "the Bluetooth dongle went away: stack stopped");
+        stop_stack();
+    }
+    s_lost = 0;
 }
 
 bool lx_bt_acquire(int user, bool need_classic, volatile bool *abort)
@@ -414,7 +429,16 @@ void lx_bt_release(int user)
     else if (user == LX_BT_USER_APP) s_c6_failed = false;
 }
 
-void lx_bt_transport_lost(void) { lx_bt_post(lost_job, NULL); }
+bool lx_bt_transport_busy(void)
+{
+    if (s_lost == 1 && s_jobq) {
+        job_t j = { .post = lost_job };
+        s_lost = 2;
+        if (xQueueSend(s_jobq, &j, 0) != pdTRUE) s_lost = 1;    /* full: at the next look */
+    }
+    return s_lost != 0;
+}
+void lx_bt_transport_lost(void) { s_lost = 1; lx_bt_transport_busy(); }
 
 bool     lx_bt_app_holds(void)     { return s_running && (s_users & LX_BT_USER_APP); }
 bool     lx_bt_supported(void)     { return true; }
@@ -486,6 +510,12 @@ static const char *dl_status(void)
     lx_bt_serial_t ser;
     if (lx_bt_usb_serial(&ser)) OUT(", \"serial_cut\": %lu, \"serial_baud\": %lu", (unsigned long)ser.cut, (unsigned long)ser.baud);
     OUT(", \"scanning\": %d", lx_bt_speaker_scanning());
+    uint32_t losses;
+    const char *loss = lx_bt_usb_loss(&losses);
+    int64_t since = s_job_t;
+    OUT(", \"losses\": %lu, \"last_loss\": ", (unsigned long)losses);
+    json_str(&o, end, loss);
+    OUT(", \"job\": \"%s\", \"job_ms\": %d", s_job_what, since ? (int)((esp_timer_get_time() - since) / 1000) : 0);
     OUT(",\n \"speaker\": {\"name\": ");
     json_str(&o, end, lx_bt_speaker_name());
     lx_bt_spk_state_t st = lx_bt_speaker_state();
@@ -644,6 +674,59 @@ static int link_job(void *a)
     return 1;
 }
 
+/* DevLink's questions to the lx_bt task. That task can be busy with something long, and DevLink serves nobody
+ * while it waits: so a question gets 10 s for its turn, else it is taken back. One at a time (DevLink's own
+ * lock). st: 0 none, 1 waiting, 2 running, 3 given up, 4 done */
+static struct { int (*fn)(void *); char arg[48]; int ret, st; SemaphoreHandle_t done; } s_ask;
+
+static bool ask_move(int from, int to)
+{
+    return __atomic_compare_exchange_n(&s_ask.st, &from, to, false, __ATOMIC_SEQ_CST, __ATOMIC_SEQ_CST);
+}
+
+static void ask_job(void *a)
+{
+    (void)a;
+    if (ask_move(1, 2)) {
+        s_ask.ret = s_ask.fn(s_ask.arg);
+        if (ask_move(2, 4)) { xSemaphoreGive(s_ask.done); return; }
+    }
+    __atomic_store_n(&s_ask.st, 0, __ATOMIC_SEQ_CST);           /* nobody waits for it any more */
+}
+
+/* NULL: done, else why not */
+static const char *ask(int (*fn)(void *), const char *arg, int *ret)
+{
+    if (!s_ask.done) s_ask.done = xSemaphoreCreateBinary();
+    if (!s_ask.done || !s_jobq) return "no memory";
+    job_t j = { .post = ask_job };
+    if (__atomic_load_n(&s_ask.st, __ATOMIC_SEQ_CST) == 0) {
+        s_ask.fn = fn;
+        snprintf(s_ask.arg, sizeof(s_ask.arg), "%s", arg);
+        __atomic_store_n(&s_ask.st, 1, __ATOMIC_SEQ_CST);
+        if (xQueueSend(s_jobq, &j, pdMS_TO_TICKS(1000)) != pdTRUE) __atomic_store_n(&s_ask.st, 0, __ATOMIC_SEQ_CST);
+        else if (xSemaphoreTake(s_ask.done, pdMS_TO_TICKS(10000)) == pdTRUE ||
+                 (!ask_move(1, 3) && (xSemaphoreTake(s_ask.done, pdMS_TO_TICKS(15000)) == pdTRUE ||
+                                      (!ask_move(2, 3) && xSemaphoreTake(s_ask.done, portMAX_DELAY) == pdTRUE)))) {
+            *ret = s_ask.ret;
+            __atomic_store_n(&s_ask.st, 0, __ATOMIC_SEQ_CST);
+            return NULL;
+        }
+    }
+    static char why[80];
+    int64_t since = s_job_t;
+    snprintf(why, sizeof(why), "Bluetooth is busy (%s, %d s): try again later", s_job_what[0] ? s_job_what : "a job",
+             since ? (int)((esp_timer_get_time() - since) / 1000000) : 0);
+    return why;
+}
+
+static int hold_job(void *a)
+{
+    acq_t q = { LX_BT_USER_TEST, true, NULL };
+    if (!strcmp(a, "on")) return acquire_job(&q);
+    return s_users & LX_BT_USER_TEST ? release_job((void *)(intptr_t)LX_BT_USER_TEST) : 0;
+}
+
 static const char *dl_results(void)
 {
     char *o = s_dl, *end = s_dl + sizeof(s_dl) - 1;
@@ -665,6 +748,7 @@ static const char *dl_results(void)
 const char *lx_bt_devlink(const char *cmd)
 {
     uint8_t a[6];
+    int ret = 0;
     if (!cmd || !cmd[0] || !strcmp(cmd, "status")) return dl_status();
     if (!strcmp(cmd, "scan")) return lx_bt_speaker_scan() ? "scanning" : "no dongle";
     if (!strcmp(cmd, "results")) return dl_results();
@@ -681,19 +765,20 @@ const char *lx_bt_devlink(const char *cmd)
     }
     if (!strcmp(cmd, "radio") || !strncmp(cmd, "tune ", 5)) {
         if (!s_running || !s_classic) return "no Bluetooth dongle in use";
-        if (cmd[0] == 't') return lx_bt_run(tune_job, (void *)(cmd + 5)) == 1 ? "ok" : "refused";
-        lx_bt_run(radio_job, NULL);
-        return s_dl;
+        const char *why = cmd[0] == 't' ? ask(tune_job, cmd + 5, &ret) : ask(radio_job, "", &ret);
+        return why ? why : cmd[0] != 't' ? s_dl : ret == 1 ? "ok" : "refused";
     }
     if (!strncmp(cmd, "link ", 5)) {
         if (!s_running || !s_classic) return "no Bluetooth dongle in use";
-        lx_bt_run(link_job, (void *)(cmd + 5));
-        return s_dl;
+        const char *why = ask(link_job, cmd + 5, &ret);
+        return why ? why : s_dl;
     }
     if (!strncmp(cmd, "baud ", 5)) return lx_bt_usb_rate((uint32_t)atoi(cmd + 5)) ? "ok" : "refused";
-    if (!strcmp(cmd, "hold on"))
-        return lx_bt_acquire(LX_BT_USER_TEST, true, NULL) ? "ok" : lx_bt_usb_why()[0] ? lx_bt_usb_why() : "Bluetooth did not start";
-    if (!strcmp(cmd, "hold off")) { lx_bt_release(LX_BT_USER_TEST); return "ok"; }
+    if (!strcmp(cmd, "hold on") || !strcmp(cmd, "hold off")) {
+        const char *why = ask(hold_job, cmd + 5, &ret);
+        if (why) return why;
+        return ret == 1 || cmd[6] == 'f' ? "ok" : lx_bt_usb_why()[0] ? lx_bt_usb_why() : "Bluetooth did not start";
+    }
     if (!strcmp(cmd, "speaker on")) { lx_bt_speaker_enable(true); return "ok"; }
     if (!strcmp(cmd, "speaker off")) { lx_bt_speaker_enable(false); return "ok"; }
     if (!strncmp(cmd, "speaker ", 8) && parse_addr(cmd + 8, a)) {
@@ -723,6 +808,7 @@ lx_bt_spk_state_t lx_bt_speaker_state(void) { return LX_BT_SPK_OFF; }
 const char *lx_bt_speaker_name(void) { return ""; }
 bool        lx_bt_speaker_scan(void) { return false; }
 int         lx_bt_speaker_results(lx_bt_found_t *out, int max) { (void)out; (void)max; return 0; }
+int         lx_bt_speaker_found(lx_bt_found_t *out, int max) { (void)out; (void)max; return 0; }
 void        lx_bt_speaker_pick(const uint8_t addr[6], const char *name) { (void)addr; (void)name; }
 void        lx_bt_speaker_enable(bool on) { (void)on; }
 bool        lx_bt_speaker_enabled(void) { return false; }
