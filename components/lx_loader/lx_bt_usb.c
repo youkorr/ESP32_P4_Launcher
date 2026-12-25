@@ -180,15 +180,54 @@ static void deliver(uint8_t *p, int len)
  * bit. Bluedroid looks for the LE host bit on page 1, finds no page 1, decides there is no BLE and
  * then asserts (BLE is built in). Such a reply says "last page 1" here, and page 1 is answered
  * here too (usb_send) with the host bits Bluedroid has just set: SSP, LE, LE + BR/EDR. */
+/* What came of the last Classic link: Bluedroid only tells that it failed, and "is it on?" is the wrong question
+ * when the other end did answer. Written before Bluedroid gets the event, so it is there when its callback comes. */
+#define NO_LINK 0xFFFF
+#define PICK_AGAIN ": pairing mode, Scan, pick it again"
+static volatile uint16_t s_call_h = NO_LINK;
+static uint8_t s_call_bda[6];
+static char    s_call_why[80];
+
+static void call_why(const char *what, uint8_t err, const char *hint)
+{
+    snprintf(s_call_why, sizeof(s_call_why), "%s (0x%02X)%s", what, err, hint);
+    ESP_LOGW(TAG, "the other end %s", s_call_why);
+}
+
+const char *lx_bt_usb_call_why(void)
+{
+    return s_call_why[0] ? s_call_why : s_call_h != NO_LINK ? "answered, but would not connect" : "";
+}
+
 /* Classic calls (pages) and their outcome in the log: the dongle has held some for 25 s or more */
 static void trace_calls(void)
 {
     const uint8_t *e = s_ev;
-    if (e[1] == 0x0F && e[2] >= 4 && e[5] == 0x05 && e[6] == 0x04)                 /* Command Status */
+    uint16_t h = (uint16_t)((e[4] | e[5] << 8) & 0x0FFF);
+    if (e[1] == 0x0F && e[2] >= 4 && e[5] == 0x05 && e[6] == 0x04) {               /* Command Status */
         ESP_LOGI(TAG, "call accepted (status 0x%02X, %d commands free)", e[3], e[4]);
-    else if (e[1] == 0x03 && e[2] >= 11)                                           /* Connection Complete */
+        s_call_h = NO_LINK;
+        s_call_why[0] = 0;
+    } else if (e[1] == 0x03 && e[2] >= 11) {                                       /* Connection Complete */
         ESP_LOGI(TAG, "call %02X:%02X:%02X:%02X:%02X:%02X: %s (0x%02X)", e[11], e[10], e[9], e[8], e[7], e[6],
                  e[3] ? "failed" : "connected", e[3]);
+        s_call_h = e[3] ? NO_LINK : h;
+        s_call_why[0] = 0;
+        memcpy(s_call_bda, e + 6, 6);
+        if (e[3] && e[3] != 0x04) call_why("could not be called", e[3], "");       /* 0x04: no answer */
+    } else if (e[1] == 0x36 && e[2] >= 7 && !memcmp(e + 4, s_call_bda, 6)) {       /* Simple Pairing Complete */
+        if (e[3]) call_why("did not pair", e[3], PICK_AGAIN);
+        else ESP_LOGI(TAG, "paired: new key");
+    } else if (e[1] == 0x06 && e[2] >= 3 && e[3] && h == s_call_h && !s_call_why[0])     /* Authentication Complete */
+        call_why("refused the key", e[3], PICK_AGAIN);
+    else if (e[1] == 0x08 && e[2] >= 4 && e[3] && h == s_call_h && !s_call_why[0])       /* Encryption Change */
+        call_why("did not encrypt", e[3], PICK_AGAIN);
+    else if (e[1] == 0x05 && e[2] >= 4 && !e[3] && h == s_call_h) {                /* Disconnection Complete */
+        if (!s_call_why[0])
+            call_why(e[6] == 0x08 || e[6] == 0x22 ? "answered, then the signal was lost"
+                     : e[6] == 0x16 ? "answered, then the link was closed" : "answered, then hung up", e[6], "");
+        s_call_h = NO_LINK;
+    }
     else if (e[1] == 0x04 && e[2] >= 10)                                           /* Connection Request */
         ESP_LOGI(TAG, "%02X:%02X:%02X:%02X:%02X:%02X calls us", e[8], e[7], e[6], e[5], e[4], e[3]);
     else if (e[1] == 0x12 && e[2] >= 8)                                            /* Role Change */

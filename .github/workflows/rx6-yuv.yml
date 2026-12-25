@@ -18,7 +18,7 @@ jobs:
     env:
       BOARD: ${{ matrix.board }}
       PROFILE: ${{ matrix.profile }}
-      VERSION: 0.52.0-${{ matrix.profile }}.yuv5.bt6
+      VERSION: 0.52.0-${{ matrix.profile }}.yuv5.bt7
     steps:
       - uses: actions/checkout@v4
         with:
@@ -101,15 +101,15 @@ jobs:
           pattern: launcher-052-*
           path: /tmp/fw
       - run: |
-          mkdir USB28
+          mkdir USB30
           for dir in /tmp/fw/launcher-052-*; do
             (cd "$dir" && sha256sum -c SHA256SUMS)
-            cp "$dir"/launcher_*.bin USB28/
+            cp "$dir"/launcher_*.bin USB30/
           done
-          cd USB28
+          cd USB30
           test "$(ls *.bin | wc -l)" = 2
           # _full: everything, for a flasher at 0x0. _sd: the launcher alone, for /sd/update/launcher.bin
-          for f in *_full.bin; do b="${f%_full.bin}"; mv "$f" "${b}_yuv5_bt6_full.bin"; mv "$b.bin" "${b}_yuv5_bt6_sd.bin"; done
+          for f in *_full.bin; do b="${f%_full.bin}"; mv "$f" "${b}_yuv5_bt7_full.bin"; mv "$b.bin" "${b}_yuv5_bt7_sd.bin"; done
           sha256sum *.bin > SHA256SUMS
           git add -f *.bin SHA256SUMS
           git -c user.name=github-actions -c user.email=github-actions[bot]@users.noreply.github.com commit -m '0.52.0 RX6 + YUV pictures, 7B image [skip ci]'

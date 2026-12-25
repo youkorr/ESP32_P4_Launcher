@@ -32,6 +32,7 @@ void lx_bt_usb_started(void);                       /* Bluedroid's start on it i
 void lx_bt_usb_close(void);                         /* after Bluedroid stopped */
 const char *lx_bt_usb_loss(uint32_t *n);            /* how often a dongle was lost, and how the last time (status) */
 const char *lx_bt_usb_why(void);                    /* why the last open failed, or "" */
+const char *lx_bt_usb_call_why(void);               /* the last Classic call: what the other end did, "" = nobody answered */
 
 /* lx_svc_ble_bd.c: on the lx_bt task, before Bluedroid stops */
 void lx_bt_ble_stack_down(void);
