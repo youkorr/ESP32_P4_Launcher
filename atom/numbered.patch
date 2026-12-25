@@ -1,0 +1,248 @@
+diff --git a/main/h4_bridge.c b/main/h4_bridge.c
+index afcdf55..ddfc29c 100644
+--- a/main/h4_bridge.c
++++ b/main/h4_bridge.c
+@@ -11,6 +11,16 @@
+  *
+  * Four vendor commands are answered here (h4_bridge.h): identify, set baud, statistics, echo.
+  *
++ * Protocol 2: USB-serial chips with a small buffer lose bytes on the way to the host while both
++ * directions are busy. After LXBT_OP_RELIABLE each packet to the host goes out in a frame with a number
++ * and a checksum, and is kept for a while; the host asks again from the first number it misses. Bare H4
++ * until then, and again after a reset.
++ *   data  C5 seq len_lo len_hi check <H4 packet> crc_lo crc_hi
++ *   beat  C6 next_lo next_hi crc_lo crc_hi   at least five times a second: shows a lost last packet; the
++ *                                        number the next packet gets, all 16 bits (seq is the low byte)
++ *   boot  C7 reason 0 crc_lo crc_hi      sent when the bridge starts: esp_reset_reason()
++ * The epoch goes into the checksums, so what is left of an earlier session doesn't fit.
++ *
+  * The UART driver is installed from the bridge task, pinned to core 1, so its interrupt runs there,
+  * away from the Bluetooth controller on core 0.
+  */
+@@ -26,6 +36,7 @@
+ #include "esp_bt.h"
+ #include "esp_timer.h"
+ #include "esp_app_desc.h"
++#include "esp_system.h"
+ #include "h4_bridge.h"
+ 
+ #define HCI_UART      UART_NUM_0
+@@ -45,12 +56,127 @@ static SemaphoreHandle_t s_send_ok;        /* given by the controller when it ca
+ static volatile uint32_t s_baud = CONFIG_DONGLE_BAUD;
+ static dongle_stats_t    s_st;
+ 
++/* ---- frames (protocol 2) ---- */
++
++#define F_DATA 0xC5
++#define F_BEAT 0xC6
++#define F_BOOT 0xC7
++#define KEEP_BYTES (16 * 1024)
++#define KEEP_PKTS  128                     /* the host tells before from after up to 127 apart */
++
++static volatile bool s_rel;
++static uint8_t  s_epoch;
++static uint16_t s_seq;                      /* the next packet's number */
++static uint8_t  s_keep[KEEP_BYTES];         /* the last frames sent, a ring */
++static struct { uint32_t pos; uint16_t len; } s_kept[KEEP_PKTS];    /* by number; pos counts on over the ring */
++static uint32_t s_keep_pos;
++static int64_t  s_tx_us, s_beat_us;         /* the last packet, the last beat */
++static int      s_beats;                    /* beats since the last packet */
++
++static uint16_t crc16(uint16_t c, const uint8_t *p, size_t n)     /* CCITT, four bits at a time */
++{
++    static const uint16_t t[16] = { 0x0000, 0x1021, 0x2042, 0x3063, 0x4084, 0x50A5, 0x60C6, 0x70E7,
++                                    0x8108, 0x9129, 0xA14A, 0xB16B, 0xC18C, 0xD1AD, 0xE1CE, 0xF1EF };
++    while (n--) {
++        c = (uint16_t)(c << 4) ^ t[(c >> 12) ^ (*p >> 4)];
++        c = (uint16_t)(c << 4) ^ t[(c >> 12) ^ (*p++ & 0x0F)];
++    }
++    return c;
++}
++
++static uint16_t crc_start(uint8_t epoch) { return (uint16_t)(0xFFFF ^ (epoch << 8 | epoch)); }
++
++static void short_frame(uint8_t type, uint16_t v, uint8_t epoch)
++{
++    uint8_t f[5] = { type, (uint8_t)v, (uint8_t)(v >> 8) };
++    uint16_t c = crc16(crc_start(epoch), f, 3);
++    f[3] = (uint8_t)c;
++    f[4] = (uint8_t)(c >> 8);
++    uart_write_bytes(HCI_UART, f, sizeof f);
++}
++
++static void keep(const uint8_t *d, size_t n)
++{
++    size_t at = s_keep_pos % KEEP_BYTES, k = KEEP_BYTES - at;
++    if (k > n) k = n;
++    memcpy(s_keep + at, d, k);
++    memcpy(s_keep, d + k, n - k);
++    s_keep_pos += n;
++}
++
++/* From here on with s_tx_lock held */
++static void send_kept(uint32_t pos, size_t len)
++{
++    size_t at = pos % KEEP_BYTES, k = KEEP_BYTES - at;
++    if (k > len) k = len;
++    uart_write_bytes(HCI_UART, s_keep + at, k);
++    if (len > k) uart_write_bytes(HCI_UART, s_keep, len - k);
++}
++
++static void frame_out(const uint8_t *d, size_t len)
++{
++    uint8_t h[5] = { F_DATA, (uint8_t)s_seq, (uint8_t)len, (uint8_t)(len >> 8) }, e[2];
++    h[4] = (uint8_t)(h[1] ^ h[2] ^ h[3] ^ s_epoch ^ 0x5A);
++    uint16_t c = crc16(crc16(crc_start(s_epoch), h, sizeof h), d, len);
++    e[0] = (uint8_t)c;
++    e[1] = (uint8_t)(c >> 8);
++    uint32_t pos = s_keep_pos;
++    keep(h, sizeof h);
++    keep(d, len);
++    keep(e, sizeof e);
++    s_kept[s_seq % KEEP_PKTS].pos = pos;
++    s_kept[s_seq % KEEP_PKTS].len = (uint16_t)(s_keep_pos - pos);
++    s_seq++;
++    send_kept(pos, s_keep_pos - pos);
++    s_tx_us = esp_timer_get_time();
++    s_beats = 0;
++}
++
++static void resend(uint8_t from)
++{
++    static uint8_t last;
++    static int64_t last_us;
++    xSemaphoreTake(s_tx_lock, portMAX_DELAY);
++    uint8_t n = (uint8_t)(s_seq - from);
++    size_t room = 0;
++    uart_get_tx_buffer_free_size(HCI_UART, &room);
++    int64_t now = esp_timer_get_time();
++    /* asked twice while the first answer is still on its way out: once is enough */
++    bool again = from == last && room < TX_BUF_SIZE / 2 && now - last_us < 200000;
++    if (s_rel && n && n < KEEP_PKTS && !again) {
++        last = from;
++        last_us = now;
++        for (uint16_t q = s_seq - n; q != s_seq; q++) {
++            uint32_t pos = s_kept[q % KEEP_PKTS].pos;
++            if (s_keep_pos - pos > KEEP_BYTES) break;       /* written over: the host will start us again */
++            send_kept(pos, s_kept[q % KEEP_PKTS].len);
++            s_st.resent++;
++        }
++        s_tx_us = now;
++        s_beats = 0;
++    }
++    xSemaphoreGive(s_tx_lock);
++}
++
++static void beat(void)
++{
++    if (!s_rel) return;
++    int64_t now = esp_timer_get_time(), since = now - s_beat_us;
++    if (since < 200000 && (since < 10000 || s_beats >= 3 || now - s_tx_us < 8000)) return;     /* soon after a packet, thrice */
++    xSemaphoreTake(s_tx_lock, portMAX_DELAY);
++    short_frame(F_BEAT, s_seq, s_epoch);
++    s_beat_us = now;
++    s_beats++;
++    xSemaphoreGive(s_tx_lock);
++}
++
+ /* ---- controller -> host ---- */
+ 
+ static void uart_out(const uint8_t *d, size_t len)
+ {
+     xSemaphoreTake(s_tx_lock, portMAX_DELAY);
+-    uart_write_bytes(HCI_UART, d, len);
++    if (s_rel) frame_out(d, len);
++    else uart_write_bytes(HCI_UART, d, len);
+     s_st.tx_bytes += len;
+     s_st.tx_pkts++;
+     xSemaphoreGive(s_tx_lock);
+@@ -106,6 +232,7 @@ static void vs_identify(void)
+ #if CONFIG_DONGLE_UART_FLOW_CTRL
+             | 0x04                                  /* RTS/CTS */
+ #endif
++            | 0x08                                  /* LXBT_OP_RELIABLE */
+             ;
+     r[14] = CONFIG_BTDM_CTRL_BR_EDR_MAX_ACL_CONN;
+     r[15] = CONFIG_BTDM_CTRL_BLE_MAX_CONN;
+@@ -130,6 +257,18 @@ static void vs_echo(const uint8_t *p, uint8_t plen)
+     cmd_complete(LXBT_OP_ECHO, r, (uint8_t)(1 + plen));
+ }
+ 
++static void vs_reliable(const uint8_t *p, uint8_t plen)
++{
++    uint8_t ok = 0x00;
++    xSemaphoreTake(s_tx_lock, portMAX_DELAY);
++    s_epoch = plen ? p[0] : 0;
++    s_rel = s_epoch != 0;
++    s_seq = 0;
++    s_keep_pos = 0;
++    xSemaphoreGive(s_tx_lock);
++    cmd_complete(LXBT_OP_RELIABLE, &ok, 1);
++}
++
+ static void vs_set_baud(const uint8_t *p, uint8_t plen)
+ {
+     uint32_t b = plen >= 4 ? (uint32_t)(p[0] | p[1] << 8 | p[2] << 16 | (uint32_t)p[3] << 24) : 0;
+@@ -137,7 +276,8 @@ static void vs_set_baud(const uint8_t *p, uint8_t plen)
+     /* Reply at the old rate, let it drain, then switch; nothing else is sent in between */
+     xSemaphoreTake(s_tx_lock, portMAX_DELAY);
+     uint8_t ev[7] = { H4_EVT, 0x0E, 4, 1, (uint8_t)LXBT_OP_SET_BAUD, (uint8_t)(LXBT_OP_SET_BAUD >> 8), status };
+-    uart_write_bytes(HCI_UART, ev, sizeof ev);
++    if (s_rel) frame_out(ev, sizeof ev);
++    else uart_write_bytes(HCI_UART, ev, sizeof ev);
+     s_st.tx_bytes += sizeof ev;
+     s_st.tx_pkts++;
+     if (status == 0) {
+@@ -190,6 +330,8 @@ static void to_controller(void)
+         if (op == LXBT_OP_STATS)    { vs_stats(); return; }
+         if (op == LXBT_OP_ECHO)     { vs_echo(s_pkt + 4, s_pkt[3]); return; }
+         if (op == LXBT_OP_SET_BAUD) { vs_set_baud(s_pkt + 4, s_pkt[3]); return; }
++        if (op == LXBT_OP_RELIABLE) { vs_reliable(s_pkt + 4, s_pkt[3]); return; }
++        if (op == LXBT_OP_RESEND)   { if (s_pkt[3]) resend(s_pkt[4]); return; }
+         if (op == 0x0C13) clamp_local_name();
+     }
+     while (!esp_vhci_host_check_send_available()) xSemaphoreTake(s_send_ok, pdMS_TO_TICKS(10));
+@@ -261,10 +403,17 @@ static void bridge_task(void *arg)
+ 
+     ESP_ERROR_CHECK(esp_vhci_host_register_callback(&k_vhci_cb));
+ 
++    /* Why it (re)started, for a host that was in the middle of something: twice, it can get lost too */
++    for (int i = 0; i < 2; i++) {
++        short_frame(F_BOOT, (uint8_t)esp_reset_reason(), 0);
++        vTaskDelay(pdMS_TO_TICKS(20));
++    }
++
+     static uint8_t buf[512];
+     uart_event_t ev;
+     for (;;) {
+-        if (!xQueueReceive(s_uart_q, &ev, pdMS_TO_TICKS(20))) {
++        beat();
++        if (!xQueueReceive(s_uart_q, &ev, pdMS_TO_TICKS(10))) {
+             led(1);
+             if (s_pos && esp_timer_get_time() - s_last_us > GAP_MS * 1000) { s_st.dropped_pkts++; s_pos = 0; }
+             continue;
+diff --git a/main/h4_bridge.h b/main/h4_bridge.h
+index 6d44ce5..f0b4dc7 100644
+--- a/main/h4_bridge.h
++++ b/main/h4_bridge.h
+@@ -12,7 +12,11 @@
+ #define LXBT_OP_SET_BAUD 0xFC7D   /* u32 baud -> status; the new rate applies after the reply */
+ #define LXBT_OP_IDENTIFY 0xFC7E   /* -> status, "LXBT", proto, fw x.y.z, u32 baud, flags, max ACL, max LE */
+ 
+-#define LXBT_PROTO_VERSION 1
++/* Protocol 2 */
++#define LXBT_OP_RELIABLE 0xFC7A   /* u8 epoch (0 = off) -> status; from this answer on, numbered (h4_bridge.c) */
++#define LXBT_OP_RESEND   0xFC79   /* u8 seq: send again from there; no answer of its own */
++
++#define LXBT_PROTO_VERSION 2
+ 
+ typedef struct {
+     uint32_t rx_bytes;      /* bytes from the host */
+@@ -23,6 +27,7 @@ typedef struct {
+     uint32_t dropped_pkts;  /* packets from the host dropped (too long, or cut short by a gap) */
+     uint32_t rx_overflow;   /* UART FIFO / ring buffer overflows: the host sent faster than we read */
+     uint32_t rx_errors;     /* UART frame / parity / break errors: baud too high or a bad cable */
++    uint32_t resent;        /* packets sent again because the host asked (protocol 2) */
+ } dongle_stats_t;
+ 
+ /* Starts the bridge task (it installs the UART driver on its own core). Call after the controller is

@@ -32,9 +32,11 @@ jobs:
           out="$GITHUB_WORKSPACE/out"
           mkdir "$out"
           cd build
-          f=esp32_bt_dongle_atom_lite_basse_puissance.bin
+          f=esp32_bt_dongle_atom_lite_1.1.0.bin
           python -m esptool --chip esp32 merge_bin -o "$out/$f" @flash_args
           python -m esptool --chip esp32 image_info esp32_bt_dongle.bin
+          python -c "b=open('esp32_bt_dongle.bin','rb').read(); assert b[48:80].split(b'\0')[0]==b'1.1.0', b[48:80]"
+          python -m esp_idf_size esp32_bt_dongle.map || true
           cd "$out"
           python -c "import sys; b=open(sys.argv[1],'rb').read(); assert b[0x1000]==0xe9 and b[0x10000]==0xe9 and b[0x8000:0x8002]==b'\xaa\x50' and set(b[0x9000:0xf000])=={0xff}; print(len(b))" "$f"
           echo "https://github.com/giltal/ESP32_BT_Dongle $COMMIT + atom/ of $GITHUB_SHA, CONFIG_DONGLE_BAUD=750000 CONFIG_DONGLE_LED_GPIO=-1" > SOURCE.txt
@@ -56,9 +58,9 @@ jobs:
       - uses: actions/download-artifact@v4
         with:
           name: atom
-          path: ATOM1
+          path: ATOM2
       - run: |
-          (cd ATOM1 && sha256sum -c SHA256SUMS)
-          git add -f ATOM1
+          (cd ATOM2 && sha256sum -c SHA256SUMS)
+          git add -f ATOM2
           git -c user.name=github-actions -c user.email=github-actions[bot]@users.noreply.github.com commit -m 'ATOM Lite dongle, low power, image [skip ci]'
           git push origin HEAD:refs/heads/test/0521-tab5

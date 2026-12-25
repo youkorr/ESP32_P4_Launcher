@@ -1,7 +1,11 @@
-"""Adds atom.c to a checkout of github.com/giltal/ESP32_BT_Dongle: python apply.py CHECKOUT"""
-import pathlib, shutil, sys
+"""The ATOM Lite's dongle program, from a checkout of github.com/giltal/ESP32_BT_Dongle: python apply.py CHECKOUT
+numbered.patch: packets to the host numbered and checked, sent again on request (protocol 2)
+atom.c: low transmit power, the button, the light"""
+import pathlib, shutil, subprocess, sys
 
-here, main = pathlib.Path(__file__).parent, pathlib.Path(sys.argv[1]) / 'main'
+here = pathlib.Path(__file__).resolve().parent
+top = pathlib.Path(sys.argv[1])
+main = top / 'main'
 
 
 def sub(name, *pairs):
@@ -12,6 +16,8 @@ def sub(name, *pairs):
     (main / name).write_text(text)
 
 
+subprocess.run(['git', '-C', str(top), 'apply', str(here / 'numbered.patch')], check=True)
+sub('../CMakeLists.txt', ('set(PROJECT_VER "1.0.0")', 'set(PROJECT_VER "1.1.0")'))
 for f in ('atom.c', 'atom.h'):
     shutil.copy(here / f, main / f)
 sub('CMakeLists.txt', ('"h4_bridge.c"', '"h4_bridge.c" "atom.c"'),
