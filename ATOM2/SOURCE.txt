@@ -1,0 +1,1 @@
+https://github.com/giltal/ESP32_BT_Dongle 9470dbb29a399e6d27caf209a6dc4258c7e51304 + atom/ of 390f90da4ada38cdeae40f59891fe8d5726fe6e8, CONFIG_DONGLE_BAUD=750000 CONFIG_DONGLE_LED_GPIO=-1
