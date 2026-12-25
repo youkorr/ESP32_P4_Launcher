@@ -36,8 +36,17 @@ static bool c6_switches_bt(void)
     return !((v[0] == '0' || v[0] == '1') && v[1] == '.');
 }
 static esp_err_t bt_ctrl_init(void)    { return c6_switches_bt() ? esp_hosted_bt_controller_init() : ESP_OK; }
-static esp_err_t bt_ctrl_enable(void)  { return c6_switches_bt() ? esp_hosted_bt_controller_enable() : ESP_OK; }
-static esp_err_t bt_ctrl_disable(void) { return c6_switches_bt() ? esp_hosted_bt_controller_disable() : ESP_OK; }
+static esp_err_t bt_ctrl_enable(void)
+{
+    lx_net_bt_on(true);                 /* first: Wi-Fi into modem sleep */
+    return c6_switches_bt() ? esp_hosted_bt_controller_enable() : ESP_OK;
+}
+static esp_err_t bt_ctrl_disable(void)
+{
+    esp_err_t e = c6_switches_bt() ? esp_hosted_bt_controller_disable() : ESP_OK;
+    if (e == ESP_OK) lx_net_bt_on(false);
+    return e;
+}
 #else
 /* esp_hosted 1.4 (Waveshare 3.5"): the C6 starts its BLE controller at boot and keeps it on */
 static inline esp_err_t bt_ctrl_init(void) { return ESP_OK; }

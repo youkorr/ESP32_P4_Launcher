@@ -25,6 +25,9 @@
 /* esp_hosted 3.x: Bluedroid's HCI driver below is ours, on 3.x's raw HCI pipe to the C6 */
 #include "eh_host_feat_bt_mcu.h"
 #define LX_EH3 1
+/* third_party/esp_hosted_patches/0002 */
+extern volatile int lx_hosted_tx_keep;
+void lx_hosted_tx_stats(uint32_t out[8]);
 #else
 #include "esp_hosted_bluedroid.h"
 #define LX_EH3 0
@@ -272,11 +275,14 @@ static bool c6_up(volatile bool *abort)
         return false;
     }
     if (lx_net_radio_up(abort) != ESP_OK) return false;
+    lx_net_bt_on(true);                                 /* first: Wi-Fi into modem sleep, the C6 aborts without it */
+    if (!lx_net_sleeping()) { lx_net_bt_on(false); return false; }
     if (!s_ctrl_init && c6_switches_bt()) {
         esp_err_t e = esp_hosted_bt_controller_init();
         if (e != ESP_OK) {
             ESP_LOGE(TAG, "C6 BT controller init: %s (C6 firmware without BT?)", esp_err_to_name(e));
             s_c6_failed = true;
+            lx_net_bt_on(false);
             return false;
         }
     }
@@ -299,7 +305,7 @@ static void c6_down(void)
 #else
     hosted_hci_bluedroid_close();
 #endif
-    if (c6_switches_bt()) esp_hosted_bt_controller_disable();
+    if (c6_switches_bt() && esp_hosted_bt_controller_disable() == ESP_OK) lx_net_bt_on(false);
 }
 
 /* ── Start / stop ───────────────────────────────────────────────────────── */
@@ -579,6 +585,15 @@ static int radio_job(void *a)
     OUT(", \"packets\": %lu, \"bytes\": %lu, \"held_avg_us\": %lu, \"held_max_us\": %lu, \"ms\": %lld",
         (unsigned long)t.packets, (unsigned long)t.bytes, (unsigned long)t.held_avg_us, (unsigned long)t.held_max_us,
         (long long)(esp_timer_get_time() / 1000));
+    OUT(", \"c6_fw\": \"%s\", \"wifi_sleep\": %d", lx_c6_version(), lx_net_sleeping());
+#if LX_EH3
+    uint32_t tx[8];
+    lx_hosted_tx_stats(tx);
+    OUT(", \"tx_keep\": %d, \"tx_aggr\": %lu, \"tx_sent\": %lu, \"tx_frames\": %lu, \"tx_waits\": %lu, \"tx_wait_ms\": %lu"
+        ", \"tx_wait_max_ms\": %lu, \"tx_dropped\": %lu, \"tx_dropped_frames\": %lu", lx_hosted_tx_keep, (unsigned long)tx[0],
+        (unsigned long)tx[1], (unsigned long)tx[2], (unsigned long)tx[3], (unsigned long)tx[4], (unsigned long)tx[5],
+        (unsigned long)tx[6], (unsigned long)tx[7]);
+#endif
     int h = lx_bt_speaker_linked(addr) ? lx_bt_usb_link(addr) : -1;
     OUT(", \"link\": %d", h >= 0);
     if (h >= 0) {
@@ -643,6 +658,16 @@ static int tune_job(void *a)
         bool done = lx_net_tx_power(n);
         if (!off) return done;
     }
+    if (off || sscanf(t, "sleep %d", &n) == 1) {        /* the C6's Wi-Fi modem sleep: 1 as up to bt7 */
+        lx_net_sleep(!off && n);
+        if (!off) return lx_net_sleeping() == (n != 0);
+    }
+#if LX_EH3
+    if (off || sscanf(t, "keep %d", &n) == 1) {         /* frames the C6 has no room for: 1 kept until it has, 0 dropped */
+        lx_hosted_tx_keep = !off && n;
+        if (!off) return 1;
+    }
+#endif
     if (off || sscanf(t, "mute %d", &n) == 1) {
         if (off) n = 0;
         lx_bt_speaker_mute(n != 0);
@@ -802,7 +827,7 @@ const char *lx_bt_devlink(const char *cmd)
     if (!strcmp(cmd, "forget-speaker")) { lx_bt_speaker_forget(); return "ok"; }
     if (!strcmp(cmd, "forget-pads")) { lx_bt_pads_forget_all(); return "ok"; }
     return "commands: status | scan | results | pair <addr> | speaker <addr> [name] | speaker on|off | "
-           "forget-speaker | forget-pads | radio | tune off|bitpool N|span MHz|mbit 2|3|wifi dBm|mute 0|1|master | "
+           "forget-speaker | forget-pads | radio | tune off|bitpool N|span MHz|mbit 2|3|wifi dBm|sleep 0|1|keep 0|1|mute 0|1|master | "
            "hold on|off | link ECHOES | baud N";
 }
 

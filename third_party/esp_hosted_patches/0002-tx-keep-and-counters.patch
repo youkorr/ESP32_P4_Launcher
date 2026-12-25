@@ -1,0 +1,138 @@
+Sending to the C6 (SDIO): what happens to frames it has no room for, as a switch, and counters
+
+3.1.0 drops an aggregate after 12 ms without room. Espressif's main keeps it while the C6 answers since a403b89
+(14 Dec 2026, in no numbered version yet): lx_hosted_tx_keep = 1 does that, for 1 s at most. Default 0: as 3.1.0.
+lx_hosted_tx_stats() gives the launcher's radio test what was sent, held and dropped.
+
+diff --git a/host/mcu/eh_host_mcu_transport/src/eh_host_bus_sdio.c b/host/mcu/eh_host_mcu_transport/src/eh_host_bus_sdio.c
+index ad99085..0289478 100644
+--- a/host/mcu/eh_host_mcu_transport/src/eh_host_bus_sdio.c
++++ b/host/mcu/eh_host_mcu_transport/src/eh_host_bus_sdio.c
+@@ -279,6 +279,7 @@ static void show_config(void)
+ 
+ #define BUFFER_AVAILABLE                  1
+ #define BUFFER_UNAVAILABLE                0
++#define BUFFER_READ_FAILED                -1
+ 
+ #define MAX_WRITE_BUF_RETRIES             50
+ 
+@@ -822,6 +823,25 @@ static int sdio_is_write_buffer_available(uint32_t buf_needed)
+ 	return BUFFER_AVAILABLE;
+ }
+ 
++/* Frames the C6 has no room for. lx_hosted_tx_keep 0: as 3.1.0 ships, an aggregate is dropped after 12 ms without
++ * room. 1: as Espressif's later fix (a403b89, 14 Dec 2026) it is kept while the C6 answers; here for LX_TX_KEEP_MS at
++ * most, so that a C6 that hangs behind a live SDIO slave cannot hold lwIP for good. The launcher sets the switch and
++ * reads the counters: lx_hosted_tx_stats, out[0] 1 = aggregated sending. */
++#define LX_TX_KEEP_MS 1000
++volatile int lx_hosted_tx_keep;
++static volatile uint32_t lx_tx_sent, lx_tx_frames, lx_tx_waits, lx_tx_wait_ms, lx_tx_wait_max_ms, lx_tx_dropped, lx_tx_dropped_frames;
++void lx_hosted_tx_stats(uint32_t out[8])
++{
++	out[0] = eh_host_mcu_transport_sdio_sw_aggr_negotiated();
++	out[1] = lx_tx_sent;
++	out[2] = lx_tx_frames;
++	out[3] = lx_tx_waits;
++	out[4] = lx_tx_wait_ms;
++	out[5] = lx_tx_wait_max_ms;
++	out[6] = lx_tx_dropped;
++	out[7] = lx_tx_dropped_frames;
++}
++
+ /* Non-blocking credit probe for the SW_AGGR TX poll: one cached/one-shot read,
+  * NO internal backoff — the caller's 20 us loop does the pacing (the blocking
+  * sdio_is_write_buffer_available above nests a 400 us→30 ms retry that would
+@@ -833,9 +853,8 @@ static int sdio_tx_credit_ready(uint32_t buf_needed)
+ 
+ 	if (buf_cached < buf_needed) {
+ 		uint32_t avail = 0;
+-		if (sdio_get_tx_buffer_num(&avail, ACQUIRE_LOCK) ==
+-				ESP_HOSTED_SDIO_UNRESPONSIVE_CODE)
+-			return BUFFER_UNAVAILABLE;      /* transient; outer loop bounds it */
++		if (sdio_get_tx_buffer_num(&avail, ACQUIRE_LOCK))
++			return BUFFER_READ_FAILED;      /* transient; outer loop bounds it */
+ 		buf_cached = avail;
+ 	}
+ 
+@@ -1021,10 +1040,13 @@ static void sdio_tx_aggregate_iter(void)
+ 	if (!aggr_len)
+ 		return;
+ 
++	uint32_t dead_rounds = 0;   /* consecutive rounds in which every credit read failed */
++	const int64_t asked = esp_timer_get_time();
+ 	for (;;) {
+ 		uint32_t buf_needed = (aggr_len + cap - 1) / cap;   /* == 1 by construction */
+ 		int wait_ms = has_ctrl ? SDIO_AGGR_CREDIT_WAIT_CTRL_MS : SDIO_AGGR_CREDIT_WAIT_BULK_MS;
+ 		int got = BUFFER_UNAVAILABLE;
++		bool cp_answered = false;
+ 
+ 		/* 1. Probe without the bus lock so RX can run during TX credit stalls.
+ 		 * 2. Spin briefly for the fast path, then yield to avoid starving
+@@ -1038,6 +1060,8 @@ static void sdio_tx_aggregate_iter(void)
+ 				got = BUFFER_AVAILABLE;
+ 				break;
+ 			}
++			if (r != BUFFER_READ_FAILED)
++				cp_answered = true;
+ 			if (waited_us < SPIN_US) {
+ 				eh_host_port_task_delay_us(20);
+ 				waited_us += 20u;
+@@ -1046,8 +1070,15 @@ static void sdio_tx_aggregate_iter(void)
+ 				waited_us += 1000u;
+ 			}
+ 		}
++		const uint32_t held_ms = (uint32_t)((esp_timer_get_time() - asked) / 1000);
+ 		if (got != BUFFER_AVAILABLE) {
++			/* A C6 that answers with no free buffer only drains slower than this sender (slow Wi-Fi) */
++			dead_rounds = cp_answered ? 0 : dead_rounds + 1;
++			if (lx_hosted_tx_keep && s_running && dead_rounds < SDIO_AGGR_NO_CREDIT_WEDGE && held_ms < LX_TX_KEEP_MS)
++				continue;
+ 			sdio_aggr_credit_timeouts++;
++			lx_tx_dropped++;
++			lx_tx_dropped_frames += nframes;
+ #if ESP_PKT_STATS
+ 			pkt_stats.tx_credit_stalls++;
+ #endif
+@@ -1058,6 +1089,14 @@ static void sdio_tx_aggregate_iter(void)
+ 			break;                                /* drop this aggregate */
+ 		}
+ 		sdio_aggr_credit_timeouts = 0;
++		lx_tx_sent++;
++		lx_tx_frames += nframes;
++		if (held_ms) {
++			lx_tx_waits++;
++			lx_tx_wait_ms += held_ms;
++			if (held_ms > lx_tx_wait_max_ms)
++				lx_tx_wait_max_ms = held_ms;
++		}
+ 
+ 		SDIO_DRV_LOCK();
+ 		{
+@@ -1218,8 +1257,18 @@ static void sdio_write_streaming_iter(void)
+ 
+ 		SDIO_DRV_LOCK();
+ 
++		int64_t asked = esp_timer_get_time();
+ 		ret = sdio_is_write_buffer_available(buf_needed);
++		uint32_t held_ms = (uint32_t)((esp_timer_get_time() - asked) / 1000);
++		if (held_ms) {
++			lx_tx_waits++;
++			lx_tx_wait_ms += held_ms;
++			if (held_ms > lx_tx_wait_max_ms)
++				lx_tx_wait_max_ms = held_ms;
++		}
+ 		if (ret != BUFFER_AVAILABLE) {
++			lx_tx_dropped++;
++			lx_tx_dropped_frames++;
+ 			ESP_LOGV(TAG, "no SDIO write buffers on slave device");
+ #if ESP_PKT_STATS
+ 			if (payload_header->if_type == ESP_STA_IF)
+@@ -1272,6 +1321,8 @@ static void sdio_write_streaming_iter(void)
+ 
+ 		sdio_tx_buf_count += buf_needed;
+ 		sdio_tx_buf_count = sdio_tx_buf_count % ESP_TX_BUFFER_MAX;
++		lx_tx_sent++;
++		lx_tx_frames++;
+ 
+ #if ESP_PKT_STATS
+ 		if (buf_handle.if_type == ESP_STA_IF)

@@ -325,12 +325,35 @@ static void on_sta_start_stop(void *arg, esp_event_base_t base, int32_t id, void
     s_sta_up = true;
 }
 
+static volatile bool s_bt_on;           /* the C6's Bluetooth controller runs (lx_net_bt_on) */
+static volatile bool s_sleep;           /* lx_net_sleep */
+static volatile int  s_ps = -1;         /* lx_net_sleeping */
+
+/* The C6 starts Wi-Fi in modem sleep: once nothing came for 50 ms its radio goes off, and what comes next waits at the
+ * access point for a beacon (~100 ms, more when that beacon is lost). No sleep, except while the C6's own Bluetooth
+ * runs: esp_wifi aborts without it. A 1.x firmware runs it from its boot (#48), and an unknown one may: left alone. */
+static void wifi_ps_apply(void)
+{
+    char v = lx_c6_version()[0];
+    int want = s_bt_on || s_sleep;
+    if (v < '2' || v > '9' || want == s_ps) return;
+    esp_err_t e = esp_wifi_set_ps(want ? WIFI_PS_MIN_MODEM : WIFI_PS_NONE);
+    if (e == ESP_OK) s_ps = want;
+    else ESP_LOGW(TAG, "Wi-Fi modem sleep: %s", esp_err_to_name(e));
+}
+
+void lx_net_bt_on(bool on) { s_bt_on = on; wifi_ps_apply(); }
+void lx_net_sleep(bool on) { s_sleep = on; wifi_ps_apply(); }
+int  lx_net_sleeping(void) { return s_ps; }
+
 /* esp_wifi_start + the board's transmit power cap (bsp_wifi_max_tx_qdbm: the Tab5's supply dips at full power) */
 static esp_err_t wifi_start(void)
 {
     esp_err_t e = esp_wifi_start();
     /* Keep the radio initialized for ESPN/BLE but never join an AP. */
     if (e == ESP_OK && wifi_blocked()) esp_wifi_disconnect();
+    s_ps = -1;
+    if (e == ESP_OK) wifi_ps_apply();   /* the first start: after lx_c6_query, which tells the firmware */
     int cap = bsp_wifi_max_tx_qdbm();
     if (e == ESP_OK && cap > 0) {
         esp_err_t pe = esp_wifi_set_max_tx_power((int8_t)cap);
@@ -385,6 +408,7 @@ static bool radio_start(void)
         s_state = LX_NET_IDLE;
     }
     lx_c6_query();
+    wifi_ps_apply();
     return true;
 }
 
