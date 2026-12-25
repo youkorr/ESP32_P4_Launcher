@@ -1920,7 +1920,12 @@ static void bt_tick(void)
     }
     lv_label_set_text(s_bt_pads, buf);
     lv_label_set_text(lv_obj_get_child(s_bt_onoff, 0), lx_bt_speaker_enabled() ? "Disconnect" : "Connect");
-    lv_label_set_text(s_bt_note, lx_bt_pads_error()[0] ? lx_bt_pads_error() : lx_bt_speaker_error());
+    char note[320];
+    int o = snprintf(note, 160, "%s", lx_bt_pads_error()[0] ? lx_bt_pads_error() : lx_bt_speaker_error());
+    if (o > 159) o = 159;
+    if (o) o += snprintf(note + o, 4, "   ");
+    lx_bt_dongle_note(note + o, sizeof(note) - o);
+    lv_label_set_text(s_bt_note, note);
     if (!s_bt_scanning) return;
     int n = lx_bt_speaker_results(s_bt_found, LX_BT_MAX_FOUND);
     if (n < 0) { bt_partial(); return; }

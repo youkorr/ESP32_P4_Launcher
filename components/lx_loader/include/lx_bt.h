@@ -13,6 +13,7 @@
 #pragma once
 
 #include <stdbool.h>
+#include <stddef.h>
 #include <stdint.h>
 #include "esp_err.h"
 
@@ -36,6 +37,7 @@ uint32_t    lx_bt_generation(void);             /* +1 at every start: callbacks 
 /* USB dongle */
 bool        lx_bt_dongle_present(void);
 const char *lx_bt_dongle_name(void);            /* "" when none */
+void        lx_bt_dongle_note(char *out, size_t len);   /* what went wrong with it since power-on, "" when nothing did */
 
 /* Bluetooth speaker (A2DP source). The launcher's audio mixer plays on it while it is connected. */
 typedef enum {

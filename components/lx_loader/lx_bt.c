@@ -448,6 +448,18 @@ uint32_t lx_bt_generation(void)    { return s_gen; }
 bool     lx_bt_dongle_present(void) { return lx_bt_usb_present(); }
 const char *lx_bt_dongle_name(void) { return lx_bt_usb_present() ? lx_bt_usb_name() : ""; }
 
+void lx_bt_dongle_note(char *out, size_t len)
+{
+    uint32_t n;
+    const char *how = lx_bt_usb_loss(&n);
+    lx_bt_serial_t s;
+    size_t o = 0;
+    out[0] = 0;
+    if (n) o = snprintf(out, len, "Dongle lost %lu time%s, last: %s", (unsigned long)n, n == 1 ? "" : "s", how);
+    if (o < len && lx_bt_usb_serial(&s) && s.gaps)
+        snprintf(out + o, len - o, "%sSerial line: %lu loss%s made good", o ? "   " : "", (unsigned long)s.gaps, s.gaps == 1 ? "" : "es");
+}
+
 void lx_bt_init(void)
 {
     if (s_jobq) return;
@@ -508,7 +520,8 @@ static const char *dl_status(void)
     if (lx_bt_usb_serial_stats(&rx, &skipped))          /* ESP32 dongle: bytes in, bytes skipped resyncing */
         OUT(", \"serial_rx\": %lu, \"serial_skipped\": %lu", (unsigned long)rx, (unsigned long)skipped);
     lx_bt_serial_t ser;
-    if (lx_bt_usb_serial(&ser)) OUT(", \"serial_cut\": %lu, \"serial_baud\": %lu", (unsigned long)ser.cut, (unsigned long)ser.baud);
+    if (lx_bt_usb_serial(&ser)) OUT(", \"serial_cut\": %lu, \"serial_baud\": %lu, \"serial_numbered\": %d, \"serial_gaps\": %lu, \"serial_damaged\": %lu",
+                                   (unsigned long)ser.cut, (unsigned long)ser.baud, ser.numbered, (unsigned long)ser.gaps, (unsigned long)ser.damaged);
     OUT(", \"scanning\": %d", lx_bt_speaker_scanning());
     uint32_t losses;
     const char *loss = lx_bt_usb_loss(&losses);
@@ -665,7 +678,7 @@ static int link_job(void *a)
     OUT("{\"baud\": %lu, \"echoes\": %d, \"bad\": %d, \"silent\": %d, \"ms\": %d, \"tx\": %lu, \"rx\": %lu, \"skipped\": %lu, \"cut\": %lu",
         (unsigned long)s.baud, sent, bad, silent, (int)(t / 1000), (unsigned long)s.tx, (unsigned long)s.rx,
         (unsigned long)s.skipped, (unsigned long)s.cut);
-    if (got == 32) {
+    if (got >= 32) {
         static const char *const k[] = { "rx", "tx", "rx_pkts", "tx_pkts", "resync", "dropped", "overflow", "errors" };
         for (int i = 0; i < 8; i++)
             OUT(", \"dongle_%s\": %lu", k[i], (unsigned long)(r[4 * i] | r[4 * i + 1] << 8 | r[4 * i + 2] << 16 | (uint32_t)r[4 * i + 3] << 24));
@@ -814,6 +827,7 @@ void        lx_bt_speaker_enable(bool on) { (void)on; }
 bool        lx_bt_speaker_enabled(void) { return false; }
 void        lx_bt_speaker_forget(void) {}
 const char *lx_bt_speaker_error(void) { return ""; }
+void        lx_bt_dongle_note(char *out, size_t len) { (void)len; out[0] = 0; }
 int         lx_bt_pads_list(lx_bt_pad_t *out, int max) { (void)out; (void)max; return 0; }
 int         lx_bt_pads_linked(void) { return 0; }
 void        lx_bt_pads_pair(const lx_bt_found_t *f) { (void)f; }

@@ -29,6 +29,7 @@
 #include "esp_timer.h"
 #include <string.h>
 #include "lx_bt_priv.h"
+#include "lx_bt_link.h"
 #include "esp_log.h"
 #include "esp_heap_caps.h"
 #include "usb/usb_host.h"
@@ -62,6 +63,7 @@ typedef struct {
     uint8_t  serial;            /* 0 = USB Bluetooth dongle, else the ESP32 dongle's chip: SER_* */
     uint16_t mps_in;            /* serial: bulk IN packet size */
     uint32_t baud;              /* serial: the line's rate now */
+    bool     numbered;          /* serial: the dongle can number its packets (lx_bt_link.c) */
     char     name[40];
 } dongle_t;
 
@@ -107,6 +109,7 @@ static uint32_t s_rx;                   /* serial: bytes received while streamin
 static uint32_t s_tx;                   /* serial: bytes sent by Bluedroid and the probes */
 static uint32_t s_cut;                  /* serial: packets dropped because their end never came */
 static int64_t  s_h4_us;                /* serial: when the last bytes came */
+static volatile bool s_framed;          /* serial: numbered packets come in, not bare H4 */
 static uint32_t s_rate;                 /* serial test: the rate to run at (FTDI only), 0 = the dongle's boot rate */
 static volatile uint32_t s_rate_req;    /* ... asked of the client task, which clears it */
 static volatile bool s_rate_ok;
@@ -443,6 +446,7 @@ static void h4_feed(const uint8_t *p, int n)
 {
     if (s_discard) { s_dropped += n; return; }
     s_rx += n;
+    if (s_framed) { lx_bt_link_feed(p, n, esp_timer_get_time()); return; }
     /* The dongle sends whole packets. One that stops midway lost bytes on the serial line: without this
      * the parser would take the next answers for its end, or wait for it for good */
     int64_t now = esp_timer_get_time(), quiet = now - s_h4_us;
@@ -482,6 +486,26 @@ static void h4_feed(const uint8_t *p, int n)
         if (s_h4 == H4_EVT ? s_ev_len == 0 : s_acl_len == 0) s_h4 = 0;    /* complete (or dropped) */
     }
 }
+
+/* The numbered line (lx_bt_link.c) */
+static void link_packet(uint8_t *p, int n)
+{
+    s_ev_len = s_acl_len = 0;
+    if (p[0] == H4_EVT && n == 3 + p[2]) evt_feed(p + 1, n - 1);
+    else if (p[0] == H4_ACL && n >= 5 && n == 5 + (p[3] | p[4] << 8)) acl_feed(p + 1, n - 1);
+}
+
+static void link_boot(int reason)
+{
+    if (!s_streaming || s_d.restarted) return;
+    snprintf(s_loss, sizeof(s_loss), "the dongle restarted (reason %d%s)", reason,
+             reason == 1 ? ": its power was cut" : reason == 3 ? ": by its button" : reason == 9 ? ": its supply dropped" :
+             reason >= 4 && reason <= 7 ? ": its program crashed" : "");
+    s_d.restarted = true;
+}
+
+static bool link_resend(uint8_t from);
+static const lx_bt_link_cb_t k_link = { link_packet, link_resend, link_boot };
 
 /* FTDI: every USB packet starts with two status bytes (and comes with nothing else when the line is quiet) */
 static void ftdi_feed(const uint8_t *p, int n)
@@ -526,6 +550,24 @@ static void out_done(usb_transfer_t *t)
     for (int i = 0; i < N_ACL; i++) if (s_d.acl[i] == t) { s_d.acl_busy[i] = false; xSemaphoreGive(s_acl_free); }
     xSemaphoreGive(s_mx);
     if (s_host_cb && s_host_cb->notify_host_send_available) s_host_cb->notify_host_send_available();
+}
+
+/* Client task, from a callback: no waiting. s_rate_req: ser_ctrl may be using a command transfer */
+static bool link_resend(uint8_t from)
+{
+    if (s_rate_req || s_d.gone || !xSemaphoreTake(s_cmd_free, 0)) return false;
+    xSemaphoreTake(s_mx, portMAX_DELAY);
+    usb_transfer_t *t = NULL;
+    for (int i = 0; i < N_CMD && !t; i++) if (!s_d.cmd_busy[i]) { s_d.cmd_busy[i] = true; t = s_d.cmd[i]; }
+    xSemaphoreGive(s_mx);
+    if (!t) { xSemaphoreGive(s_cmd_free); return false; }
+    const uint8_t c[] = { H4_CMD, 0x79, 0xFC, 1, from };
+    memcpy(t->data_buffer, c, sizeof(c));
+    t->num_bytes = sizeof(c);
+    INF_INC();
+    if (usb_host_transfer_submit(t) == ESP_OK) return true;
+    out_done(t);
+    return false;
 }
 
 /* The dongle is gone (unplugged, or the ESP32 restarted) but Bluedroid still talks: every command is
@@ -715,7 +757,12 @@ bool lx_bt_usb_serial_stats(uint32_t *rx, uint32_t *skipped)
 bool lx_bt_usb_serial(lx_bt_serial_t *o)
 {
     if (!lx_bt_usb_present() || !s_d.serial) return false;
-    *o = (lx_bt_serial_t){ .baud = s_d.baud, .tx = s_tx, .rx = s_rx, .skipped = s_resync, .cut = s_cut };
+    *o = (lx_bt_serial_t){ .baud = s_d.baud, .tx = s_tx, .rx = s_rx, .skipped = s_resync, .cut = s_cut,
+                          .numbered = s_framed };
+    lx_bt_link_count_t c;
+    lx_bt_link_count(&c);
+    o->gaps = c.gaps;
+    o->damaged = c.damaged;
     return true;
 }
 bool lx_bt_usb_rate(uint32_t baud)
@@ -893,6 +940,20 @@ void lx_bt_usb_started(void)
 
 const char *lx_bt_usb_loss(uint32_t *n) { *n = s_losses; return s_loss; }
 
+/* From the answer on, the dongle's packets are numbered; one asked for again while it did so before (the stack
+ * stopped and starts again) begins anew */
+static bool number_line(void)
+{
+    static uint8_t epoch;
+    for (int a = 0; a < 3; a++) {
+        if (!++epoch) epoch = 1;
+        lx_bt_link_start(epoch, &k_link, esp_timer_get_time());
+        s_framed = true;
+        if (probe_ok(0xFC7A, &epoch, 1, 600, 1)) return true;
+    }
+    return false;
+}
+
 static bool open_stream(void)
 {
     if (!lx_bt_usb_present()) return false;
@@ -918,6 +979,10 @@ static bool open_stream(void)
     s_fake_p1 = s_fake_le = false;
     s_le_share = 0;
     s_why = "";
+    if (s_d.numbered && !number_line()) {
+        s_why = "The dongle does not answer: unplug it and plug it in again";
+        return false;
+    }
     uint32_t rate = s_rate ? s_rate : 750000;
     if (s_d.serial == SER_FTDI && s_d.baud != rate && !change_rate(rate)) {
         s_why = "The dongle did not change its speed: unplug it and plug it in again";
@@ -1225,14 +1290,17 @@ static bool serial_identify(void)
         s_probe_op = 0xFC7E;
         s_probe = true;
         usb_transfer_t *t = s_d.acl[0];
-        static const uint8_t c[] = { H4_CMD, 0x7E, 0xFC, 0 };
-        memcpy(t->data_buffer, c, sizeof(c));
-        t->num_bytes = sizeof(c);
+        /* Asked again, numbering (0xFC7A) is turned off first: without the reset it could still be on */
+        static const uint8_t c[] = { H4_CMD, 0x7A, 0xFC, 1, 0, H4_CMD, 0x7E, 0xFC, 0 };
+        int from = a ? 0 : 5;
+        memcpy(t->data_buffer, c + from, sizeof(c) - from);
+        t->num_bytes = sizeof(c) - from;
         if (!sync_xfer(t, false)) break;
         pump(600, &s_probe);
         ok = !s_probe && s_pev[2] >= 19 && !s_pev[6] && !memcmp(s_pev + 7, "LXBT", 4);
     }
     s_probe = false;
+    s_d.numbered = ok && (s_pev[19] & 0x08);
     if (ok)
         snprintf(s_d.name, sizeof(s_d.name), "ESP32 dongle %u.%u.%u (%s)", s_pev[12], s_pev[13], s_pev[14],
                  s_d.serial == SER_CH34X ? "CH34x" : s_d.serial == SER_FTDI ? "FTDI" : "CP210x");
@@ -1278,6 +1346,7 @@ static void open_dongle(uint8_t addr)
     }
     xSemaphoreTake(s_mx, portMAX_DELAY);
     s_d = d;
+    s_framed = false;                       /* until number_line (the dongle before may have been numbered) */
     while (xSemaphoreTake(s_cmd_free, 0)) {}
     while (xSemaphoreTake(s_acl_free, 0)) {}
     for (int i = 0; i < N_CMD; i++) xSemaphoreGive(s_cmd_free);
@@ -1370,6 +1439,14 @@ static void client_task(void *arg)
         int64_t quiet = s_present && s_streaming && !s_d.gone && !s_d.restarted ? pend_age(&op) : 0;
         if (s_starting ? quiet > SILENT_US : s_d.serial && quiet > 6 * SILENT_US) {
             snprintf(s_loss, sizeof(s_loss), "no answer to command %04X in %d s", op, (int)(quiet / 1000000));
+            s_d.restarted = true;
+        }
+        static int bad;                     /* turns in a row: after a hold-up here the bytes that wait come first */
+        const char *line = s_framed && s_present && s_streaming && !s_opening && !s_d.gone && !s_d.restarted ?
+                           lx_bt_link_trouble(esp_timer_get_time()) : NULL;
+        bad = line ? bad + 1 : 0;
+        if (bad > 5) {
+            snprintf(s_loss, sizeof(s_loss), "%s", line);
             s_d.restarted = true;
         }
         if (s_present && s_d.gone && s_d.dev) close_dongle();
