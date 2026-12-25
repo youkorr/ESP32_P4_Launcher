@@ -563,6 +563,34 @@ static const char *dl_status(void)
     return s_dl;
 }
 
+/* What the two cores and the tasks on the way of pictures and sound have done, in microseconds since the
+ * start (they wrap after 71 minutes: compare two answers). An interrupt counts for the task it stopped,
+ * also when that is a core's idle task. */
+static char *cpu_times(char *o, char *end)
+{
+#if CONFIG_FREERTOS_GENERATE_RUN_TIME_STATS && CONFIG_FREERTOS_USE_TRACE_FACILITY
+    static const char *const k_task[] = {
+        "sdio_read", "sdio_process_rx", "sdio_rx_buf", "sdio_write", "tiT",             /* Wi-Fi, lwIP */
+        "lx_bt_usb", "usb_host", "hciT", "BTU_TASK", "BTC_TASK",                        /* Bluetooth sound */
+        "lx_present", "lx_mixer", "devlink_tcp",
+        "papp_main", "portall_rx", "portall_ui", "portall_tx",                          /* the app (PortallRetro) */
+    };
+    OUT(", \"cpu_us\": %lu, \"idle\": [%lu, %lu], \"tasks\": {", (unsigned long)(uint32_t)esp_timer_get_time(),
+        (unsigned long)ulTaskGetIdleRunTimeCounterForCore(0), (unsigned long)ulTaskGetIdleRunTimeCounterForCore(1));
+    const char *sep = "";
+    for (int i = 0; i < (int)(sizeof(k_task) / sizeof(k_task[0])); i++) {
+        TaskHandle_t h = xTaskGetHandle(k_task[i]);
+        TaskStatus_t st;
+        if (!h) continue;
+        vTaskGetInfo(h, &st, pdFALSE, eReady);          /* not its stack: that walk takes long */
+        OUT("%s\"%s\": %lu", sep, k_task[i], (unsigned long)st.ulRunTimeCounter);
+        sep = ", ";
+    }
+    OUT("}");
+#endif
+    return o;
+}
+
 /* ── Radio test ─────────────────────────────────────────────────────────── *
  * "radio": what the speaker's link does on the air, asked from the dongle itself. "tune": one setting at
  * a time, until the board restarts or "tune off"; nothing is saved. */
@@ -621,6 +649,7 @@ static int radio_job(void *a)
         n = lx_bt_usb_ask(0x1405, par, 2, r, sizeof(r));                /* Read RSSI: from the golden range */
         if (n >= 3) OUT(", \"rssi\": %d", (int8_t)r[2]);
     }
+    o = cpu_times(o, end);
     OUT("}");
     return 1;
 }

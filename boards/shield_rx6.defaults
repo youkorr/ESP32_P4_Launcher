@@ -10,3 +10,10 @@ CONFIG_ORTHO_SDIO_RX_LAZY_CLEAR=y
 # Batches only when SW_AGGR is negotiated with the C6.
 CONFIG_ORTHO_TX_ACK_BATCH=y
 # CONFIG_ORTHO_RX_DIAGNOSTICS is not set
+# The launcher's own code and constants (3 MB) run from PSRAM (16 lines at 200 MHz) instead of flash (2 lines
+# at 80 MHz), as in ESPHome builds. Every 128 bytes that are not in the 128 KB L2 cache cost about 7 us from
+# this flash, and Bluetooth sound brings a second large body of code while the pictures flow through that cache.
+CONFIG_SPIRAM_XIP_FROM_PSRAM=y
+# "BT radio" reports what each core and task did (lx_bt.c, cpu_times)
+CONFIG_FREERTOS_USE_TRACE_FACILITY=y
+CONFIG_FREERTOS_GENERATE_RUN_TIME_STATS=y
