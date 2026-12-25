@@ -45,6 +45,7 @@ void lx_bt_speaker_pause(bool on);                  /* nested: no reconnect atte
 void lx_bt_speaker_wait_page(void);                 /* lx_bt task: until a connect attempt in progress ends */
 bool lx_bt_speaker_paging(void);                    /* a call to the speaker pages now (no LE connection requests then) */
 bool lx_bt_speaker_scanning(void);                  /* the pairing scan (inquiry + BLE) runs */
+void lx_bt_speaker_scan_stop(void);                 /* lx_bt task: ends it, if it runs */
 
 /* lx_bt_testpad.c (build with -DLX_BT_TESTPAD=1): this board poses as a BLE gamepad */
 void lx_bt_testpad_init(void);
@@ -57,7 +58,7 @@ void lx_bt_pads_app(bool active);                   /* lx_bt task: an app takes 
 void lx_bt_pads_cancel_open(void);                  /* lx_bt task: a pending BLE pad request makes way (scan) */
 uint32_t lx_bt_speaker_taken(void);             /* audio frames Bluedroid took for the speaker (status) */
 bool lx_bt_usb_serial_stats(uint32_t *rx, uint32_t *skipped);  /* ESP32 dongle: H4 bytes in / skipped; false = not one */
-typedef struct { uint32_t baud, tx, rx, skipped, cut; } lx_bt_serial_t;   /* bytes, and packets cut short */
+typedef struct { uint32_t baud, tx, rx, skipped, cut, gaps, damaged; bool numbered; } lx_bt_serial_t;   /* bytes; packets cut short; lx_bt_link.h */
 bool lx_bt_usb_serial(lx_bt_serial_t *o);       /* ESP32 dongle: its serial line's totals; false = not one */
 bool lx_bt_usb_rate(uint32_t baud);             /* test: that line's rate from the next start on (FTDI chips), 0 = usual */
 #define LX_BT_USER_TEST 8                       /* DevLink "bt hold on" */
