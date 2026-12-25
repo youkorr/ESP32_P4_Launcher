@@ -918,6 +918,7 @@ void lx_bt_pads_stack_down(void)
     s_gif = ESP_GATT_IF_NONE;
     s_opening = false;
     s_held = false;
+    if (s_pairing) set_err("The dongle was lost while the controller was pairing: pick it again");
     pairing_end();
 }
 
@@ -988,7 +989,7 @@ static void pair_job(void *a)
     }
     for (int i = 0; i < 50 && (s_pair.ble ? s_gif == ESP_GATT_IF_NONE : !s_hh_up); i++)
         vTaskDelay(pdMS_TO_TICKS(20));          /* just starting */
-    esp_bt_gap_cancel_discovery();
+    lx_bt_speaker_scan_stop();
     lx_bt_speaker_wait_page();
     bool ok;
     if (s_pair.ble) {

@@ -65,6 +65,7 @@ static volatile int  s_paused;        /* scans and pad pairing: no reconnect att
 static volatile int64_t s_connect_t;    /* when the current connect attempt started */
 static volatile bool s_a2d_up;          /* Bluedroid's sound service runs: connect requests are taken */
 static volatile bool s_picked;          /* chosen while the scan was still going: called when it has stopped */
+static bool s_scan_run;                 /* lx_bt task: the scan has begun and is not over yet */
 static volatile int64_t s_scan_due;     /* a scan still going then is given up: the dongle's last word got lost */
 static char     s_err[128];
 static TimerHandle_t s_retry;
@@ -535,6 +536,8 @@ static void ble_scan_start(void)
 static void scan_done_job(void *a)
 {
     (void)a;
+    if (!s_scan_run) return;                /* ended here already (lx_bt_speaker_scan_stop): not the next one's end */
+    s_scan_run = false;
     if (s_ble_scan) {                       /* the inquiry ended first: the BLE half too */
         esp_ble_gap_stop_scanning();
         s_ble_scan = false;
@@ -618,7 +621,7 @@ void lx_bt_speaker_stack_down(void)
     esp_a2d_source_deinit();
     s_linked = false;
     s_held = false;
-    s_scanning = s_scan_hold = s_ble_scan = s_inquiry = false;
+    s_scanning = s_scan_run = s_scan_hold = s_ble_scan = s_inquiry = false;
     s_state = s_on && s_saved ? (lx_bt_usb_present() ? LX_BT_SPK_RETRY : LX_BT_SPK_NO_DONGLE) : LX_BT_SPK_OFF;
 }
 
@@ -666,6 +669,18 @@ static void scan_lost_job(void *a)
     set_err("The dongle never said the scan was over: the list may be incomplete");
     esp_bt_gap_cancel_discovery();
     scan_done_job(NULL);
+    s_scanning = false;
+}
+
+/* lx_bt task: ends the scan, for a controller picked from the list while it still ran. Both halves: a BLE pad
+ * is not called while the dongle still listens for others */
+void lx_bt_speaker_scan_stop(void)
+{
+    esp_bt_gap_cancel_discovery();
+    for (int i = 0; i < 30 && s_inquiry; i++) vTaskDelay(pdMS_TO_TICKS(100));
+    bool ble = s_ble_scan;
+    scan_done_job(NULL);
+    if (ble) vTaskDelay(pdMS_TO_TICKS(100));
 }
 
 static void scan_job(void *a)
@@ -684,6 +699,7 @@ static void scan_job(void *a)
     lx_bt_speaker_wait_page();
     lx_bt_pads_cancel_open();
     s_scan_due = esp_timer_get_time() + 30 * 1000000LL;     /* the inquiry (13 s) and the names it asks for */
+    s_scan_run = true;
     ble_scan_start();
     if (esp_bt_gap_start_discovery(ESP_BT_INQ_MODE_GENERAL_INQUIRY, SCAN_S, 0) != ESP_OK) {
         set_err("scan failed");
