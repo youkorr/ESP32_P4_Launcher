@@ -185,6 +185,8 @@ components/lx_net/        Wi-Fi station, NTP, time zone via the ESP32-C6 (esp_ho
                           lx_c6 = the C6's firmware: version (DevLink info c6_fw) and update from /sd/update/c6.bin or the release;
                           saved network = /sd/config/wifi.txt (ssid=/password= lines; NVS "net" = pre-0.24, moved to the card at boot)
                           join = all-channel scan, strongest AP of the SSID (mesh/repeaters share one); no address 20 s after joining = rejoin;
+                          modem sleep off from the start (wifi_ps_apply; with it a packet waits for a beacon, ~100 ms), on again once Bluetooth
+                          runs on the same radio (lx_net_bt_on: the C6's or the S31's own, esp_wifi aborts without it) and with a C6 before 2.6;
                           Settings -> Wi-Fi "ESP-NOW only" (NVS "espnow_only", from the next boot; docs/ESP_NOW_ONLY.md) = no scan, join or
                           reconnect, NET scan/join/SoftAP refused, ESPN start(channel) gets that channel (else an error)
 components/eth_ip101/     IP101 RMII Ethernet on the P4's / S31's EMAC (bsp_ethernet_init/_info, weak defaults in components/bsp): Elecrow AIO

@@ -446,6 +446,7 @@ static bool start(void)
     if (s_running) return s_synced;
     if (s_failed) return false;
     if (lx_net_radio_up(&lx_svc_exit_flag) != ESP_OK) return false;
+    if (!lx_net_bt_on(true)) return false;      /* first: Wi-Fi into modem sleep; it stays, as the controller does */
     if (!s_ctrl_init) {
         esp_err_t e = bt_ctrl_init();
         if (e != ESP_OK) {

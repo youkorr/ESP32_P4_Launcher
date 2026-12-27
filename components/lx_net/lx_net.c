@@ -92,7 +92,7 @@ static struct { char ssid[33], pass[65]; uint8_t channel, max; } s_ap_req;
 static esp_netif_t *s_ap_netif;
 static volatile int s_ap_clients;
 static QueueHandle_t s_app_ev;
-static SemaphoreHandle_t s_call_lock, s_call_done, s_release_done;
+static SemaphoreHandle_t s_call_lock, s_call_done, s_release_done, s_ps_lock;
 static esp_err_t s_call_err;
 
 static void app_event(uint8_t type, uint16_t code)
@@ -368,22 +368,34 @@ static void on_sta_start_stop(void *arg, esp_event_base_t base, int32_t id, void
     s_sta_up = true;
 }
 
-static volatile bool s_bt_on;       /* the chip's Bluetooth controller runs (lx_net_bt_on) */
+static volatile bool s_bt_on;       /* Bluetooth runs on Wi-Fi's radio, in the chip or in the C6 (lx_net_bt_on) */
 
-#if CONFIG_IDF_TARGET_ESP32S31
-static void wifi_ps_apply(void)
+/* esp_wifi starts in modem sleep: 50 ms after the last packet the radio goes off, and what comes next waits at the
+ * access point for a beacon (~100 ms). It is taken out of it, except while Bluetooth runs on the same radio, which
+ * needs that sleep: esp_wifi aborts without it. The network task and the Bluetooth side both come here. */
+static bool wifi_ps_apply(void)
 {
-    esp_err_t e = esp_wifi_set_ps(s_bt_on ? WIFI_PS_MIN_MODEM : WIFI_PS_NONE);
-    if (e != ESP_OK && e != ESP_ERR_WIFI_NOT_INIT) ESP_LOGW(TAG, "Wi-Fi power save: %s", esp_err_to_name(e));
-}
+#if CONFIG_IDF_TARGET_ESP32S31 || LX_HOSTED_MAJOR >= 2
+#if LX_HOSTED_MAJOR >= 2
+    /* C6 firmware before 2.5.2 starts its Bluetooth by itself, and one that doesn't tell its version may: left alone */
+    int major = 0, minor = 0;
+    sscanf(lx_c6_version(), "%d.%d", &major, &minor);
+    if (major < 2 || (major == 2 && minor < 6)) return true;
 #endif
+    if (s_ps_lock) xSemaphoreTake(s_ps_lock, portMAX_DELAY);
+    esp_err_t e = esp_wifi_set_ps(s_bt_on ? WIFI_PS_MIN_MODEM : WIFI_PS_NONE);
+    if (s_ps_lock) xSemaphoreGive(s_ps_lock);
+    if (e != ESP_OK && e != ESP_ERR_WIFI_NOT_INIT) ESP_LOGW(TAG, "Wi-Fi power save: %s", esp_err_to_name(e));
+    return e == ESP_OK;
+#else
+    return true;
+#endif
+}
 
-void lx_net_bt_on(bool on)
+bool lx_net_bt_on(bool on)
 {
     s_bt_on = on;
-#if CONFIG_IDF_TARGET_ESP32S31
-    wifi_ps_apply();
-#endif
+    return wifi_ps_apply();
 }
 
 /* esp_wifi_start + the board's transmit power cap (bsp_wifi_max_tx_qdbm: the Tab5's supply dips at full power) */
@@ -397,11 +409,7 @@ static esp_err_t wifi_start(void)
      * faster than over 802.11ax in all 5 rounds, by 10% to 170%. Measure again with a newer IDF or chip. */
     if (e == ESP_OK) esp_wifi_set_protocol(WIFI_IF_STA, WIFI_PROTOCOL_11B | WIFI_PROTOCOL_11G | WIFI_PROTOCOL_11N);
 #endif
-#if CONFIG_IDF_TARGET_ESP32S31
-    /* Wi-Fi in the chip: IDF starts it in modem sleep, where packets wait at the access point for the next beacon
-     * (~100 ms). Bluetooth on the same radio needs that sleep: esp_wifi aborts without it (lx_net_bt_on). */
-    if (e == ESP_OK) wifi_ps_apply();
-#endif
+    if (e == ESP_OK) wifi_ps_apply();   /* the first start through a C6: in radio_start, once its version is known */
     int cap = bsp_wifi_max_tx_qdbm();
     if (e == ESP_OK && cap > 0) {
         esp_err_t pe = esp_wifi_set_max_tx_power((int8_t)cap);
@@ -456,6 +464,7 @@ static bool radio_start(void)
         s_state = LX_NET_IDLE;
     }
     lx_c6_query();
+    wifi_ps_apply();
     return true;
 }
 
@@ -814,7 +823,10 @@ static void net_task(void *arg)
             s_state = s_started ? LX_NET_IDLE : LX_NET_OFF;
             break;
         case CMD_C6_INFO:
-            if (radio_start() && !s_paused) lx_c6_query();
+            if (radio_start() && !s_paused) {
+                lx_c6_query();
+                wifi_ps_apply();
+            }
             break;
         case CMD_C6_UPDATE:
             if (!radio_start()) break;
@@ -882,8 +894,10 @@ esp_err_t lx_net_init(void)
     s_call_lock = xSemaphoreCreateMutex();
     s_call_done = xSemaphoreCreateBinary();
     s_release_done = xSemaphoreCreateBinary();
+    s_ps_lock = xSemaphoreCreateMutex();
     const esp_timer_create_args_t ta = { .callback = retry_fire, .name = "lx_net_retry" };
-    if (!s_q || !s_app_ev || !s_call_lock || !s_call_done || !s_release_done || esp_timer_create(&ta, &s_retry_timer) != ESP_OK)
+    if (!s_q || !s_app_ev || !s_call_lock || !s_call_done || !s_release_done || !s_ps_lock ||
+        esp_timer_create(&ta, &s_retry_timer) != ESP_OK)
         return ESP_ERR_NO_MEM;
     if (xTaskCreatePinnedToCore(net_task, "lx_net", TASK_STACK, NULL, 4, NULL, 1) != pdPASS)
         return ESP_ERR_NO_MEM;
