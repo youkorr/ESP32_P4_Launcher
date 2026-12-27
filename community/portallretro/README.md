@@ -9,11 +9,13 @@ Play your own retro games on the board over Wi-Fi. This app is the screen, sound
 3. Type the ID into the server's **Screen ID** field (Unraid) or its `.env` file, and start the container.
 4. The menu appears. **A** starts the demo, Comète. Copy your own games to `roms/<console>` and press **X**.
 
-**Controls:** Select opens the settings (language, controllers, video profile, sound). L + R, or a tap at the top right, pauses a game. HOME opens the launcher's menu. If the picture is slow, choose the video profile **Smooth**. Sound is experimental and off by default.
+**Controls:** Select opens the settings (language, controllers, video profile, sound). L + R, or a tap at the top right, pauses a game. HOME opens the launcher's menu. If the picture is slow, choose the video profile **Smooth**. Sound is off by default.
 
 **Screens:** 1024×600, 800×480, 1280×720 and 480×320. Played on a Waveshare 7B and an M5Stack Tab5; 800×480 and 480×320 were tested on a PC, not yet on the boards. P4 Launcher 0.37 or later.
 
-**New since 1.1.0:** a short loss on the Wi-Fi no longer stops the picture for a second or more (with the server 1.3), nor ends the game; pictures go straight to the panel on a Tab5 when the launcher allows it. The app still works with an older server, and an older app with the new server. To update the server, download its script again and run `preparer`: the guide says how.
+**New in the server 1.4** (the app stays at 1.1.5): the sound no longer has short holes; the pictures get lighter by themselves when the Wi-Fi is weak or shared with a Bluetooth speaker on the board, so the game stays smooth; more covers are found, for Mega Drive, Mega-CD, NES, PS2 and PS3 among others. To update the server, download its script again and run `preparer`: the guide says how.
+
+**Since the app 1.1.5:** a short loss on the Wi-Fi no longer stops the picture for a second or more (server 1.3 or later), nor ends the game; pictures go straight to the panel on a Tab5 when the launcher allows it. The app still works with an older server, and an older app with the new server.
 
 **Legal:** PortallRetro includes no game, BIOS, firmware, key or game licence. The server only ships emulator cores under their own licences and one original demo. Use only games and BIOS files you obtained legally, for example dumped from your own console and cartridges or discs, or bought DRM-free. Downloading copies from third-party sites is not a legal source, and circumventing copy protection is regulated. Emulators that need encrypted firmware or game licences (PS Vita, Xbox, Xbox 360) are not part of PortallRetro.
 
