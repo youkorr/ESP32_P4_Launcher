@@ -268,8 +268,8 @@ typedef struct {
 /* ── DISP interface ─────────────────────────────────────────────────────── */
 
 #define PAPP_IF_DISP      PAPP_FOURCC('D', 'I', 'S', 'P')
-#define PAPP_IF_DISP_VER  5      /* v2: touch_read(NULL) = display coordinates; v3: present_ext; v4: blit;
-                                    v5: blit_yuv */
+#define PAPP_IF_DISP_VER  6      /* v2: touch_read(NULL) = display coordinates; v3: present_ext; v4: blit;
+                                    v5: blit_yuv; v6: panel surfaces (PAPP_SURF_PANEL) */
 
 enum { PAPP_PIXFMT_RGB565 = 1 };
 
@@ -283,8 +283,14 @@ enum {
 typedef struct {
     uint16_t width, height;      /* landscape, as the app sees it            */
     uint16_t refresh_hz;
-    uint16_t reserved;
+    uint8_t  panel_rot;          /* v6: quarter turns counter-clockwise from the picture to
+                                    the panel, 0..3 (0 before v6)                        */
+    uint8_t  caps;               /* v6: PAPP_DISP_CAP_* (0 before v6)                    */
 } papp_disp_info_t;
+
+/* DISP v6: this launcher and board can make panel surfaces (PAPP_SURF_PANEL below). One bit or the other: */
+#define PAPP_DISP_CAP_PANEL        (1u << 0)     /* width x height (panel_rot 0 or 2)                        */
+#define PAPP_DISP_CAP_PANEL_TURNED (1u << 1)     /* the panel's upright size, height x width (panel_rot 1, 3) */
 
 typedef struct {
     uint16_t width, height;
@@ -292,8 +298,19 @@ typedef struct {
     uint8_t  scale;              /* PAPP_SCALE_*                             */
     uint8_t  buffers;            /* 1: content persists between frames;
                                     2: lock() alternates, draw the whole frame */
-    uint32_t reserved[4];
+    uint32_t flags;              /* v6: PAPP_SURF_* (was reserved: 0)        */
+    uint32_t reserved[3];
 } papp_surface_cfg_t;
+
+/* DISP v6, papp_surface_cfg_t.flags: the surface is the panel itself. present() then copies nothing, it only
+ * flips; for full-screen pictures that come ready made (JPEG, video, a game's own 3D). It needs one of the two
+ * caps above and exactly that size, else the flag is ignored: compare what you draw with papp_disp_info first.
+ *   - The pixels are the panel's: draw the picture turned by panel_rot quarter turns counter-clockwise
+ *     (2: upside down). scale and buffers are not used.
+ *   - lock() before each picture, blit and fill included: it gives a framebuffer that is neither on the panel
+ *     nor waiting for its flip (it may wait for that flip), with an older picture in it. Draw all of it.
+ *   - touch_read gives display coordinates, not turned. */
+#define PAPP_SURF_PANEL  (1u << 0)
 
 /* DISP v4 blit: a picture drawn by the PPA, the P4's picture engine (sprites) */
 enum {
