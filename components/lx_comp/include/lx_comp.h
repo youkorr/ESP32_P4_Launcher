@@ -39,6 +39,12 @@ esp_err_t lx_comp_init(void);
 void lx_comp_display_size(int *w, int *h);
 
 lx_surface_t *lx_comp_surface_create(int w, int h, lx_scale_t scale, int buffers);
+/* LX_SURF_PANEL: when lx_comp_panel_surfaces() says so and w x h is the panel's own size, the surface is the
+ * panel itself: lock() hands out a free framebuffer, the app draws in the panel's orientation and present()
+ * flips to it, with no PPA copy. An ordinary surface otherwise. */
+#define LX_SURF_PANEL (1u << 0)
+lx_surface_t *lx_comp_surface_create_ex(int w, int h, lx_scale_t scale, int buffers, uint32_t flags);
+bool          lx_comp_panel_surfaces(void);
 void          lx_comp_surface_destroy(lx_surface_t *s);
 void          lx_comp_destroy_all(void);          /* app teardown */
 uint16_t     *lx_comp_lock(lx_surface_t *s, int *stride_px);
@@ -89,7 +95,8 @@ esp_err_t     lx_comp_frame_rgb565(const void *frame, int fw, int fh, bool rgb56
 esp_err_t     lx_comp_frame_scale_yuv(const void *frame, int fw, int fh, void *out, int w, int h, size_t out_size);
 esp_err_t     lx_comp_blit_frame(lx_surface_t *s, const void *frame, int fw, int fh, bool rgb565,
                                  int x, int y, int w, int h, bool fill, bool mirror);
-/* Touch points mapped into surface coordinates; points outside it are dropped. */
+/* Touch points mapped into surface coordinates (display coordinates for a panel surface); points outside
+ * it are dropped. */
 int           lx_comp_touch_read(lx_surface_t *s, bsp_touch_point_t *pts, int max);
 
 /* Launcher drawing: returns the hidden framebuffer (panel native layout), or

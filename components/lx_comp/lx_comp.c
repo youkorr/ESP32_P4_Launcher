@@ -35,15 +35,18 @@ static const char *TAG = "lx_comp";
 #endif
 
 
-#define MAX_BUFFERS   2
+#define MAX_BUFFERS   2           /* an app's own buffers */
+#define MAX_FBS       3           /* a panel surface's buffers are the framebuffers */
+_Static_assert(MAX_FBS >= MAX_BUFFERS, "buf[] holds an app's own buffers too");
 #define FLIP_WAIT_MS  100
 #define PPA_SCALE_Q   16          /* PPA scale has 4 fractional bits */
 
 struct lx_surface {
     int w, h;
     lx_scale_t scale;
+    bool panel;                   /* LX_SURF_PANEL: buf[] are the framebuffers, cur the one lock() gave */
     int nbuf, cur;
-    uint16_t *buf[MAX_BUFFERS];
+    uint16_t *buf[MAX_FBS];       /* MAX_BUFFERS of the app's own, or the framebuffers */
     size_t alloc;                 /* bytes of each buffer, past the picture's own rows: see create */
     lx_rect_t dst;                /* landscape rect on the display */
     float sx, sy;                 /* quantised PPA scale factors   */
@@ -60,6 +63,11 @@ static size_t s_tmp_size;
 static uint8_t *s_yuv;                     /* lx_comp_blit_yuv: the frame in the PPA's YUV420 layout */
 static size_t s_yuv_size;
 static SemaphoreHandle_t s_yuv_lock;      /* s_yuv: taken before s_lock, never inside it */
+/* s_surface and its buffers for lx_comp_buffer_room (the JPEG decoder asks it before every decode).
+ * Not s_lock: the present worker holds that through a whole PPA copy (~22 ms for 1024x600), so the
+ * app's next decode waited for the copy of the last picture instead of running beside it. Taken
+ * inside s_lock where the surface changes, alone in lx_comp_buffer_room: never around anything else. */
+static SemaphoreHandle_t s_room_lock;
 #define STRIP_BYTES 16384
 static uint8_t *s_strip[2];                /* blit_yuv at scale 1: strips of packed rows (internal RAM) */
 static ppa_client_handle_t s_srm_strip;    /* their SRM, not blocking: the next strip is packed meanwhile */
@@ -91,7 +99,47 @@ static bool strip_init(void)
     return s_strip[0] && s_strip[1];
 }
 static lx_surface_t *s_surface;           /* v1: one surface at a time */
-static bool s_fb_clean[2];                /* fb holds only black outside the surface rect */
+static bool s_fb_clean[MAX_FBS];          /* fb holds only black outside the surface rect */
+static int s_launcher_back = -1;          /* the buffer lx_comp_launcher_begin handed out */
+
+/* Three framebuffers: the next picture is drawn into the one that is neither queued nor on the panel,
+ * while the last one waits for its flip; a show waits for that flip first. So at most one picture is
+ * queued and none is dropped, an app that presents faster than the panel is paced by it as with two
+ * buffers, and the PPA works during the wait instead of after it. Because a show always comes after
+ * the flip before it, the buffer on the panel until the next flip is known exactly: s_before. */
+static int s_before = -1;                 /* on the panel while the last show waits for its flip */
+/* The framebuffer a panel surface has from lock() until present() has shown it: back_fb() gives it to nobody
+ * else meanwhile (the HOME menu over the app draws into another one). -1: none. */
+static int s_panel_fb = -1;
+
+/* The framebuffer to draw the next picture into. Called with s_lock. */
+static int back_fb(void)
+{
+    int n = bsp_display_fb_count(), cur = bsp_display_visible();
+    if (n < 3) {
+        bsp_display_wait_flip(FLIP_WAIT_MS);
+        return cur ^ 1;
+    }
+    for (int tries = 0; tries < 2; tries++) {
+        bool flipped = bsp_display_wait_flip(0);            /* the last show is on the panel */
+        for (int i = 0; i < n; i++)
+            if (i != cur && (flipped || i != s_before) && i != s_panel_fb) return i;
+        bsp_display_wait_flip(FLIP_WAIT_MS);  /* a panel surface holds the third one: s_before is free after the flip */
+    }
+    for (int i = 0; i < n; i++)               /* the panel stopped flipping: any but the one shown last */
+        if (i != cur && i != s_panel_fb) return i;
+    return (cur + 1) % n;
+}
+
+/* Show fb index; with three buffers after the flip of the one before. Called with s_lock. */
+static void show_fb(int index)
+{
+    if (bsp_display_fb_count() >= 3) {
+        bsp_display_wait_flip(FLIP_WAIT_MS);
+        s_before = bsp_display_visible();
+    }
+    bsp_display_show(index);
+}
 static int s_dw, s_dh;                    /* landscape display size */
 
 /* Async present: the worker waits for the flip, scales with the PPA and flips while the app
@@ -108,6 +156,21 @@ static void wait_idle(void)
     xSemaphoreGive(s_idle);
 }
 
+/* Panel surfaces: three framebuffers (one on the panel, one waiting for its flip, one being drawn) and the
+ * present worker. On a panel turned by a quarter the surface is upright: the panel's own w x h. */
+bool lx_comp_panel_surfaces(void)
+{
+    return s_lock && s_idle && bsp_display_fb_count() == MAX_FBS;
+}
+
+/* The framebuffer a panel surface draws its next picture into. Called with s_lock, with no present queued. */
+static void panel_take(lx_surface_t *s)
+{
+    if (s_panel_fb >= 0) return;              /* it has one already */
+    s->cur = back_fb();
+    s_panel_fb = s->cur;
+}
+
 static esp_err_t present_job(lx_surface_t *s, const void *src);
 
 static void present_worker(void *arg)
@@ -117,7 +180,7 @@ static void present_worker(void *arg)
         /* the flip first, without s_lock: a vsync wait under it held the app's blit_yuv / blit / fill
          * (their CPU work included) for up to a frame. present_job waits again under the lock: at once,
          * unless another flip came in between */
-        bsp_display_wait_flip(FLIP_WAIT_MS);
+        if (bsp_display_fb_count() < 3) bsp_display_wait_flip(FLIP_WAIT_MS);
         xSemaphoreTake(s_lock, portMAX_DELAY);
         if (s_job.s && s_job.s == s_surface) present_job(s_job.s, s_job.src);
         s_job.s = NULL;
@@ -129,7 +192,7 @@ static void present_worker(void *arg)
 esp_err_t lx_comp_init(void)
 {
     if (s_lock) return ESP_OK;
-    if (bsp_display_fb_count() < 2) return ESP_ERR_INVALID_STATE;
+    if (bsp_display_fb_count() < 2 || bsp_display_fb_count() > MAX_FBS) return ESP_ERR_INVALID_STATE;
     const bsp_info_t *b = bsp_info();
     bool portrait = b->display_rot == 90 || b->display_rot == 270;
     s_dw = portrait ? b->display_h : b->display_w;
@@ -140,6 +203,7 @@ esp_err_t lx_comp_init(void)
     if (err != ESP_OK) return err;
     s_lock = xSemaphoreCreateMutex();
     s_yuv_lock = xSemaphoreCreateMutex();
+    s_room_lock = xSemaphoreCreateMutex();
     s_go = xSemaphoreCreateBinary();
     SemaphoreHandle_t idle = xSemaphoreCreateBinary();
     if (s_go && idle) {
@@ -208,7 +272,14 @@ static void layout(lx_surface_t *s)
 
 lx_surface_t *lx_comp_surface_create(int w, int h, lx_scale_t scale, int buffers)
 {
+    return lx_comp_surface_create_ex(w, h, scale, buffers, 0);
+}
+
+lx_surface_t *lx_comp_surface_create_ex(int w, int h, lx_scale_t scale, int buffers, uint32_t flags)
+{
     if (!s_lock || w <= 0 || h <= 0 || w > 2048 || h > 2048) return NULL;
+    const bsp_info_t *b = bsp_info();
+    bool panel = (flags & LX_SURF_PANEL) && lx_comp_panel_surfaces() && w == b->display_w && h == b->display_h;
     if (buffers < 1) buffers = 1;
     if (buffers > MAX_BUFFERS) buffers = MAX_BUFFERS;
 
@@ -221,6 +292,18 @@ lx_surface_t *lx_comp_surface_create(int w, int h, lx_scale_t scale, int buffers
     s = heap_caps_calloc(1, sizeof(*s), MALLOC_CAP_INTERNAL);
     if (!s) goto out;
     s->w = w; s->h = h; s->scale = scale; s->nbuf = buffers;
+    if (panel) {
+        /* The framebuffers themselves, which are the display's and end with the picture: no hidden rows */
+        s->panel = true;
+        s->nbuf = MAX_FBS;
+        for (int i = 0; i < MAX_FBS; i++) s->buf[i] = bsp_display_fb(i);
+        s->alloc = (size_t)w * h * 2;
+        s->sx = s->sy = 1.0f;
+        s->dst = (lx_rect_t){ 0, 0, s_dw, s_dh };
+        s_panel_fb = -1;
+        panel_take(s);
+        goto made;
+    }
     /* Sixteen rows more than the picture, never shown: the JPEG engine writes whole 16-row blocks,
      * so a 1024x600 picture in 4:2:0 comes out 608 rows high. With the room there, the codec decodes
      * a whole picture straight into the app's buffer instead of into its own and copying it over,
@@ -237,10 +320,13 @@ lx_surface_t *lx_comp_surface_create(int w, int h, lx_scale_t scale, int buffers
         }
     }
     layout(s);
-    s_fb_clean[0] = s_fb_clean[1] = false;
+made:
+    memset(s_fb_clean, 0, sizeof(s_fb_clean));
+    xSemaphoreTake(s_room_lock, portMAX_DELAY);
     s_surface = s;
-    ESP_LOGI(TAG, "surface %dx%d x%d -> %dx%d at %d,%d (scale %.4g x %.4g)", w, h, buffers,
-             s->dst.w, s->dst.h, s->dst.x, s->dst.y, s->sx, s->sy);
+    xSemaphoreGive(s_room_lock);
+    ESP_LOGI(TAG, "surface %dx%d x%d -> %dx%d at %d,%d (scale %.4g x %.4g)%s", w, h, s->nbuf,
+             s->dst.w, s->dst.h, s->dst.x, s->dst.y, s->sx, s->sy, panel ? ", the panel itself" : "");
 out:
     xSemaphoreGive(s_lock);
     return s;
@@ -264,9 +350,12 @@ static void destroy_locked(lx_surface_t *s)
                  (unsigned long)s->frames, (s->frames - 1) * 1e6 / (dt ? dt : 1),
                  s->t_ppa / 1000.0 / s->frames, s->t_wait / 1000.0 / s->frames);
     }
-    for (int i = 0; i < s->nbuf; i++) heap_caps_free(s->buf[i]);
-    heap_caps_free(s);
+    xSemaphoreTake(s_room_lock, portMAX_DELAY);
     if (s == s_surface) s_surface = NULL;
+    xSemaphoreGive(s_room_lock);
+    if (s->panel) s_panel_fb = -1;            /* the framebuffers stay the display's */
+    else for (int i = 0; i < s->nbuf; i++) heap_caps_free(s->buf[i]);
+    heap_caps_free(s);
 }
 
 void lx_comp_surface_destroy(lx_surface_t *s)
@@ -295,8 +384,8 @@ size_t lx_comp_buffer_room(const void *p, size_t *visible)
 {
     size_t room = 0, seen = 0;
     if (visible) *visible = 0;
-    if (!s_lock || !p) return 0;
-    xSemaphoreTake(s_lock, portMAX_DELAY);
+    if (!s_room_lock || !p) return 0;
+    xSemaphoreTake(s_room_lock, portMAX_DELAY);
     lx_surface_t *s = s_surface;
     for (int i = 0; s && i < s->nbuf; i++) {
         uintptr_t b = (uintptr_t)s->buf[i], q = (uintptr_t)p, pic = (size_t)s->w * s->h * 2;
@@ -306,7 +395,7 @@ size_t lx_comp_buffer_room(const void *p, size_t *visible)
             break;
         }
     }
-    xSemaphoreGive(s_lock);
+    xSemaphoreGive(s_room_lock);
     if (visible) *visible = seen;
     return room;
 }
@@ -315,6 +404,14 @@ uint16_t *lx_comp_lock(lx_surface_t *s, int *stride_px)
 {
     if (!s || s != s_surface) return NULL;
     if (stride_px) *stride_px = s->w;
+    if (s->panel) {
+        wait_idle();                          /* the last present is on the panel or waits for its flip */
+        xSemaphoreTake(s_lock, portMAX_DELAY);
+        bool ok = s == s_surface;
+        if (ok) panel_take(s);
+        xSemaphoreGive(s_lock);
+        if (!ok) return NULL;
+    }
     return s->buf[s->cur];
 }
 
@@ -749,7 +846,7 @@ static int s_fps_val = -1;
 
 void lx_comp_set_fps(bool on)
 {
-    if (s_fps_on && !on) s_fb_clean[0] = s_fb_clean[1] = false;   /* the box may be in the black border */
+    if (s_fps_on && !on) memset(s_fb_clean, 0, sizeof(s_fb_clean));   /* the box may be in the black border */
     s_fps_on = on;
     s_fps_t0 = 0;
     s_fps_val = -1;
@@ -759,7 +856,8 @@ bool lx_comp_fps(void) { return s_fps_on; }
 
 #define CACHE_ALIGN LX_CACHE_LINE
 
-static void fps_draw(uint16_t *fb, int64_t now)
+/* drawn: the picture in fb was drawn by the app's CPU as well, what it wrote goes to memory first */
+static void fps_draw(uint16_t *fb, int64_t now, bool drawn)
 {
     const bsp_info_t *b = bsp_info();
     if (!s_fps_t0) { s_fps_t0 = now; s_fps_n = 0; }
@@ -784,6 +882,7 @@ static void fps_draw(uint16_t *fb, int64_t now)
                    ~(uintptr_t)(CACHE_ALIGN - 1);
     uintptr_t end = (uintptr_t)(fb + (size_t)b->display_w * b->display_h);
     if (a0 < (uintptr_t)fb || a1 > end) return;
+    if (drawn) esp_cache_msync((void *)a0, a1 - a0, ESP_CACHE_MSYNC_FLAG_DIR_C2M);
     esp_cache_msync((void *)a0, a1 - a0, ESP_CACHE_MSYNC_FLAG_DIR_M2C);
     lx_canvas_t c;
     lx_canvas_init(&c, fb, b->display_w, b->display_h, b->display_rot);
@@ -792,14 +891,45 @@ static void fps_draw(uint16_t *fb, int64_t now)
     esp_cache_msync((void *)a0, a1 - a0, ESP_CACHE_MSYNC_FLAG_DIR_C2M);
 }
 
+/* Every 2 s while an app runs: its pictures a second and where a picture's time goes */
+static void app_stats(lx_surface_t *s, int64_t t1)
+{
+    static int64_t since, ppa0, wait0;
+    static uint32_t frames0;
+    if (s->frames == 1) { since = t1; ppa0 = s->t_ppa; wait0 = s->t_wait; frames0 = 1; }
+    else if (t1 - since >= 2000000) {
+        uint32_t n = s->frames - frames0;
+        ESP_LOGD(TAG, "app %dx%d: %.1f pictures/s, PPA %.1f ms, waiting %.1f ms a picture, %d framebuffers%s",
+                 s->w, s->h, n * 1e6 / (t1 - since), (s->t_ppa - ppa0) / 1000.0 / n,
+                 (s->t_wait - wait0) / 1000.0 / n, bsp_display_fb_count(), s->panel ? ", no copy" : "");
+        since = t1; ppa0 = s->t_ppa; wait0 = s->t_wait; frames0 = s->frames;
+    }
+}
+
+/* A panel surface: the app drew src, a framebuffer, itself. Shown after the flip of the one before. */
+static esp_err_t present_panel(lx_surface_t *s, const void *src)
+{
+    int fb = 0;
+    while (fb < s->nbuf && s->buf[fb] != src) fb++;
+    if (fb == s->nbuf) return ESP_ERR_INVALID_ARG;
+    int64_t t1 = esp_timer_get_time();
+    if (s_fps_on) fps_draw(s->buf[fb], t1, true);
+    show_fb(fb);                             /* the driver writes the app's drawing back before it flips */
+    s_panel_fb = -1;
+    s->t_wait += esp_timer_get_time() - t1;
+    if (s->frames++ == 0) s->t_first = t1;
+    app_stats(s, t1);
+    return ESP_OK;
+}
+
 /* Wait for the flip, scale src onto the back framebuffer, flip. Called with s_lock. */
 static esp_err_t present_job(lx_surface_t *s, const void *src)
 {
+    if (s->panel) return present_panel(s, src);
     const bsp_info_t *b = bsp_info();
     int64_t t_w = esp_timer_get_time();
-    bsp_display_wait_flip(FLIP_WAIT_MS);       /* at once when the worker waited already (and no flip came since) */
+    int back = back_fb();                       /* two buffers: at once when the worker waited already */
     s->t_wait += esp_timer_get_time() - t_w;
-    int back = bsp_display_visible() ^ 1;
     uint16_t *fb = bsp_display_fb(back);
     size_t fb_bytes = (size_t)b->display_w * b->display_h * 2;
     if (!s_fb_clean[back]) {
@@ -837,10 +967,13 @@ static esp_err_t present_job(lx_surface_t *s, const void *src)
     esp_err_t err = ppa_do_scale_rotate_mirror(s_srm, &op);
     int64_t t1 = esp_timer_get_time();
     if (err == ESP_OK) {
-        if (s_fps_on) fps_draw(fb, t1);
-        bsp_display_show(back);
+        if (s_fps_on) fps_draw(fb, t1, false);
+        int64_t t_s = esp_timer_get_time();
+        show_fb(back);                       /* three buffers: waits for the flip before */
+        s->t_wait += esp_timer_get_time() - t_s;
         if (s->frames++ == 0) s->t_first = t1;
         s->t_ppa += t1 - t0;
+        app_stats(s, t1);
     } else {
         ESP_LOGE(TAG, "PPA SRM failed: %s", esp_err_to_name(err));
     }
@@ -861,6 +994,15 @@ static esp_err_t present_pixels(lx_surface_t *s, const void *pixels)
     esp_err_t err = ESP_ERR_INVALID_ARG;
     if (s != s_surface) goto fail;
     s->t_wait += waited;
+    if (s->panel) {                                     /* the framebuffer lock() gave, to the worker */
+        panel_take(s);                                  /* present_ext without a lock() before it */
+        if (pixels) memcpy(s->buf[s->cur], pixels, (size_t)s->w * s->h * 2);
+        s_job.s = s;
+        s_job.src = s->buf[s->cur];
+        xSemaphoreGive(s_lock);
+        xSemaphoreGive(s_go);
+        return ESP_OK;
+    }
     if (!s_idle || s->nbuf < 2) {
         err = present_job(s, pixels ? pixels : s->buf[s->cur]);
         if (err == ESP_OK && !pixels) s->cur = (s->cur + 1) % s->nbuf;
@@ -902,8 +1044,7 @@ esp_err_t lx_comp_launcher_present(const uint16_t *frame)
     const bsp_info_t *b = bsp_info();
     size_t bytes = (size_t)s_dw * s_dh * 2;
     esp_cache_msync((void *)frame, bytes, ESP_CACHE_MSYNC_FLAG_DIR_C2M);
-    bsp_display_wait_flip(FLIP_WAIT_MS);
-    int back = bsp_display_visible() ^ 1;
+    int back = back_fb();
     uint16_t *fb = bsp_display_fb(back);
     ppa_srm_oper_config_t op = {
         .in = {
@@ -928,7 +1069,7 @@ esp_err_t lx_comp_launcher_present(const uint16_t *frame)
     esp_err_t err = ppa_do_scale_rotate_mirror(s_srm, &op);
     if (err == ESP_OK) {
         s_fb_clean[back] = false;
-        bsp_display_show(back);
+        show_fb(back);
     } else {
         ESP_LOGE(TAG, "launcher present: PPA SRM failed: %s", esp_err_to_name(err));
     }
@@ -945,8 +1086,10 @@ int lx_comp_touch_read(lx_surface_t *s, bsp_touch_point_t *pts, int max)
         int x = raw[i].x - s->dst.x, y = raw[i].y - s->dst.y;
         if (x < 0 || y < 0 || x >= s->dst.w || y >= s->dst.h) continue;
         pts[out] = raw[i];
-        pts[out].x = x * s->w / s->dst.w;
-        pts[out].y = y * s->h / s->dst.h;
+        if (!s->panel) {                /* a panel surface: display coordinates, however the panel is turned */
+            pts[out].x = x * s->w / s->dst.w;
+            pts[out].y = y * s->h / s->dst.h;
+        }
         out++;
     }
     return n < 0 ? n : out;
@@ -961,8 +1104,8 @@ static uint16_t *launcher_begin(bool over_app)
         xSemaphoreGive(s_lock);
         return NULL;
     }
-    bsp_display_wait_flip(FLIP_WAIT_MS);
-    int back = bsp_display_visible() ^ 1;
+    int back = back_fb();
+    s_launcher_back = back;
     s_fb_clean[back] = false;           /* the app's next present redraws the letterbox */
     return bsp_display_fb(back);
 }
@@ -1040,9 +1183,10 @@ esp_err_t lx_comp_screenshot(char *path, size_t len)
 void lx_comp_launcher_end(void)
 {
     const bsp_info_t *b = bsp_info();
-    int back = bsp_display_visible() ^ 1;
+    int back = s_launcher_back >= 0 ? s_launcher_back : bsp_display_visible() ^ 1;   /* the one begin gave */
+    s_launcher_back = -1;
     esp_cache_msync(bsp_display_fb(back), (size_t)b->display_w * b->display_h * 2,
                     ESP_CACHE_MSYNC_FLAG_DIR_C2M);
-    bsp_display_show(back);
+    show_fb(back);
     xSemaphoreGive(s_lock);
 }

@@ -149,6 +149,8 @@ components/lx_gfx/        software drawing + 8x16 font for launcher screens (rot
 components/lx_comp/       compositor: app surfaces → PPA scale/rotate → panel; launcher screens draw via it;
                           present is async with 2 buffers (task "lx_present" scales + flips while the app runs;
                           present_ext copies the app's frame into the spare buffer first), synchronous with 1 buffer;
+                          three framebuffers (NUM_FBS 3: waveshare_p4_7b, m5stack_tab5): back_fb() = the one neither queued
+                          nor on the panel; DISP v6 PAPP_SURF_PANEL = the app draws into it itself, turned by panel_rot, no PPA;
                           HOME menu "Show FPS" (/sd/config/show_fps.txt) = the app's presents per second drawn into the panel
                           framebuffer after the PPA (lx_gfx, cache lines of those rows dropped first), nothing when off
 components/lx_audio/      audio engine: per-stream rings → resample → mix → BSP codec (fixed rate)
