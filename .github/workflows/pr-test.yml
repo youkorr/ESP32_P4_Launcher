@@ -1,4 +1,4 @@
-# Test image of the pull requests in preparation (Tab5 power, Bluetooth speaker) on 0.53.0. Not for upstream.
+# Test image of the pull requests in preparation (Tab5 power, Bluetooth speaker, lost dongle) on 0.53.0. Not for upstream.
 name: 0.53.0 + pull requests - test image
 on:
   push:
@@ -12,7 +12,7 @@ jobs:
     container: espressif/idf:v5.5.6
     env:
       FAMILY: p4v1_sdio
-      VERSION: 0.53.0-pr1
+      VERSION: 0.53.0-pr2
     steps:
       - uses: actions/checkout@v4
         with:
@@ -97,8 +97,8 @@ jobs:
           path: /tmp/fw
       - run: |
           (cd /tmp/fw && sha256sum -c SHA256SUMS && test "$(ls *.bin | wc -l)" = 4)
-          mkdir USB34
-          cp /tmp/fw/*.bin /tmp/fw/SHA256SUMS USB34/
-          git add -f USB34
+          mkdir USB35
+          cp /tmp/fw/*.bin /tmp/fw/SHA256SUMS USB35/
+          git add -f USB35
           git -c user.name=github-actions -c user.email=github-actions[bot]@users.noreply.github.com commit -m '0.53.0 + pull requests, test images [skip ci]'
           git push origin HEAD:refs/heads/test/0530-pr
