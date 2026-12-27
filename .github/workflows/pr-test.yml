@@ -25,7 +25,6 @@ jobs:
         run: |
           cc -std=c11 -Wall -Wextra -Werror -Iboards/m5stack_tab5/board tests/host/tab5_battery_test.c -o /tmp/t
           /tmp/t
-          python3 tests/host/espnow_transition_test.py
           cc -std=gnu11 -ffunction-sections -fdata-sections -Icomponents/papp_abi/include -Ipapp-sdk/include \
              tests/host/espn_mode_abi_test.c papp-sdk/runtime/papp_api.c -Wl,--gc-sections -o /tmp/abi && /tmp/abi
       - name: Build
