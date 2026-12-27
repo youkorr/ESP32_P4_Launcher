@@ -1,4 +1,5 @@
-# Test image of the pull requests in preparation (Tab5 power, Bluetooth speaker, lost dongle) on 0.53.0. Not for upstream.
+# Test images of the pull requests in preparation (Tab5 power, Bluetooth speaker, lost dongle, Wi-Fi sleep, panel
+# surfaces) on 0.53.0: pr3 also has the Ortho RX V6 options on, pr3-rx0 has upstream's receive path. Not for upstream.
 name: 0.53.0 + pull requests - test image
 on:
   push:
@@ -10,9 +11,12 @@ jobs:
   build:
     runs-on: ubuntu-latest
     container: espressif/idf:v5.5.6
+    strategy:
+      matrix:
+        version: [0.53.0-pr3, 0.53.0-pr3-rx0]
     env:
       FAMILY: p4v1_sdio
-      VERSION: 0.53.0-pr2
+      VERSION: ${{ matrix.version }}
     steps:
       - uses: actions/checkout@v4
         with:
@@ -21,6 +25,9 @@ jobs:
         run: |
           cc -std=c11 -Wall -Wextra -Werror -Iboards/m5stack_tab5/board tests/host/tab5_battery_test.c -o /tmp/t
           /tmp/t
+          python3 tests/host/espnow_transition_test.py
+          cc -std=gnu11 -ffunction-sections -fdata-sections -Icomponents/papp_abi/include -Ipapp-sdk/include \
+             tests/host/espn_mode_abi_test.c papp-sdk/runtime/papp_api.c -Wl,--gc-sections -o /tmp/abi && /tmp/abi
       - name: Build
         shell: bash
         run: |
@@ -28,8 +35,29 @@ jobs:
           git config --global --add safe.directory "$GITHUB_WORKSPACE"
           sed -i "s/\(LX_LAUNCHER_VERSION  *\)\"0[.]53[.]0\"/\1\"$VERSION\"/" components/lx_common/include/lx_common.h
           grep -q "LX_LAUNCHER_VERSION.*\"$VERSION\"" components/lx_common/include/lx_common.h
+          if [ "$VERSION" = 0.53.0-pr3 ]; then
+            cat >> boards/sdio_network.defaults <<'RX6'
+          CONFIG_ESP_HOSTED_HOST_SDIO_RX_STREAMING_MODE=y
+          CONFIG_ESP_HOSTED_HOST_SDIO_RX_STAGING_SLOTS=3
+          CONFIG_PORTALL_P4_RX_ENGINE=y
+          CONFIG_PORTALL_P4_SDIO_AFFINITY=2
+          CONFIG_PORTALL_P4_RX_SRAM=0
+          CONFIG_ORTHO_SDIO_RX_CHAIN=4
+          CONFIG_ORTHO_SDIO_RX_LAZY_CLEAR=y
+          CONFIG_ORTHO_TX_ACK_BATCH=y
+          RX6
+          fi
           cd launcher
           idf.py -B build_$FAMILY -DLX_BOARD=$FAMILY build
+          grep -E "PORTALL_|ORTHO_|RX_STAGING|SDIO_(CLK|TX_Q|RX_Q)|RX_BA_WIN|TCP_WND_DEFAULT" sdkconfig.$FAMILY
+          if [ "$VERSION" = 0.53.0-pr3 ]; then
+            for o in PORTALL_P4_RX_ENGINE=y PORTALL_P4_SDIO_AFFINITY=2 PORTALL_P4_RX_SRAM=0 ORTHO_SDIO_RX_CHAIN=4 \
+                     ORTHO_SDIO_RX_LAZY_CLEAR=y ORTHO_TX_ACK_BATCH=y ESP_HOSTED_HOST_SDIO_RX_STAGING_SLOTS=3; do
+              grep -qx "CONFIG_$o" sdkconfig.$FAMILY || { echo "missing $o"; exit 1; }
+            done
+          else
+            ! grep -q "^CONFIG_PORTALL_P4_RX_ENGINE=y" sdkconfig.$FAMILY
+          fi
       - name: One copy per board, as in a release
         shell: bash
         run: |
@@ -61,10 +89,10 @@ jobs:
               subprocess.run([sys.executable, "-m", "esptool", "--chip", "esp32p4", "image_info", app], check=True)
               print(board, version, len(img), len(whole))
           PY
-          cd dist && sha256sum *.bin | tee SHA256SUMS
+          cd dist && sha256sum *.bin | tee "SHA256SUMS-$VERSION"
       - uses: actions/upload-artifact@v4
         with:
-          name: images
+          name: images-${{ matrix.version }}
           path: dist/
           if-no-files-found: error
   # The same sources on the ESP32-S31: only that they build
@@ -93,12 +121,13 @@ jobs:
       - uses: actions/checkout@v4
       - uses: actions/download-artifact@v4
         with:
-          name: images
+          pattern: images-*
+          merge-multiple: true
           path: /tmp/fw
       - run: |
-          (cd /tmp/fw && sha256sum -c SHA256SUMS && test "$(ls *.bin | wc -l)" = 4)
-          mkdir USB35
-          cp /tmp/fw/*.bin /tmp/fw/SHA256SUMS USB35/
-          git add -f USB35
+          (cd /tmp/fw && cat SHA256SUMS-* > SHA256SUMS && sha256sum -c SHA256SUMS && test "$(ls *.bin | wc -l)" = 8)
+          mkdir USB36
+          cp /tmp/fw/*.bin /tmp/fw/SHA256SUMS USB36/
+          git add -f USB36
           git -c user.name=github-actions -c user.email=github-actions[bot]@users.noreply.github.com commit -m '0.53.0 + pull requests, test images [skip ci]'
           git push origin HEAD:refs/heads/test/0530-pr
