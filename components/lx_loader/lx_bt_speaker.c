@@ -59,6 +59,7 @@ static char     s_name[48];
 static bool     s_saved, s_on;
 static volatile lx_bt_spk_state_t s_state = LX_BT_SPK_OFF;
 static volatile bool s_linked, s_held, s_scanning, s_scan_hold, s_ble_scan;
+static uint8_t  s_link_addr[6];     /* the speaker s_linked is about: another one may have been picked since */
 static int s_fails, s_wait;         /* failed tries in a row; retry ticks still to skip */
 static volatile bool s_inquiry;    /* the dongle is inquiring (set from GAP events: cancel takes a moment) */
 static volatile int  s_paused;        /* scans and pad pairing: no reconnect attempts meanwhile */
@@ -238,7 +239,7 @@ static void connect_job(void *a)
 static void release_job(void *a)
 {
     (void)a;
-    if (s_linked) esp_a2d_source_disconnect(s_addr);      /* the DISCONNECTED event follows */
+    if (s_linked) esp_a2d_source_disconnect(s_link_addr);      /* the DISCONNECTED event follows */
     else if (s_held && !s_scan_hold) {
         s_held = false;
         lx_bt_release(LX_BT_USER_SPEAKER);
@@ -291,6 +292,7 @@ static void a2d_cb(esp_a2d_cb_event_t ev, esp_a2d_cb_param_t *p)
                 esp_a2d_source_disconnect(p->conn_stat.remote_bda);
                 break;
             }
+            memcpy(s_link_addr, p->conn_stat.remote_bda, 6);
             s_linked = true;
             s_state = LX_BT_SPK_CONNECTED;
             s_fails = s_wait = 0;
@@ -298,10 +300,15 @@ static void a2d_cb(esp_a2d_cb_event_t ev, esp_a2d_cb_param_t *p)
             ESP_LOGI(TAG, "connected to %s", s_name);
             lx_bt_post(start_job, NULL);
         } else if (p->conn_stat.state == ESP_A2D_CONNECTION_STATE_DISCONNECTED) {
-            if (s_saved && memcmp(p->conn_stat.remote_bda, s_addr, 6)) break;     /* one we turned away */
-            bool was = s_linked;
-            s_linked = false;
-            audio_off();
+            bool was = s_linked && !memcmp(p->conn_stat.remote_bda, s_link_addr, 6);
+            if (was) {
+                s_linked = false;
+                audio_off();
+            }
+            if (s_saved && memcmp(p->conn_stat.remote_bda, s_addr, 6)) {
+                if (was) lx_bt_post(s_on ? connect_job : release_job, NULL);    /* the one before: now the one picked */
+                break;                                                          /* else one we turned away */
+            }
             s_state = s_on && s_saved ? LX_BT_SPK_RETRY : LX_BT_SPK_OFF;
             if (was) ESP_LOGI(TAG, "disconnected (%s)", p->conn_stat.disc_rsn == ESP_A2D_DISC_RSN_NORMAL ? "normal" : "link lost");
             else {
@@ -537,7 +544,7 @@ void lx_bt_speaker_stack_up(void)
 void lx_bt_speaker_stack_down(void)
 {
     audio_off();
-    if (s_linked) esp_a2d_source_disconnect(s_addr);
+    if (s_linked) esp_a2d_source_disconnect(s_link_addr);
     esp_a2d_source_deinit();
     s_linked = false;
     s_held = false;
@@ -638,12 +645,15 @@ static void pick_job(void *a)
 {
     (void)a;
     if (s_scanning) esp_bt_gap_cancel_discovery();
-    if (s_linked && memcmp(s_addr, s_pick.addr, 6)) esp_a2d_source_disconnect(s_addr);
+    const bool linked = s_linked && !memcmp(s_link_addr, s_pick.addr, 6);
+    if (s_linked && !linked) esp_a2d_source_disconnect(s_link_addr);    /* a2d_cb then calls the new one */
     memcpy(s_addr, s_pick.addr, 6);
     snprintf(s_name, sizeof(s_name), "%s", s_pick.name);
     s_saved = s_on = true;
     cfg_save();
+    if (linked) return;
     s_state = LX_BT_SPK_RETRY;
+    s_fails = s_wait = 0;                   /* not the last speaker's */
     if (!s_linked) connect_job(NULL);
 }
 
