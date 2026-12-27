@@ -415,9 +415,13 @@ static void saved_add_job(void *a)
 
 static void pair_failed_job(void *a)
 {
-    const char *why = a;
+    const char *why = a, *call = why ? "" : lx_bt_usb_call_why(s_pair.addr);
+    char t[sizeof(s_err)];
+    snprintf(t, sizeof(t), "The controller %s", call);
+    if (!s_pair.ble && lx_bt_usb_key_refused(s_pair.addr))
+        esp_bt_gap_remove_bond_device(s_pair.addr);         /* picked again it pairs: see lx_bt_speaker.c */
     pairing_end();
-    set_err(why ? why : "Pairing failed: is the controller in pairing mode?");
+    set_err(why ? why : call[0] ? t : "Pairing failed: is the controller in pairing mode?");
     let_go();
 }
 

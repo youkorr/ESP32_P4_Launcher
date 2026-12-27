@@ -31,6 +31,8 @@ const esp_bluedroid_hci_driver_operations_t *lx_bt_usb_ops(void);
 bool lx_bt_usb_open(void);                          /* before Bluedroid starts on it: IN transfers go */
 void lx_bt_usb_close(void);                         /* after Bluedroid stopped */
 const char *lx_bt_usb_why(void);                    /* why the last open failed, or "" */
+const char *lx_bt_usb_call_why(const uint8_t addr[6]);  /* a failed Classic call: what the other end did, "" = no answer */
+bool lx_bt_usb_key_refused(const uint8_t addr[6]);  /* ... it has not, or no longer, the key Bluedroid keeps for it */
 
 /* lx_svc_ble_bd.c: on the lx_bt task, before Bluedroid stops */
 void lx_bt_ble_stack_down(void);

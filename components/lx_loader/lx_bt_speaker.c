@@ -320,7 +320,13 @@ static void a2d_cb(esp_a2d_cb_event_t ev, esp_a2d_cb_param_t *p)
             s_state = s_on && s_saved ? LX_BT_SPK_RETRY : LX_BT_SPK_OFF;
             if (was) ESP_LOGI(TAG, "disconnected (%s)", p->conn_stat.disc_rsn == ESP_A2D_DISC_RSN_NORMAL ? "normal" : "link lost");
             else {
-                set_err("speaker not found: is it on?");
+                char t[sizeof(s_err)];
+                const char *why = lx_bt_usb_call_why(s_addr);
+                snprintf(t, sizeof(t), "The speaker %s", why);
+                set_err(why[0] ? t : "speaker not found: is it on?");
+                /* Our key is not the speaker's any more (the dongle was paired with it on another board or a PC).
+                 * Bluedroid would call with it for good; without it the next call pairs again. */
+                if (lx_bt_usb_key_refused(s_addr)) esp_bt_gap_remove_bond_device(s_addr);
                 /* next call in ticks: 1, 2, 4, 6, 6.. alone; 3, 6, 12, 12.. with a controller connected */
                 int f = s_fails < 3 ? s_fails : 3;
                 int ticks = lx_bt_pads_linked() ? (f >= 2 ? 12 : 3 << f) : (f >= 3 ? 6 : 1 << f);
