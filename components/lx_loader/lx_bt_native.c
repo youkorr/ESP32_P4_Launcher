@@ -35,6 +35,8 @@ const esp_bluedroid_hci_driver_operations_t *lx_bt_usb_ops(void) { return NULL; 
 int  lx_bt_usb_unacked(char *buf, int size)     { if (size > 0) buf[0] = 0; return 0; }
 bool lx_bt_usb_serial_stats(uint32_t *rx, uint32_t *skipped) { *rx = *skipped = 0; return false; }
 uint32_t lx_bt_usb_sent(void)           { return 0; }
+const char *lx_bt_usb_call_why(const uint8_t addr[6])  { (void)addr; return ""; }
+bool lx_bt_usb_key_refused(const uint8_t addr[6])      { (void)addr; return false; }
 
 void lx_bt_native_init(void)
 {

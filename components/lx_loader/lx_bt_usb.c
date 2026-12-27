@@ -107,6 +107,49 @@ static void deliver(uint8_t *p, int len)
     if (s_host_cb && s_streaming && !s_d.restarted) s_host_cb->notify_host_recv(p, (uint16_t)len);
 }
 
+/* What came of the last Classic call: Bluedroid only tells that it failed, and "is it on?" is the wrong question
+ * for a speaker that answered. Kept before Bluedroid gets the event, so it is there when its callback comes. */
+#define NO_LINK 0xFFFF
+#define PICK_AGAIN ": pairing mode, Scan, pick it again"
+static volatile uint16_t s_call_h = NO_LINK;
+static uint8_t s_call_bda[6];           /* as in HCI: least significant byte first */
+static volatile enum { KEY_NONE, KEY_SENT, KEY_REFUSED } s_call_key;    /* the key Bluedroid had for it */
+static char    s_call_why[80];
+
+static void call_why(const char *what, uint8_t err, const char *hint)
+{
+    snprintf(s_call_why, sizeof(s_call_why), "%s (0x%02X)%s", what, err, hint);
+    ESP_LOGW(TAG, "the other end %s", s_call_why);
+}
+
+static void call_new(uint16_t handle)
+{
+    s_call_h = handle;
+    s_call_key = KEY_NONE;
+    s_call_why[0] = 0;
+}
+
+static bool called(const uint8_t addr[6])
+{
+    for (int i = 0; i < 6; i++) if (addr[i] != s_call_bda[5 - i]) return false;
+    return true;
+}
+
+const char *lx_bt_usb_call_why(const uint8_t addr[6])
+{
+    if (!called(addr)) return "";
+    return s_call_why[0] ? s_call_why : s_call_h != NO_LINK ? "answered, but would not connect" : "";
+}
+
+bool lx_bt_usb_key_refused(const uint8_t addr[6]) { return s_call_key == KEY_REFUSED && called(addr); }
+
+/* 0x05: it has another key, 0x06: it has none (there Bluedroid pairs again by itself, if it can) */
+static void auth_failed(uint8_t err)
+{
+    if (s_call_key == KEY_SENT && (err == 0x05 || err == 0x06)) s_call_key = KEY_REFUSED;
+    call_why(s_call_key == KEY_REFUSED ? "refused the key" : "did not pair", err, PICK_AGAIN);
+}
+
 /* Counterfeit CSR8510 dongles (0A12:0001, HCI revision = LMP subversion 0x1d86) answer Read Local
  * Extended Features page 0 with "last page 0" though they support LE and set the extended features
  * bit. Bluedroid looks for the LE host bit on page 1, finds no page 1, decides there is no BLE and
@@ -116,16 +159,38 @@ static void deliver(uint8_t *p, int len)
 static void trace_calls(void)
 {
     const uint8_t *e = s_ev;
-    if (e[1] == 0x0F && e[2] >= 4 && e[5] == 0x05 && e[6] == 0x04)                 /* Command Status */
+    const uint16_t h = (uint16_t)((e[4] | e[5] << 8) & 0x0FFF);
+    if (e[1] == 0x0F && e[2] >= 4 && e[5] == 0x05 && e[6] == 0x04) {               /* Command Status */
         ESP_LOGI(TAG, "call accepted (status 0x%02X, %d commands free)", e[3], e[4]);
-    else if (e[1] == 0x03 && e[2] >= 11)                                           /* Connection Complete */
+        call_new(NO_LINK);
+    } else if (e[1] == 0x03 && e[2] >= 11) {                                       /* Connection Complete */
         ESP_LOGI(TAG, "call %02X:%02X:%02X:%02X:%02X:%02X: %s (0x%02X)", e[11], e[10], e[9], e[8], e[7], e[6],
                  e[3] ? "failed" : "connected", e[3]);
-    else if (e[1] == 0x04 && e[2] >= 10)                                           /* Connection Request */
+        call_new(e[3] ? NO_LINK : h);
+        memcpy(s_call_bda, e + 6, 6);
+        if (e[3] && e[3] != 0x04 && e[3] != 0x02)               /* 0x04: no answer, 0x02: cancelled */
+            call_why("could not be called", e[3], "");
+    } else if (e[1] == 0x18 && e[2] >= 23 && !memcmp(e + 3, s_call_bda, 6)) {      /* Link Key Notification */
+        ESP_LOGI(TAG, "paired: new key");
+        s_call_key = KEY_NONE;
+        s_call_why[0] = 0;
+    } else if (e[1] == 0x36 && e[2] >= 7 && e[3] && !memcmp(e + 4, s_call_bda, 6)) {   /* Simple Pairing Complete */
+        call_why("did not pair", e[3], PICK_AGAIN);
+    } else if (e[1] == 0x06 && e[2] >= 3 && e[3] && h == s_call_h && !s_call_why[0]) { /* Authentication Complete */
+        auth_failed(e[3]);
+    } else if (e[1] == 0x05 && e[2] >= 4 && !e[3] && h == s_call_h) {              /* Disconnection Complete */
+        const uint8_t r = e[6];
+        s_call_h = NO_LINK;
+        if (s_call_why[0]) return;
+        if (r == 0x05 || r == 0x06) auth_failed(r);
+        else call_why(r == 0x08 || r == 0x22 ? "answered, then the signal was lost"
+                      : r == 0x16 ? "answered, then the link was closed" : "answered, then hung up", r, "");
+    } else if (e[1] == 0x04 && e[2] >= 10) {                                       /* Connection Request */
         ESP_LOGI(TAG, "%02X:%02X:%02X:%02X:%02X:%02X calls us", e[8], e[7], e[6], e[5], e[4], e[3]);
-    else if (e[1] == 0x12 && e[2] >= 8)                                            /* Role Change */
+    } else if (e[1] == 0x12 && e[2] >= 8) {                                        /* Role Change */
         ESP_LOGI(TAG, "%02X:%02X:%02X:%02X:%02X:%02X: board is %s (0x%02X)", e[9], e[8], e[7], e[6], e[5], e[4],
                  e[10] ? "slave" : "master", e[3]);
+    }
 }
 
 /* An old dongle (before Bluetooth 1.2/2.1) refuses a command it doesn't know (Read Local Supported
@@ -438,6 +503,8 @@ static void usb_send(uint8_t *data, uint16_t len)
         ESP_LOGI(TAG, "call %02X:%02X:%02X:%02X:%02X:%02X", data[9], data[8], data[7], data[6], data[5], data[4]);
     if (type == H4_CMD && len >= 10 && data[1] == 0x08 && data[2] == 0x04)
         ESP_LOGI(TAG, "call cancelled");
+    if (type == H4_CMD && len >= 10 && data[1] == 0x0B && data[2] == 0x04 && !memcmp(data + 4, s_call_bda, 6))
+        s_call_key = KEY_SENT;                                                  /* Link Key Request Reply */
     if (type == H4_CMD) {
         if (len < 4 || len - 1 > CMD_MAX || !xSemaphoreTake(s_cmd_free, pdMS_TO_TICKS(500))) {
             ESP_LOGW(TAG, "command dropped");

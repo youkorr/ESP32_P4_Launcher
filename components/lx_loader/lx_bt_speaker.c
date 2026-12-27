@@ -59,6 +59,8 @@ static char     s_name[48];
 static bool     s_saved, s_on;
 static volatile lx_bt_spk_state_t s_state = LX_BT_SPK_OFF;
 static volatile bool s_linked, s_held, s_scanning, s_scan_hold, s_ble_scan;
+static uint8_t  s_link_addr[6];     /* the speaker s_linked is about: another one may have been picked since */
+static volatile bool s_a2d_up;      /* Bluedroid's A2DP service runs: it takes connect requests */
 static int s_fails, s_wait;         /* failed tries in a row; retry ticks still to skip */
 static volatile bool s_inquiry;    /* the dongle is inquiring (set from GAP events: cancel takes a moment) */
 static volatile int  s_paused;        /* scans and pad pairing: no reconnect attempts meanwhile */
@@ -220,6 +222,9 @@ static void connect_job(void *a)
         }
         s_held = true;
     }
+    /* The service starts on Bluedroid's own task, a little after stack_up, and refuses a request before that
+     * (the next try was a timer tick later). a2d_cb calls as soon as it is up. */
+    if (!s_a2d_up) { s_state = LX_BT_SPK_RETRY; return; }
     int pads = lx_bt_pads_linked();
     esp_bt_gap_set_page_timeout(pads ? PAGE_SHORT : PAGE_LONG);
     if (pads) ESP_LOGI(TAG, "calling %s (short page: %d controller%s connected)", s_name, pads, pads == 1 ? "" : "s");
@@ -238,7 +243,7 @@ static void connect_job(void *a)
 static void release_job(void *a)
 {
     (void)a;
-    if (s_linked) esp_a2d_source_disconnect(s_addr);      /* the DISCONNECTED event follows */
+    if (s_linked) esp_a2d_source_disconnect(s_link_addr);      /* the DISCONNECTED event follows */
     else if (s_held && !s_scan_hold) {
         s_held = false;
         lx_bt_release(LX_BT_USER_SPEAKER);
@@ -282,6 +287,10 @@ static void start_job(void *a)
 static void a2d_cb(esp_a2d_cb_event_t ev, esp_a2d_cb_param_t *p)
 {
     switch (ev) {
+    case ESP_A2D_PROF_STATE_EVT:
+        s_a2d_up = p->a2d_prof_stat.init_state == ESP_A2D_INIT_SUCCESS;
+        if (s_a2d_up && s_on && s_saved) lx_bt_post(connect_job, NULL);
+        break;
     case ESP_A2D_CONNECTION_STATE_EVT:
         if (p->conn_stat.state == ESP_A2D_CONNECTION_STATE_CONNECTED) {
             if (!s_saved || memcmp(p->conn_stat.remote_bda, s_addr, 6)) {
@@ -291,6 +300,7 @@ static void a2d_cb(esp_a2d_cb_event_t ev, esp_a2d_cb_param_t *p)
                 esp_a2d_source_disconnect(p->conn_stat.remote_bda);
                 break;
             }
+            memcpy(s_link_addr, p->conn_stat.remote_bda, 6);
             s_linked = true;
             s_state = LX_BT_SPK_CONNECTED;
             s_fails = s_wait = 0;
@@ -298,14 +308,25 @@ static void a2d_cb(esp_a2d_cb_event_t ev, esp_a2d_cb_param_t *p)
             ESP_LOGI(TAG, "connected to %s", s_name);
             lx_bt_post(start_job, NULL);
         } else if (p->conn_stat.state == ESP_A2D_CONNECTION_STATE_DISCONNECTED) {
-            if (s_saved && memcmp(p->conn_stat.remote_bda, s_addr, 6)) break;     /* one we turned away */
-            bool was = s_linked;
-            s_linked = false;
-            audio_off();
+            bool was = s_linked && !memcmp(p->conn_stat.remote_bda, s_link_addr, 6);
+            if (was) {
+                s_linked = false;
+                audio_off();
+            }
+            if (s_saved && memcmp(p->conn_stat.remote_bda, s_addr, 6)) {
+                if (was) lx_bt_post(s_on ? connect_job : release_job, NULL);    /* the one before: now the one picked */
+                break;                                                          /* else one we turned away */
+            }
             s_state = s_on && s_saved ? LX_BT_SPK_RETRY : LX_BT_SPK_OFF;
             if (was) ESP_LOGI(TAG, "disconnected (%s)", p->conn_stat.disc_rsn == ESP_A2D_DISC_RSN_NORMAL ? "normal" : "link lost");
             else {
-                set_err("speaker not found: is it on?");
+                char t[sizeof(s_err)];
+                const char *why = lx_bt_usb_call_why(s_addr);
+                snprintf(t, sizeof(t), "The speaker %s", why);
+                set_err(why[0] ? t : "speaker not found: is it on?");
+                /* Our key is not the speaker's any more (the dongle was paired with it on another board or a PC).
+                 * Bluedroid would call with it for good; without it the next call pairs again. */
+                if (lx_bt_usb_key_refused(s_addr)) esp_bt_gap_remove_bond_device(s_addr);
                 /* next call in ticks: 1, 2, 4, 6, 6.. alone; 3, 6, 12, 12.. with a controller connected */
                 int f = s_fails < 3 ? s_fails : 3;
                 int ticks = lx_bt_pads_linked() ? (f >= 2 ? 12 : 3 << f) : (f >= 3 ? 6 : 1 << f);
@@ -526,18 +547,19 @@ void lx_bt_speaker_stack_up(void)
     esp_bt_gap_set_pin(ESP_BT_PIN_TYPE_VARIABLE, 0, pin);
     esp_a2d_register_callback(a2d_cb);
     esp_a2d_source_register_data_callback(a2d_data);
+    s_a2d_up = false;                       /* a2d_cb: once it is up, the saved speaker is called */
     esp_err_t e = esp_a2d_source_init();
     if (e != ESP_OK) ESP_LOGE(TAG, "A2DP source init: %s", esp_err_to_name(e));
     /* Connectable, so a speaker that reconnects by itself when switched on finds us; only the
      * chosen speaker is kept (a2d_cb). Never discoverable. */
     esp_bt_gap_set_scan_mode(ESP_BT_CONNECTABLE, ESP_BT_NON_DISCOVERABLE);
-    if (s_on && s_saved) lx_bt_post(connect_job, NULL);
 }
 
 void lx_bt_speaker_stack_down(void)
 {
+    s_a2d_up = false;
     audio_off();
-    if (s_linked) esp_a2d_source_disconnect(s_addr);
+    if (s_linked) esp_a2d_source_disconnect(s_link_addr);
     esp_a2d_source_deinit();
     s_linked = false;
     s_held = false;
@@ -638,12 +660,15 @@ static void pick_job(void *a)
 {
     (void)a;
     if (s_scanning) esp_bt_gap_cancel_discovery();
-    if (s_linked && memcmp(s_addr, s_pick.addr, 6)) esp_a2d_source_disconnect(s_addr);
+    const bool linked = s_linked && !memcmp(s_link_addr, s_pick.addr, 6);
+    if (s_linked && !linked) esp_a2d_source_disconnect(s_link_addr);    /* a2d_cb then calls the new one */
     memcpy(s_addr, s_pick.addr, 6);
     snprintf(s_name, sizeof(s_name), "%s", s_pick.name);
     s_saved = s_on = true;
     cfg_save();
+    if (linked) return;
     s_state = LX_BT_SPK_RETRY;
+    s_fails = s_wait = 0;                   /* not the last speaker's */
     if (!s_linked) connect_job(NULL);
 }
 
