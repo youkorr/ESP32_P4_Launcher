@@ -289,6 +289,7 @@ static bool c6_up(volatile bool *abort)
         return false;
     }
     if (lx_net_radio_up(abort) != ESP_OK) return false;
+    if (!lx_net_bt_on(true)) return false;      /* first: Wi-Fi into modem sleep; it stays, as the controller does */
     if (!s_ctrl_init && c6_switches_bt()) {
         esp_err_t e = esp_hosted_bt_controller_init();
         if (e != ESP_OK) {

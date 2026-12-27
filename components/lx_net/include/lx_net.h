@@ -82,9 +82,10 @@ typedef struct {
 
 esp_err_t lx_net_app_hold(volatile bool *abort);
 void      lx_net_app_release(void);
-/* Chips with Wi-Fi and Bluetooth on one radio (ESP32-S31): call with true before the Bluetooth controller starts and
- * with false after it stopped; Wi-Fi is in modem sleep in between (it has to be) and out of it otherwise */
-void      lx_net_bt_on(bool on);
+/* Bluetooth on Wi-Fi's radio (the chip's own on an ESP32-S31, else the C6's): call with true before its controller
+ * starts and with false after it was stopped and freed; Wi-Fi is in modem sleep in between (it has to be) and out of
+ * it otherwise. false: the C6 did not take it, its controller must not start */
+bool      lx_net_bt_on(bool on);
 esp_err_t lx_net_radio_up(volatile bool *abort);   /* the C6 link up (BLE), Wi-Fi not held */
 bool      lx_net_joining(void);           /* a network is wanted (saved or joined) */
 esp_err_t lx_net_app_join(const char *ssid, const char *password, volatile bool *abort);
