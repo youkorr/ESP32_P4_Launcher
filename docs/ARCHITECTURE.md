@@ -660,8 +660,8 @@ need other files, not included.
 **Speaker** (`lx_bt_speaker.c`, Settings → Speaker on the home screen). Scan (general inquiry, ~13 s; audio
 devices by class of device first), pick, pair (SSP "just works", legacy PIN 0000), A2DP source with
 Bluedroid's SBC encoder. The chosen speaker is kept in `/sd/config/bt_speaker.txt` (`addr=`, `name=`, `on=`; without an SD card in `/config` on a USB drive, `lx_cfg_path`);
-while it is on and a dongle is present the launcher keeps the stack and calls it after 10, 20, 40, then every
-60 s. The board is connectable but not discoverable, so a speaker switched on later can reconnect by itself. The home
+while it is on and a dongle is present the launcher keeps the stack and calls it once Bluedroid's A2DP service is up
+(`ESP_A2D_PROF_STATE_EVT`: a request before that is refused), then after 10, 20, 40, then every 60 s. The board is connectable but not discoverable, so a speaker switched on later can reconnect by itself. The home
 status bar shows the Bluetooth symbol and the speaker's name while it is connected, and the "System ready"
 line says "connected" / "disconnected" for 5 s on a change. While audio
 streams, `lx_audio_set_tap` hands the mixer's 48 kHz blocks to the speaker (linear resampling to the A2DP rate,

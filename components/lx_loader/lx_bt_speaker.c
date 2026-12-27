@@ -60,6 +60,7 @@ static bool     s_saved, s_on;
 static volatile lx_bt_spk_state_t s_state = LX_BT_SPK_OFF;
 static volatile bool s_linked, s_held, s_scanning, s_scan_hold, s_ble_scan;
 static uint8_t  s_link_addr[6];     /* the speaker s_linked is about: another one may have been picked since */
+static volatile bool s_a2d_up;      /* Bluedroid's A2DP service runs: it takes connect requests */
 static int s_fails, s_wait;         /* failed tries in a row; retry ticks still to skip */
 static volatile bool s_inquiry;    /* the dongle is inquiring (set from GAP events: cancel takes a moment) */
 static volatile int  s_paused;        /* scans and pad pairing: no reconnect attempts meanwhile */
@@ -221,6 +222,9 @@ static void connect_job(void *a)
         }
         s_held = true;
     }
+    /* The service starts on Bluedroid's own task, a little after stack_up, and refuses a request before that
+     * (the next try was a timer tick later). a2d_cb calls as soon as it is up. */
+    if (!s_a2d_up) { s_state = LX_BT_SPK_RETRY; return; }
     int pads = lx_bt_pads_linked();
     esp_bt_gap_set_page_timeout(pads ? PAGE_SHORT : PAGE_LONG);
     if (pads) ESP_LOGI(TAG, "calling %s (short page: %d controller%s connected)", s_name, pads, pads == 1 ? "" : "s");
@@ -283,6 +287,10 @@ static void start_job(void *a)
 static void a2d_cb(esp_a2d_cb_event_t ev, esp_a2d_cb_param_t *p)
 {
     switch (ev) {
+    case ESP_A2D_PROF_STATE_EVT:
+        s_a2d_up = p->a2d_prof_stat.init_state == ESP_A2D_INIT_SUCCESS;
+        if (s_a2d_up && s_on && s_saved) lx_bt_post(connect_job, NULL);
+        break;
     case ESP_A2D_CONNECTION_STATE_EVT:
         if (p->conn_stat.state == ESP_A2D_CONNECTION_STATE_CONNECTED) {
             if (!s_saved || memcmp(p->conn_stat.remote_bda, s_addr, 6)) {
@@ -533,16 +541,17 @@ void lx_bt_speaker_stack_up(void)
     esp_bt_gap_set_pin(ESP_BT_PIN_TYPE_VARIABLE, 0, pin);
     esp_a2d_register_callback(a2d_cb);
     esp_a2d_source_register_data_callback(a2d_data);
+    s_a2d_up = false;                       /* a2d_cb: once it is up, the saved speaker is called */
     esp_err_t e = esp_a2d_source_init();
     if (e != ESP_OK) ESP_LOGE(TAG, "A2DP source init: %s", esp_err_to_name(e));
     /* Connectable, so a speaker that reconnects by itself when switched on finds us; only the
      * chosen speaker is kept (a2d_cb). Never discoverable. */
     esp_bt_gap_set_scan_mode(ESP_BT_CONNECTABLE, ESP_BT_NON_DISCOVERABLE);
-    if (s_on && s_saved) lx_bt_post(connect_job, NULL);
 }
 
 void lx_bt_speaker_stack_down(void)
 {
+    s_a2d_up = false;
     audio_off();
     if (s_linked) esp_a2d_source_disconnect(s_link_addr);
     esp_a2d_source_deinit();
