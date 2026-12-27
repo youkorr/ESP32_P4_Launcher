@@ -357,6 +357,7 @@ static int acquire_job(void *a)
         e = esp_bluedroid_enable();
         if (e != ESP_OK) esp_bluedroid_deinit();
     }
+    if (dongle) lx_bt_usb_started();
     if (e != ESP_OK) {
         ESP_LOGE(TAG, "Bluedroid start on %s: %s", dongle ? lx_bt_usb_name() : "the C6", esp_err_to_name(e));
         if (dongle) lx_bt_usb_close();
@@ -424,12 +425,16 @@ static int release_job(void *a)
     return 0;
 }
 
+static volatile int s_lost;             /* 1: lost_job must still be queued, 2: it is queued or runs */
+
 static void lost_job(void *a)
 {
     (void)a;
-    if (!s_running || !s_classic) return;
-    ESP_LOGW(TAG, "the Bluetooth controller went away: stack stopped");
-    stop_stack();
+    if (s_running && s_classic) {
+        ESP_LOGW(TAG, "the Bluetooth controller went away: stack stopped");
+        stop_stack();
+    }
+    s_lost = 0;
 }
 
 bool lx_bt_acquire(int user, bool need_classic, volatile bool *abort)
@@ -444,7 +449,16 @@ void lx_bt_release(int user)
     else if (user == LX_BT_USER_APP) s_c6_failed = false;
 }
 
-void lx_bt_transport_lost(void) { lx_bt_post(lost_job, NULL); }
+bool lx_bt_transport_busy(void)
+{
+    if (s_lost == 1 && s_jobq) {
+        job_t j = { .post = lost_job };
+        s_lost = 2;
+        if (xQueueSend(s_jobq, &j, pdMS_TO_TICKS(100)) != pdTRUE) s_lost = 1;   /* full: at the next look */
+    }
+    return s_lost != 0;
+}
+void lx_bt_transport_lost(void) { s_lost = 1; lx_bt_transport_busy(); }
 
 bool     lx_bt_app_holds(void)     { return s_running && (s_users & LX_BT_USER_APP); }
 bool     lx_bt_supported(void)     { return true; }
