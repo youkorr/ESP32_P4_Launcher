@@ -1156,9 +1156,9 @@ typedef struct {
 } papp_if_usbh_t;
 
 /* ── PWR interface ──────────────────────────────────────────────────────── */
-/* The battery and its charging, on boards that measure it. Charging is on whenever the launcher runs; an app
- * may stop it for a while (a USB device it powers that wants the full 5 V while the battery charges, as a T48
- * programmer does), and it comes back on when the app ends, however it ends. */
+/* The battery and its charging, on boards that measure it. Charging is on whenever the launcher runs and a
+ * battery is fitted; an app may stop it for a while (a USB device it powers that wants the full 5 V while the
+ * battery charges, as a T48 programmer does), and it comes back on when the app ends, however it ends. */
 
 #define PAPP_IF_PWR       PAPP_FOURCC('P', 'W', 'R', ' ')
 #define PAPP_IF_PWR_VER   1
