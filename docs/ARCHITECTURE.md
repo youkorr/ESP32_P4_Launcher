@@ -348,7 +348,7 @@ typedef struct {
 | Touch | `bsp_touch_init`, `bsp_touch_read` (panel coordinates) |
 | Audio | `bsp_audio_init`, `_rate` (one fixed rate), `_write` (stereo), `_volume`; microphone `bsp_audio_in_start` / `_stop` / `_read` / `_gain` |
 | Input | `bsp_buttons_init`, `bsp_buttons_read`, `bsp_analog_read`, `bsp_keyboard_read` (a board's own keyboard) |
-| Clock, power | `bsp_rtc_init` / `_get` / `_set`, `bsp_battery_mv`, `bsp_power_read`, `bsp_set_charge` |
+| Clock, power | `bsp_rtc_init` / `_get` / `_set`, `bsp_battery_mv`, `bsp_power_read`, `bsp_set_charge`, `bsp_usb_power` (the USB port's 5 V, where the board switches it) |
 | Network | `bsp_ethernet_init` / `_info` |
 | Camera | `bsp_camera_init` / `_start` / `_stop` / `_get` / `_put` / `_set_sink` / `_stats`, H.264 `bsp_camera_enc_*`, `bsp_camera_control_set` / `_get` |
 | Pins | `bsp_app_gpio_mask` (free header pins for IRQ, §7.9) |
