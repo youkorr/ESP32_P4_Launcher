@@ -93,6 +93,8 @@ bool lx_bt_usb_open(void)
     return true;
 }
 
+void lx_bt_usb_started(void) { }                    /* the chip's own controller does not go away */
+
 void lx_bt_usb_close(void)
 {
     if (!s_open) return;

@@ -650,7 +650,11 @@ role on every link it accepts (Accept Connection Request, role 0): Bluedroid acc
 as slave, and a second one then put the board in two piconets. Counterfeit CSR8510 dongles (0A12:0001, HCI revision = LMP subversion 0x1d86) say
 their last features page is 0 while setting the extended-features bit; Bluedroid reads LE host support from
 page 1, so the transport reports page 1 and answers it itself (SSP, LE, LE + BR/EDR host bits). An unplugged
-dongle gets every further command refused at once, so the stack shuts down without timeouts. A Realtek
+dongle gets every further command refused at once, so the stack shuts down without timeouts. While it starts,
+Bluedroid waits for each answer without a limit, and takes only Command Complete for one: for a dongle lost then
+(unplugged, restarted, or silent for 5 s) the transport answers the rest of the start itself, and the stack stops
+right after. The dongle is opened again once the stack has stopped; after three such starts in a row it is left
+alone until it is plugged in again. A Realtek
 RTL8761B(U) dongle starts from an incomplete ROM controller: after HCI Reset, `rtl_load` reads its version
 (Realtek, LMP subversion 0x8761, HCI revision 0x000B = still on ROM), its ROM version (0xFC6D), picks that ROM's
 patch from linux-firmware's `rtl8761bu_fw.bin` (epatch v1, as Linux's btrtl.c), appends `rtl8761bu_config.bin`
