@@ -1,0 +1,104 @@
+# Test image of the pull requests in preparation (Tab5 power, Bluetooth speaker) on 0.53.0. Not for upstream.
+name: 0.53.0 + pull requests - test image
+on:
+  push:
+    branches: [test/0530-pr]
+    paths-ignore: ['USB*/**']
+permissions:
+  contents: read
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    container: espressif/idf:v5.5.6
+    env:
+      FAMILY: p4v1_sdio
+      VERSION: 0.53.0-pr1
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Host test
+        run: |
+          cc -std=c11 -Wall -Wextra -Werror -Iboards/m5stack_tab5/board tests/host/tab5_battery_test.c -o /tmp/t
+          /tmp/t
+      - name: Build
+        shell: bash
+        run: |
+          . /opt/esp/idf/export.sh
+          git config --global --add safe.directory "$GITHUB_WORKSPACE"
+          sed -i "s/\(LX_LAUNCHER_VERSION  *\)\"0[.]53[.]0\"/\1\"$VERSION\"/" components/lx_common/include/lx_common.h
+          grep -q "LX_LAUNCHER_VERSION.*\"$VERSION\"" components/lx_common/include/lx_common.h
+          cd launcher
+          idf.py -B build_$FAMILY -DLX_BOARD=$FAMILY build
+      - name: One copy per board, as in a release
+        shell: bash
+        run: |
+          . /opt/esp/idf/export.sh
+          mkdir dist
+          python - <<'PY'
+          import json, os, pathlib, subprocess, sys
+          sys.path.insert(0, "tools")
+          import make_release as release
+          fam, version = os.environ["FAMILY"], os.environ["VERSION"]
+          build = pathlib.Path("launcher") / f"build_{fam}"
+          for board in ("m5stack_tab5", "waveshare_p4_7b"):
+              out = pathlib.Path("dist") / f"launcher_{board}_{version}"
+              app, full = f"{out}.bin", f"{out}_full.bin"
+              subprocess.run([sys.executable, "tools/board_image.py", str(build / f"launcher_{fam}.bin"), board, app], check=True)
+              release.merge_full(str(build), f"launcher_{fam}.bin", app, full)
+              img, whole = pathlib.Path(app).read_bytes(), pathlib.Path(full).read_bytes()
+              assert img[0] == 0xE9 and img[32:36] == bytes.fromhex("3254cdab")
+              assert img[48:80].split(b"\0")[0].decode() == version
+              assert img[80:112].split(b"\0")[0].decode() == "launcher_" + board
+              for addr, name in json.load(open(build / "flasher_args.json"))["flash_files"].items():
+                  at, data = int(addr, 0), (build / name).read_bytes()
+                  if name.endswith(f"launcher_{fam}.bin"):
+                      assert whole[at:at + len(img)] == img
+                  elif at == 0x2000:              # esptool may change the bootloader's flash header
+                      assert whole[at] == 0xE9
+                  else:
+                      assert whole[at:at + len(data)] == data, name
+              subprocess.run([sys.executable, "-m", "esptool", "--chip", "esp32p4", "image_info", app], check=True)
+              print(board, version, len(img), len(whole))
+          PY
+          cd dist && sha256sum *.bin | tee SHA256SUMS
+      - uses: actions/upload-artifact@v4
+        with:
+          name: images
+          path: dist/
+          if-no-files-found: error
+  # The same sources on the ESP32-S31: only that they build
+  s31:
+    runs-on: ubuntu-latest
+    container: espressif/idf:v6.1.1
+    continue-on-error: true
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - shell: bash
+        run: |
+          . /opt/esp/idf/export.sh
+          git config --global --add safe.directory "$GITHUB_WORKSPACE"
+          cd launcher_s31
+          idf.py -DLX_BOARD=guition_s31_7 build
+  publish:
+    needs: build
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+      actions: read
+    if: github.repository == 'youkorr/ESP32_P4_Launcher' && github.ref == 'refs/heads/test/0530-pr'
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          name: images
+          path: /tmp/fw
+      - run: |
+          (cd /tmp/fw && sha256sum -c SHA256SUMS && test "$(ls *.bin | wc -l)" = 4)
+          mkdir USB34
+          cp /tmp/fw/*.bin /tmp/fw/SHA256SUMS USB34/
+          git add -f USB34
+          git -c user.name=github-actions -c user.email=github-actions[bot]@users.noreply.github.com commit -m '0.53.0 + pull requests, test images [skip ci]'
+          git push origin HEAD:refs/heads/test/0530-pr
