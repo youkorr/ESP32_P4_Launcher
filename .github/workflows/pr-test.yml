@@ -1,10 +1,10 @@
 # Test images of the pull requests in preparation (Tab5 power, Bluetooth speaker, lost dongle, Wi-Fi sleep, panel
-# surfaces) on 0.53.0 with the Ortho RX V6 options on, and the launcher's code and constants copied into PSRAM at
+# surfaces, NVIDIA SHIELD controller) on 0.53.0 with the Ortho RX V6 options on, and the launcher's code and constants copied into PSRAM at
 # start-up (as ESPHome does) instead of read from the flash through the cache. Not for upstream.
 name: 0.53.0 + pull requests, code in PSRAM - test image
 on:
   push:
-    branches: [test/0530-xip]
+    branches: [test/0530-pad]
     paths-ignore: ['USB*/**']
 permissions:
   contents: read
@@ -14,7 +14,7 @@ jobs:
     container: espressif/idf:v5.5.6
     strategy:
       matrix:
-        version: [0.53.0-pr3-xip]
+        version: [0.53.0-pr4-xip]
     env:
       FAMILY: p4v1_sdio
       VERSION: ${{ matrix.version }}
@@ -35,7 +35,7 @@ jobs:
           git config --global --add safe.directory "$GITHUB_WORKSPACE"
           sed -i "s/\(LX_LAUNCHER_VERSION  *\)\"0[.]53[.]0\"/\1\"$VERSION\"/" components/lx_common/include/lx_common.h
           grep -q "LX_LAUNCHER_VERSION.*\"$VERSION\"" components/lx_common/include/lx_common.h
-          if [ "$VERSION" = 0.53.0-pr3-xip ]; then
+          if [ "$VERSION" = 0.53.0-pr4-xip ]; then
             cat >> boards/sdio_network.defaults <<'RX6'
           CONFIG_ESP_HOSTED_HOST_SDIO_RX_STREAMING_MODE=y
           CONFIG_ESP_HOSTED_HOST_SDIO_RX_STAGING_SLOTS=3
@@ -51,7 +51,7 @@ jobs:
           cd launcher
           idf.py -B build_$FAMILY -DLX_BOARD=$FAMILY build
           grep -E "PORTALL_|ORTHO_|RX_STAGING|SDIO_(CLK|TX_Q|RX_Q)|RX_BA_WIN|TCP_WND_DEFAULT" sdkconfig.$FAMILY
-          if [ "$VERSION" = 0.53.0-pr3-xip ]; then
+          if [ "$VERSION" = 0.53.0-pr4-xip ]; then
             for o in SPIRAM_XIP_FROM_PSRAM=y PORTALL_P4_RX_ENGINE=y PORTALL_P4_SDIO_AFFINITY=2 PORTALL_P4_RX_SRAM=0 ORTHO_SDIO_RX_CHAIN=4 \
                      ORTHO_SDIO_RX_LAZY_CLEAR=y ORTHO_TX_ACK_BATCH=y ESP_HOSTED_HOST_SDIO_RX_STAGING_SLOTS=3; do
               grep -qx "CONFIG_$o" sdkconfig.$FAMILY || { echo "missing $o"; exit 1; }
@@ -102,7 +102,7 @@ jobs:
     permissions:
       contents: write
       actions: read
-    if: github.repository == 'youkorr/ESP32_P4_Launcher' && github.ref == 'refs/heads/test/0530-xip'
+    if: github.repository == 'youkorr/ESP32_P4_Launcher' && github.ref == 'refs/heads/test/0530-pad'
     steps:
       - uses: actions/checkout@v4
       - uses: actions/download-artifact@v4
@@ -112,8 +112,8 @@ jobs:
           path: /tmp/fw
       - run: |
           (cd /tmp/fw && cat SHA256SUMS-* > SHA256SUMS && sha256sum -c SHA256SUMS && test "$(ls *.bin | wc -l)" = 4)
-          mkdir USB37
-          cp /tmp/fw/*.bin /tmp/fw/SHA256SUMS USB37/
-          git add -f USB37
+          mkdir USB38
+          cp /tmp/fw/*.bin /tmp/fw/SHA256SUMS USB38/
+          git add -f USB38
           git -c user.name=github-actions -c user.email=github-actions[bot]@users.noreply.github.com commit -m '0.53.0 + pull requests, test images [skip ci]'
-          git push origin HEAD:refs/heads/test/0530-xip
+          git push origin HEAD:refs/heads/test/0530-pad
