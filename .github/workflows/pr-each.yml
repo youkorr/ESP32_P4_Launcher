@@ -1,0 +1,63 @@
+# Builds each pull request's branch on its own, as it would be merged, for the four images that cover every board.
+# Not for upstream.
+name: Each pull request on its own
+on:
+  push:
+    branches: [test/pr-each]
+permissions:
+  contents: read
+jobs:
+  build:
+    name: ${{ matrix.branch }} / ${{ matrix.image }}
+    runs-on: ubuntu-latest
+    container: espressif/idf:${{ matrix.image == 'guition_s31_7' && 'v6.1.1' || 'v5.5.6' }}
+    strategy:
+      fail-fast: false
+      matrix:
+        branch: [tab5-power, pad-shield, bt-speaker, bt-dongle-lost, wifi-speed, panel-surfaces]
+        image: [p4v1_sdio, p4v3_sdio, elecrow_p4_aio, guition_s31_7]
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ matrix.branch }}
+          persist-credentials: false
+      - name: Build
+        shell: bash
+        env:
+          IMAGE: ${{ matrix.image }}
+        run: |
+          . /opt/esp/idf/export.sh
+          git config --global --add safe.directory "$GITHUB_WORKSPACE"
+          git log -1 --format='%H %s'
+          if [ "$IMAGE" = guition_s31_7 ]; then
+            cd launcher_s31 && idf.py -DLX_BOARD=$IMAGE build
+          else
+            cd launcher && idf.py -B build_$IMAGE -DLX_BOARD=$IMAGE build
+          fi
+  host:
+    name: ${{ matrix.branch }} / host tests
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        branch: [tab5-power, pad-shield, bt-speaker, bt-dongle-lost, wifi-speed, panel-surfaces]
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ matrix.branch }}
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      # What upstream's own workflow runs when a pull request touches tests/host
+      - run: python tests/host/test_ui.py
+      - name: The host tests this branch adds
+        run: |
+          if [ -f tests/host/tab5_battery_test.c ]; then
+            cc -std=c11 -Wall -Wextra -Werror -Iboards/m5stack_tab5/board tests/host/tab5_battery_test.c -o /tmp/a && /tmp/a
+          fi
+          if [ -f tests/host/shield_pad_test.c ]; then
+            I="-Itests/host/msc_stubs -Icomponents/papp_abi/include -Icomponents/lx_input -Icomponents/lx_input/include"
+            cc -std=gnu17 -Wall -Wextra -Werror $I components/lx_input/lx_pad_decode.c components/lx_input/lx_hid_parse.c \
+               tests/host/shield_pad_test.c -o /tmp/b && /tmp/b
+          fi
