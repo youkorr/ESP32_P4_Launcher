@@ -671,7 +671,7 @@ DualShock 4 and the speaker together, an old genuine CSR (Bluetooth ~1.2, 8 ACL 
 longest gap < 100 ms, sound steady (its basic-rate radio keeps the audio channel congested, as expected).
 
 **Gamepads** (`lx_bt_pads.c`, same Settings screen: the scan lists controllers too). Classic pads (DualShock 4,
-DualSense, Switch Pro) go through Bluedroid's HID host and call the board when switched on. BLE pads (Xbox
+DualSense, Switch Pro, NVIDIA SHIELD) go through Bluedroid's HID host and call the board when switched on. BLE pads (Xbox
 Wireless, 8BitDo BLE mode) use a small HID-over-GATT client: encrypt, read the report map, PnP ID and report
 references, subscribe; reports (prefixed with the report id when the map has ids) go to `lx_input_hidpad`,
 so a Bluetooth pad is a player like a USB one. Bluedroid has no background LE connections, so one low-duty
