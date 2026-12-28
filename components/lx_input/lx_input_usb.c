@@ -701,7 +701,7 @@ static void ds3_enable(hid_host_device_handle_t h)
 
 static void product_name(hid_host_device_handle_t h, uint16_t vid, uint16_t pid, char *out, size_t len)
 {
-    if (lx_shield_id(vid, pid)) { snprintf(out, len, "NVIDIA SHIELD controller"); return; }
+    if (lx_shield_id(vid, pid)) { snprintf(out, len, "NVIDIA SHIELD"); return; }
     if (vid == 0x054C && pid == 0x0268) { snprintf(out, len, "DualShock 3"); return; }
     if (vid == 0x054C && (pid == 0x05C4 || pid == 0x09CC)) { snprintf(out, len, "DualShock 4"); return; }
     if (vid == 0x054C && pid == 0x0CE6) { snprintf(out, len, "DualSense"); return; }

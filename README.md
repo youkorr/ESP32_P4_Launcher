@@ -168,8 +168,8 @@ Store, with diagrams. GitHub shows HTML as source, so download the file and open
 
 - USB HID pads and keyboards for up to 4 players, through a hub too; Xbox 360 (XInput) and Xbox One / Series (GIP)
   pads over USB; flight sticks, throttles, wheels with force feedback (Logitech G25 and similar), mice
-- Bluetooth pads through a USB Bluetooth dongle: DualShock 4, DualSense, Switch Pro and BLE pads, remembered and
-  reconnected
+- Bluetooth pads through a USB Bluetooth dongle: DualShock 4, DualSense, Switch Pro, NVIDIA SHIELD (2017) and BLE pads,
+  remembered and reconnected
 - Map controller in Settings, with a picture of the pad; mappings are text on the card, and a shared database
   arrives with the Store
 - Board buttons, touch, and the Tab5's clip-on keyboard
